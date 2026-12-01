@@ -205,6 +205,8 @@ SyncServer::SyncServer(const SyncServer::Config& config)
                    sync::Server::Config c;
                    c.logger = m_logger;
                    c.token_expiration_clock = this;
+                   // This test server runs without a public key.
+                   c.allow_unauthenticated = true;
                    c.listen_address = "127.0.0.1";
                    c.disable_sync_to_disk = true;
                    c.ssl = config.ssl;

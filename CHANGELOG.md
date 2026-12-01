@@ -18,7 +18,9 @@
 -----------
 
 ### Internals
-* None.
+* The test sync server (`sync::Server`) verifies access tokens again. The token is checked during the WebSocket handshake (`baas_at` query parameter or `Authorization: Bearer` header), and per-path download/upload permissions are enforced on BIND and UPLOAD. Connections are closed when their token expires. Without a public key the server now rejects all connections unless `Server::Config::allow_unauthenticated` is set. New option `Server::Config::require_token_expiry`.
+* Fixed a crash in the sync server when a client sent an access token with an empty signature (`base64_decode()` asserted on empty input).
+* The sync server no longer writes access tokens to its log.
 
 ----------------------------------------------
 

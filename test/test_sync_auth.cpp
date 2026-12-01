@@ -47,6 +47,24 @@ TEST(Sync_Auth_JWTAccessToken)
     CHECK_EQUAL(tok.sync_label, "default");
 }
 
+
+// A token without a signature must be rejected, not crash the verifier.
+TEST(Sync_Auth_EmptySignatureIsRejected)
+{
+    PKey pk = PKey::load_public(test_util::get_test_resource_path() + "test_pubkey.pem");
+    AccessControl ctrl(std::move(pk));
+
+    // {"identity":"x","access":["download","upload"]}
+    const char payload[] = "eyJpZGVudGl0eSI6IngiLCJhY2Nlc3MiOlsiZG93bmxvYWQiLCJ1cGxvYWQiXX0=";
+    for (std::string token : {std::string(payload), std::string(payload) + ":",
+                              std::string("eyJhbGciOiJSUzI1NiJ9.") + payload + "."}) {
+        AccessToken::ParseError error = AccessToken::ParseError::none;
+        auto result = ctrl.verify_access_token(token, &error);
+        CHECK_NOT(result);
+        CHECK(error == AccessToken::ParseError::invalid_signature);
+    }
+}
+
 #endif // !REALM_MOBILE
 
 } // unnamed namespace

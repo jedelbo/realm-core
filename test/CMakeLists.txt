@@ -215,6 +215,7 @@ if(REALM_ENABLE_SYNC)
         test_sync_protocol_codec.cpp
         test_sync_subscriptions.cpp
         test_sync_pending_bootstraps.cpp
+        test_sync_server_standalone.cpp
         test_sync_error_backoff.cpp
         test_transform_collections_mixed.cpp
         test_transform.cpp

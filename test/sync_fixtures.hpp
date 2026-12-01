@@ -515,6 +515,9 @@ public:
             if (!config.server_public_key_path.empty())
                 public_key = PKey::load_public(config.server_public_key_path);
             Server::Config config_2;
+            // Without a public key the server rejects every connection unless
+            // authentication is explicitly turned off.
+            config_2.allow_unauthenticated = !public_key;
             config_2.max_open_files = config.server_max_open_files;
             config_2.logger = m_server_loggers[i];
             config_2.token_expiration_clock = &m_fake_token_expiration_clock;
@@ -698,6 +701,10 @@ public:
         //  connections, while BaaS does not.
         config.service_identifier = "/realm-sync";
         config.realm_identifier = std::move(realm_identifier);
+        // The server requires a valid access token. Tests that care about
+        // which token is used set it explicitly.
+        if (config.signed_user_token.empty())
+            config.signed_user_token = g_signed_test_user_token;
         config.server_port = m_server_ports[server_index];
         config.server_address = "localhost";
         if (m_connection_state_change_listeners[client_index]) {
