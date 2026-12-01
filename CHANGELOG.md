@@ -22,6 +22,7 @@
 * Fixed a crash in the sync server when a client sent an access token with an empty signature (`base64_decode()` asserted on empty input).
 * The sync server no longer writes access tokens to its log.
 * Added `realm-token-issuer` (target `RealmTokenIssuer`, needs OpenSSL): a small service that exchanges a username and password for an RS256 access token accepted by the sync server. Users are kept in a JSON file with scrypt password hashes.
+* Added `realm-sync-server` (target `RealmSyncServer`): runs `sync::Server` as a standalone program, configured from the command line (`--help`). Refuses plain `ws://` on non-loopback addresses unless `--allow-insecure-transport` is given.
 * Implemented `PKey::load_private()` and `PKey::sign()` for the OpenSSL backend (previously declared but only defined in the stub backend).
 
 ----------------------------------------------
