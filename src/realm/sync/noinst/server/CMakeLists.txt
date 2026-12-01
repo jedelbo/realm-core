@@ -37,6 +37,11 @@ else()
     target_sources(SyncServer PRIVATE crypto_server_stub.cpp)
 endif()
 
+# The sync server as a standalone program.
+add_executable(RealmSyncServer EXCLUDE_FROM_ALL sync_server_tool.cpp)
+set_target_properties(RealmSyncServer PROPERTIES OUTPUT_NAME "realm-sync-server")
+target_link_libraries(RealmSyncServer SyncServer)
+
 # Token issuing service: exchanges a username and password for an access
 # token signed with the private key matching the sync server's public key.
 # Needs OpenSSL (for scrypt password hashing and RSA signing).
