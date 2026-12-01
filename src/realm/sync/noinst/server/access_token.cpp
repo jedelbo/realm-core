@@ -210,6 +210,10 @@ bool AccessToken::parseJWT(StringData signed_token, AccessToken& token, ParseErr
     // Decode signature
     if (verifier) {
         StringData signature_base64 = StringData{sep2 + 1, signed_token.size() - sep2_pos - 1};
+        if (signature_base64.size() == 0) {
+            error = ParseError::invalid_signature;
+            return false;
+        }
         std::vector<char> signature_buffer;
         signature_buffer.resize(base64_decoded_size(signature_base64.size()));
         Optional<std::size_t> num_bytes_signature = base64_decode(signature_base64, signature_buffer);
@@ -291,6 +295,10 @@ bool AccessToken::parse(StringData signed_token, AccessToken& token, ParseError&
 
     // Decode signature
     if (verifier) {
+        if (signature_base64.size() == 0) {
+            error = ParseError::invalid_signature;
+            return false;
+        }
         std::vector<char> buffer;
         buffer.resize(base64_decoded_size(signature_base64.size()));
         Optional<std::size_t> num_bytes = base64_decode(signature_base64, buffer);

@@ -2194,7 +2194,7 @@ TEST(Sync_MultipleServers)
 }
 
 
-TEST_IF(Sync_ReadOnlyClient, false)
+TEST(Sync_ReadOnlyClient)
 {
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);

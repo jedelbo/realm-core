@@ -121,6 +121,103 @@ std::string short_token_fmt(const std::string& str, size_t cutoff = 30)
 }
 
 
+// Name of the query parameter in which sync::Client passes the access token in
+// the WebSocket upgrade request.
+constexpr std::string_view g_access_token_query_param = "baas_at";
+
+// Tokens longer than this are rejected before any decoding takes place.
+constexpr std::size_t g_max_access_token_size = 16 * 1024;
+
+// Finds the value of the access token query parameter in a request path, if
+// any. The value is returned still percent-encoded.
+std::optional<std::string_view> find_access_token_query_value(std::string_view path)
+{
+    auto query_begin = path.find('?');
+    if (query_begin == std::string_view::npos)
+        return std::nullopt;
+    std::string_view query = path.substr(query_begin + 1);
+    while (!query.empty()) {
+        auto end = query.find('&');
+        std::string_view param = query.substr(0, end);
+        auto eq = param.find('=');
+        if (eq != std::string_view::npos && param.substr(0, eq) == g_access_token_query_param)
+            return param.substr(eq + 1);
+        if (end == std::string_view::npos)
+            break;
+        query.remove_prefix(end + 1);
+    }
+    return std::nullopt;
+}
+
+// Decodes `%XX` escapes and passes every other character through unchanged.
+// sync::Client sends the token without percent-encoding, so characters such as
+// '+', '/', '=', and ':' must be accepted as they are. Returns nullopt for a
+// malformed escape.
+std::optional<std::string> percent_decode_lenient(std::string_view in)
+{
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        if (in[i] != '%') {
+            out += in[i];
+            continue;
+        }
+        if (i + 2 >= in.size())
+            return std::nullopt;
+        int hi = hex(in[i + 1]), lo = hex(in[i + 2]);
+        if (hi < 0 || lo < 0)
+            return std::nullopt;
+        out += char(hi * 16 + lo);
+        i += 2;
+    }
+    return out;
+}
+
+// Extracts the signed access token from a sync WebSocket upgrade request. The
+// authorization header takes precedence over the query parameter. Returns
+// nullopt if no token is present or if it cannot be decoded.
+std::optional<std::string> extract_access_token(const HTTPRequest& request, const std::string& header_name)
+{
+    if (auto i = request.headers.find(header_name); i != request.headers.end()) {
+        util::Optional<StringData> token = _impl::parse_authorization_header(i->second);
+        if (!token)
+            return std::nullopt;
+        return std::string(*token);
+    }
+    if (auto value = find_access_token_query_value(request.path)) {
+        if (value->empty() || value->size() > 3 * g_max_access_token_size)
+            return std::nullopt;
+        // Valid tokens never contain '%', so decoding is harmless for clients
+        // that do not percent-encode the token.
+        return percent_decode_lenient(*value);
+    }
+    return std::nullopt;
+}
+
+// Returns a copy of the request with any access token replaced, so that the
+// request can be logged without leaking credentials.
+HTTPRequest redact_access_token(const HTTPRequest& request, const std::string& header_name)
+{
+    HTTPRequest copy = request;
+    if (auto i = copy.headers.find(header_name); i != copy.headers.end())
+        i->second = "<redacted>";
+    if (auto value = find_access_token_query_value(copy.path)) {
+        auto pos = std::size_t(value->data() - copy.path.data());
+        copy.path.replace(pos, value->size(), "<redacted>");
+    }
+    return copy;
+}
+
+
 class HttpListHeaderValueParser {
 public:
     HttpListHeaderValueParser(std::string_view string) noexcept
@@ -796,6 +893,69 @@ public:
         return m_access_control;
     }
 
+    bool authentication_required() const noexcept
+    {
+        return !m_config.allow_unauthenticated;
+    }
+
+    // Verifies a signed access token presented by a client. Returns the
+    // parsed token if it is acceptable. Otherwise returns nullopt and sets
+    // `reason` to a short description suitable for logging (it never contains
+    // the token or any data from it).
+    std::optional<AccessToken> verify_access_token(const std::optional<std::string>& signed_token,
+                                                   std::string_view& reason) const
+    {
+        REALM_ASSERT(authentication_required());
+        if (!m_has_public_key) {
+            reason = "server has no public key";
+            return std::nullopt;
+        }
+        if (!signed_token || signed_token->empty()) {
+            reason = "no access token";
+            return std::nullopt;
+        }
+        if (signed_token->size() > g_max_access_token_size) {
+            reason = "access token too large";
+            return std::nullopt;
+        }
+        AccessToken::ParseError error = AccessToken::ParseError::none;
+        util::Optional<AccessToken> token;
+        try {
+            token = m_access_control.verify_access_token(*signed_token, &error); // Throws
+        }
+        catch (const std::exception&) {
+            // Never let a malformed token take down the event loop.
+            reason = "access token verification failed";
+            return std::nullopt;
+        }
+        switch (error) {
+            case AccessToken::ParseError::none:
+                break;
+            case AccessToken::ParseError::invalid_base64:
+                reason = "invalid Base64 in access token";
+                return std::nullopt;
+            case AccessToken::ParseError::invalid_json:
+                reason = "invalid JSON in access token";
+                return std::nullopt;
+            case AccessToken::ParseError::invalid_jwt:
+                reason = "invalid JWT format";
+                return std::nullopt;
+            case AccessToken::ParseError::invalid_signature:
+                reason = "access token signature does not match";
+                return std::nullopt;
+        }
+        REALM_ASSERT(token);
+        if (token->expires == 0 && m_config.require_token_expiry) {
+            reason = "access token has no expiry";
+            return std::nullopt;
+        }
+        if (token->expired(token_expiration_clock_now())) {
+            reason = "access token expired";
+            return std::nullopt;
+        }
+        return std::optional<AccessToken>(std::move(*token));
+    }
+
     ProtocolVersionRange get_protocol_version_range() const noexcept
     {
         return m_protocol_version_range;
@@ -979,6 +1139,7 @@ private:
     std::mt19937_64 m_random;
     const std::size_t m_max_upload_backlog;
     const std::string m_root_dir;
+    const bool m_has_public_key;
     const AccessControl m_access_control;
     const ProtocolVersionRange m_protocol_version_range;
 
@@ -1079,7 +1240,8 @@ public:
     SyncConnection(ServerImpl& serv, std::int_fast64_t id, std::unique_ptr<network::Socket>&& socket,
                    std::unique_ptr<network::ssl::Stream>&& ssl_stream,
                    std::unique_ptr<network::ReadAheadBuffer>&& read_ahead_buffer, int client_protocol_version,
-                   std::string client_user_agent, std::string remote_endpoint, std::string appservices_request_id)
+                   std::string client_user_agent, std::string remote_endpoint, std::string appservices_request_id,
+                   std::optional<AccessToken> access_token)
         : logger_ptr{std::make_shared<util::PrefixLogger>(util::LogCategory::server, make_logger_prefix(id),
                                                           serv.logger_ptr)} // Throws
         , logger{*logger_ptr}
@@ -1093,6 +1255,7 @@ public:
         , m_client_user_agent{std::move(client_user_agent)}
         , m_remote_endpoint{std::move(remote_endpoint)}
         , m_appservices_request_id{std::move(appservices_request_id)}
+        , m_access_token{std::move(access_token)}
     {
         // Make the output buffer stream throw std::bad_alloc if it fails to
         // expand the buffer
@@ -1134,6 +1297,29 @@ public:
     {
         return m_remote_endpoint;
     }
+
+    // Returns true if the session may proceed with an operation requiring
+    // `privilege` on the Realm at `virt_path`. Always true when the server
+    // runs with `allow_unauthenticated`.
+    bool is_permitted(Privilege privilege, const std::string& virt_path) const noexcept
+    {
+        if (!m_access_token)
+            return !m_server.authentication_required();
+        return m_server.get_access_control().can(*m_access_token, privilege, virt_path);
+    }
+
+    bool is_admin() const noexcept
+    {
+        if (!m_access_token)
+            return !m_server.authentication_required();
+        return m_server.get_access_control().is_admin(*m_access_token);
+    }
+
+    // Closes the connection (asking the client to reconnect) if the access
+    // token has expired. Returns true if the connection may continue. When the
+    // client reconnects it must present a fresh token, or it will be refused
+    // with HTTP 401, which tells it to refresh its credentials.
+    bool check_access_token_not_expired();
 
     const std::shared_ptr<util::Logger>& websocket_get_logger() noexcept final
     {
@@ -1324,6 +1510,15 @@ private:
     const std::string m_remote_endpoint;
 
     const std::string m_appservices_request_id;
+
+    // The verified access token of this connection. Empty if, and only if
+    // the server runs with `allow_unauthenticated`.
+    const std::optional<AccessToken> m_access_token;
+
+    // Fires when m_access_token expires.
+    std::optional<network::DeadlineTimer> m_token_expiry_timer;
+
+    void initiate_token_expiry_timer();
 
     // A queue of sessions that have enlisted for an opportunity to send a
     // message. Sessions will be served in the order that they enlist. A session
@@ -1664,7 +1859,10 @@ private:
     {
         StringData path = request.path;
 
-        logger.debug("HTTP request received, request = %1", request);
+        if (logger.would_log(util::Logger::Level::debug)) {
+            logger.debug("HTTP request received, request = %1",
+                         redact_access_token(request, m_server.get_config().authorization_header_name)); // Throws
+        }
 
         m_is_sending = true;
         m_last_activity_at = steady_clock_now();
@@ -1690,6 +1888,19 @@ private:
             handle_503_service_unavailable(request, "The server does not accept sync "
                                                     "connections"); // Throws
             return;
+        }
+
+        // Authenticate before doing any other work for the client.
+        std::optional<AccessToken> access_token;
+        if (m_server.authentication_required()) {
+            std::string_view reason;
+            access_token = m_server.verify_access_token(
+                extract_access_token(request, m_server.get_config().authorization_header_name), reason); // Throws
+            if (!access_token) {
+                logger.info("Rejecting sync connection: %1", reason);              // Throws
+                handle_text_response(HTTPStatus::Unauthorized, "Unauthorized\n"); // Throws
+                return;
+            }
         }
 
         util::Optional<std::string> sec_websocket_protocol = websocket::read_sec_websocket_protocol(request);
@@ -1854,7 +2065,8 @@ private:
                 logger.error("The header Sec-WebSocket-Key is missing");
             }
 
-            logger.error("The HTTP request with the error is:\n%1", request);
+            logger.error("The HTTP request with the error is:\n%1",
+                         redact_access_token(request, m_server.get_config().authorization_header_name));
             logger.error("Check the proxy configuration and make sure that the "
                          "HTTP request is a valid Websocket request.");
             close_due_to_error(ec);
@@ -1871,7 +2083,7 @@ private:
         }
 
         auto handler = [protocol_version = m_negotiated_protocol_version, user_agent = std::move(user_agent),
-                        this](std::error_code ec) {
+                        access_token = std::move(access_token), this](std::error_code ec) mutable {
             // If the operation is aborted, the socket object may have been destroyed.
             if (ec != util::error::operation_aborted) {
                 if (ec) {
@@ -1882,7 +2094,7 @@ private:
                 std::unique_ptr<SyncConnection> sync_conn = std::make_unique<SyncConnection>(
                     m_server, m_id, std::move(m_socket), std::move(m_ssl_stream), std::move(m_read_ahead_buffer),
                     protocol_version, std::move(user_agent), std::move(m_remote_endpoint),
-                    get_appservices_request_id()); // Throws
+                    get_appservices_request_id(), std::move(access_token)); // Throws
                 SyncConnection& sync_conn_ref = *sync_conn;
                 m_server.add_sync_connection(m_id, std::move(sync_conn));
                 m_server.remove_http_connection(m_id);
@@ -2287,7 +2499,22 @@ public:
             return false;
         }
 
-        // The user has proper permissions at this stage.
+        // Clients can only declare themselves as subservers if they have
+        // admin rights.
+        if (REALM_UNLIKELY(is_subserver && !m_connection.is_admin())) {
+            logger.error("Permission denied: Client without admin rights cannot declare itself as "
+                         "subserver (path='%1')",
+                         path); // Throws
+            error = ProtocolError::permission_denied;
+            return false;
+        }
+
+        if (REALM_UNLIKELY(!m_connection.is_permitted(Privilege::Download, path))) {
+            logger.error("Permission denied (message_type='bind', permission='download', path='%1')",
+                         path); // Throws
+            error = ProtocolError::permission_denied;
+            return false;
+        }
 
         m_server_file = server.get_or_create_file(path); // Throws
 
@@ -2450,6 +2677,21 @@ public:
                       "locked_server_version=%3, num_changesets=%4)",
                       progress_client_version, progress_server_version, locked_server_version,
                       upload_changesets.size()); // Throws
+
+        // UPLOAD permission is only checked if there are actually changesets in
+        // the UPLOAD message. If the UPLOAD message is empty, it means only
+        // that the client is reporting its download progress to the server, so
+        // we want to react to that, such that history can be compacted, even
+        // for read-only clients.
+        if (!upload_changesets.empty()) {
+            const std::string& virt_path = m_server_file->get_virt_path();
+            if (REALM_UNLIKELY(!m_connection.is_permitted(Privilege::Upload, virt_path))) {
+                logger.error("Permission denied (message_type='upload', permission='upload', path='%1')",
+                             virt_path); // Throws
+                error = ProtocolError::permission_denied;
+                return false;
+            }
+        }
 
         // We are unable to reproduce the cursor object for the upload progress
         // when the protocol version is less than 29, because the client does
@@ -3787,6 +4029,7 @@ ServerImpl::ServerImpl(const std::string& root_dir, util::Optional<sync::PKey> p
     , m_config{std::move(config)}
     , m_max_upload_backlog{determine_max_upload_backlog(config)}
     , m_root_dir{root_dir} // Throws
+    , m_has_public_key{bool(pkey)}
     , m_access_control{std::move(pkey)}
     , m_protocol_version_range{determine_protocol_version_range(config)}                 // Throws
     , m_file_access_cache{m_config.max_open_files, logger, *this, config.encryption_key} // Throws
@@ -3870,6 +4113,18 @@ void ServerImpl::start()
     logger.info("Connection reaper interval: %1 ms", m_config.connection_reaper_interval); // Throws
     logger.info("Connection soft close timeout: %1 ms", m_config.soft_close_timeout);      // Throws
     logger.debug("Authorization header name: %1", m_config.authorization_header_name);     // Throws
+    if (m_config.allow_unauthenticated) {
+        logger.warn("Access token verification is DISABLED (allow_unauthenticated = true). "
+                    "Any client can read and write every Realm on this server."); // Throws
+    }
+    else if (!m_has_public_key) {
+        logger.error("No public key for access token verification was provided, and "
+                     "allow_unauthenticated is false: every sync connection will be rejected."); // Throws
+    }
+    else {
+        logger.info("Access token verification: enabled (require token expiry: %1)",
+                    m_config.require_token_expiry); // Throws
+    }
 
     m_realm_names = _impl::find_realm_files(m_root_dir); // Throws
 
@@ -4187,8 +4442,41 @@ void SyncConnection::initiate()
     m_last_activity_at = steady_clock_now();
     logger.debug("Sync Connection initiated");
     m_websocket.initiate_server_websocket_after_handshake();
+    initiate_token_expiry_timer(); // Throws
     send_log_message(util::Logger::Level::info, "Client connection established with server", 0,
                      m_appservices_request_id);
+}
+
+
+void SyncConnection::initiate_token_expiry_timer()
+{
+    if (!m_access_token || m_access_token->expires == 0)
+        return;
+    auto expires_at = std::chrono::system_clock::time_point{std::chrono::seconds{m_access_token->expires}};
+    auto now = m_server.token_expiration_clock_now();
+    // Add one second, because AccessToken::expired() is true only strictly
+    // after the expiry time.
+    auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(expires_at - now) + std::chrono::seconds(1);
+    if (delay < std::chrono::milliseconds::zero())
+        delay = std::chrono::milliseconds::zero();
+    m_token_expiry_timer.emplace(m_server.get_service());
+    m_token_expiry_timer->async_wait(delay, [this](Status status) {
+        if (status == ErrorCodes::OperationAborted)
+            return;
+        check_access_token_not_expired(); // Throws
+    });                                   // Throws
+}
+
+
+bool SyncConnection::check_access_token_not_expired()
+{
+    if (!m_access_token || !m_access_token->expired(m_server.token_expiration_clock_now()))
+        return true;
+    if (!m_is_closing) {
+        logger.detail("Access token expired, closing connection"); // Throws
+        initiate_soft_close();                                     // Throws
+    }
+    return false;
 }
 
 
@@ -4256,6 +4544,8 @@ void SyncConnection::receive_bind_message(session_ident_type session_ident, std:
                                           std::string signed_user_token, bool need_client_file_ident,
                                           bool is_subserver)
 {
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
     auto p = m_sessions.emplace(session_ident, nullptr); // Throws
     bool was_inserted = p.second;
     if (REALM_UNLIKELY(!was_inserted)) {
@@ -4288,6 +4578,8 @@ void SyncConnection::receive_ident_message(session_ident_type session_ident, fil
                                            version_type scan_client_version, version_type latest_server_version,
                                            salt_type latest_server_version_salt)
 {
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
     auto i = m_sessions.find(session_ident);
     if (REALM_UNLIKELY(i == m_sessions.end())) {
         bad_session_ident("IDENT", session_ident); // Throws
@@ -4326,6 +4618,8 @@ void SyncConnection::receive_upload_message(session_ident_type session_ident, ve
                                             version_type progress_server_version, version_type locked_server_version,
                                             const UploadChangesets& upload_changesets)
 {
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
     auto i = m_sessions.find(session_ident);
     if (REALM_UNLIKELY(i == m_sessions.end())) {
         bad_session_ident("UPLOAD", session_ident); // Throws
@@ -4356,6 +4650,8 @@ void SyncConnection::receive_upload_message(session_ident_type session_ident, ve
 
 void SyncConnection::receive_mark_message(session_ident_type session_ident, request_ident_type request_ident)
 {
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
     auto i = m_sessions.find(session_ident);
     if (REALM_UNLIKELY(i == m_sessions.end())) {
         bad_session_ident("MARK", session_ident);

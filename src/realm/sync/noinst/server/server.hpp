@@ -106,7 +106,34 @@ public:
         /// authorization_header_name sets the name of the HTTP header used to
         /// receive the Realm access token. The value of the HTTP header is
         /// "Bearer <token>"
+        ///
+        /// The client may alternatively pass the token as the `baas_at` query
+        /// parameter of the WebSocket upgrade request (this is what
+        /// sync::Client does). If both are present, the header is used.
         std::string authorization_header_name = "Authorization";
+
+        /// Access tokens are verified against the public key passed to the
+        /// Server constructor when a client opens a sync connection. A
+        /// connection whose token is missing, malformed, wrongly signed, or
+        /// expired is rejected with HTTP 401. A verified token then governs
+        /// what the connection's sessions may do: BIND needs download
+        /// permission for the requested path, a non-empty UPLOAD needs upload
+        /// permission, and declaring a session as a subserver needs admin
+        /// rights. The connection is closed when its token expires.
+        ///
+        /// If no public key is given, every sync connection is rejected,
+        /// unless `allow_unauthenticated` is true.
+        ///
+        /// Setting `allow_unauthenticated` to true turns off access token
+        /// verification and all permission checks: any client that can reach
+        /// the server can read and write every Realm in it. Only use it for
+        /// tests or on a fully trusted network.
+        bool allow_unauthenticated = false;
+
+        /// If true, access tokens that never expire (no `expires`/`exp`
+        /// field, or a null value) are rejected. Recommended for servers
+        /// reachable from untrusted networks.
+        bool require_token_expiry = false;
 
         /// The listening socket accepts TLS/SSL connections if `ssl` is
         /// true, and non-secure tcp connections otherwise.
