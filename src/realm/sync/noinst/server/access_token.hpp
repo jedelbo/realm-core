@@ -56,6 +56,11 @@ struct AccessToken {
 
     std::uint_least32_t access = 0; // bitfield, see sync::PrivilegeLevel
 
+    /// The `token_use` claim, if present. realm-token-issuer sets it to
+    /// "access" for access tokens and "refresh" for refresh tokens. Only
+    /// tokens without it, or with "access", may be used to sync.
+    util::Optional<std::string> token_use;
+
     bool expired(std::chrono::system_clock::time_point now) const noexcept;
 
     static bool parseJWT(StringData signed_access_token, AccessToken&, ParseError&, Verifier* = nullptr);

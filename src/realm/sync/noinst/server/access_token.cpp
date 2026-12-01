@@ -61,6 +61,9 @@ struct AccessTokenParser {
                 else if (escaped_key == "app_id" || escaped_key == "appId") {
                     state_stack.push(await_app_id);
                 }
+                else if (escaped_key == "token_use") {
+                    state_stack.push(await_token_use);
+                }
                 else {
                     state_stack.push(skip_value);
                 }
@@ -135,6 +138,13 @@ struct AccessTokenParser {
                 state_stack.pop();
                 break;
             }
+            case await_token_use: {
+                if (event.type != JSONEvent::string)
+                    return JSONError::unexpected_token;
+                m_token.token_use = std::string(event.escaped_string_value());
+                state_stack.pop();
+                break;
+            }
             case await_path: {
                 if (event.type != JSONEvent::string)
                     return JSONError::unexpected_token;
@@ -177,6 +187,7 @@ private:
         await_expires,
         await_app_id,
         await_path,
+        await_token_use,
         await_sync_label,
         await_access,
         await_access_strings,

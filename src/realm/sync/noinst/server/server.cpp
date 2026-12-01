@@ -945,6 +945,12 @@ public:
                 return std::nullopt;
         }
         REALM_ASSERT(token);
+        if (token->token_use && *token->token_use != "access") {
+            // For example a refresh token from realm-token-issuer. It has no
+            // path claim, so it would otherwise count as an admin token.
+            reason = "not an access token";
+            return std::nullopt;
+        }
         if (token->expires == 0 && m_config.require_token_expiry) {
             reason = "access token has no expiry";
             return std::nullopt;
