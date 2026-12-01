@@ -1,0 +1,746 @@
+#include <realm/sync/noinst/server/token_issuer.hpp>
+
+#include <realm/sync/network/http.hpp>
+#include <realm/sync/network/network_ssl.hpp>
+#include <realm/util/base64.hpp>
+#include <realm/util/buffer.hpp>
+#include <realm/util/to_string.hpp>
+
+#include <external/json/json.hpp>
+
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+
+#include <cstdio>
+#include <fstream>
+#include <limits>
+#include <sstream>
+
+#ifdef _WIN32
+#include <filesystem>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+using namespace realm;
+using namespace realm::sync;
+using namespace realm::sync::token_issuer;
+
+namespace {
+
+constexpr std::size_t g_salt_size = 16;
+constexpr std::size_t g_hash_size = 32;
+constexpr std::size_t g_max_password_size = 1024;
+
+// Limits applied when reading parameters back from a stored hash, so that a
+// damaged or tampered user file cannot make a login allocate huge amounts of
+// memory.
+constexpr unsigned g_min_log2_N = 10;
+constexpr unsigned g_max_log2_N = 20;
+constexpr std::uint64_t g_max_scrypt_memory = std::uint64_t(1) << 30; // 1 GiB
+
+std::string base64(const void* data, std::size_t size)
+{
+    std::string out(util::base64_encoded_size(size), '\0');
+    std::size_t n = util::base64_encode({static_cast<const char*>(data), size}, {out.data(), out.size()});
+    out.resize(n);
+    return out;
+}
+
+std::string base64url(std::string_view data)
+{
+    std::string out = base64(data.data(), data.size());
+    for (char& c : out) {
+        if (c == '+')
+            c = '-';
+        else if (c == '/')
+            c = '_';
+    }
+    while (!out.empty() && out.back() == '=')
+        out.pop_back();
+    return out;
+}
+
+std::uint64_t scrypt_memory(std::uint64_t N, std::uint64_t r, std::uint64_t p)
+{
+    // As computed by OpenSSL: 128 * r * (N + p + 2) bytes, plus some slack.
+    return 128 * r * (N + p + 2) + (1 << 20);
+}
+
+bool scrypt(std::string_view password, const unsigned char* salt, std::size_t salt_size, std::uint64_t N,
+            std::uint64_t r, std::uint64_t p, unsigned char* out, std::size_t out_size)
+{
+    return EVP_PBE_scrypt(password.data(), password.size(), salt, salt_size, N, r, p, scrypt_memory(N, r, p), out,
+                          out_size) == 1;
+}
+
+std::vector<std::string_view> split(std::string_view s, char sep)
+{
+    std::vector<std::string_view> parts;
+    for (;;) {
+        auto i = s.find(sep);
+        parts.push_back(s.substr(0, i));
+        if (i == std::string_view::npos)
+            return parts;
+        s.remove_prefix(i + 1);
+    }
+}
+
+std::optional<std::uint64_t> parse_uint(std::string_view s, std::uint64_t max)
+{
+    if (s.empty() || s.size() > 10)
+        return std::nullopt;
+    std::uint64_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9')
+            return std::nullopt;
+        v = v * 10 + std::uint64_t(c - '0');
+    }
+    if (v > max)
+        return std::nullopt;
+    return v;
+}
+
+bool is_name_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+           c == '-';
+}
+
+} // unnamed namespace
+
+
+// ---------------------------------------------------------------------------
+// Passwords
+
+std::string token_issuer::hash_password(std::string_view password, const ScryptParams& params)
+{
+    if (password.size() > g_max_password_size)
+        throw InvalidInput("Password too long");
+    unsigned log2_N = 0;
+    while ((std::uint64_t(1) << log2_N) < params.N)
+        ++log2_N;
+    if ((std::uint64_t(1) << log2_N) != params.N || log2_N < g_min_log2_N || log2_N > g_max_log2_N ||
+        params.r == 0 || params.p == 0)
+        throw InvalidInput("Invalid scrypt parameters");
+
+    unsigned char salt[g_salt_size];
+    if (RAND_bytes(salt, int(sizeof salt)) != 1)
+        throw CryptoError("Could not generate a random salt");
+    unsigned char hash[g_hash_size];
+    if (!scrypt(password, salt, sizeof salt, params.N, params.r, params.p, hash, sizeof hash))
+        throw CryptoError("scrypt failed");
+
+    std::ostringstream out;
+    out << "scrypt$" << log2_N << '$' << params.r << '$' << params.p << '$' << base64(salt, sizeof salt) << '$'
+        << base64(hash, sizeof hash);
+    return out.str();
+}
+
+
+bool token_issuer::verify_password(std::string_view password, std::string_view encoded_hash)
+{
+    if (password.size() > g_max_password_size)
+        return false;
+    auto parts = split(encoded_hash, '$');
+    if (parts.size() != 6 || parts[0] != "scrypt")
+        return false;
+    auto log2_N = parse_uint(parts[1], g_max_log2_N);
+    auto r = parse_uint(parts[2], 1024);
+    auto p = parse_uint(parts[3], 1024);
+    if (!log2_N || *log2_N < g_min_log2_N || !r || *r == 0 || !p || *p == 0)
+        return false;
+    std::uint64_t N = std::uint64_t(1) << *log2_N;
+    if (scrypt_memory(N, *r, *p) > g_max_scrypt_memory)
+        return false;
+    auto salt = util::base64_decode_to_vector(parts[4]);
+    auto expected = util::base64_decode_to_vector(parts[5]);
+    if (!salt || salt->empty() || !expected || expected->size() != g_hash_size)
+        return false;
+
+    unsigned char actual[g_hash_size];
+    if (!scrypt(password, reinterpret_cast<const unsigned char*>(salt->data()), salt->size(), N, *r, *p, actual,
+                sizeof actual))
+        return false;
+    return CRYPTO_memcmp(actual, expected->data(), g_hash_size) == 0;
+}
+
+
+// ---------------------------------------------------------------------------
+// Validation
+
+bool token_issuer::is_valid_username(std::string_view name)
+{
+    if (name.empty() || name.size() > 64)
+        return false;
+    for (char c : name) {
+        if (!is_name_char(c))
+            return false;
+    }
+    return true;
+}
+
+bool token_issuer::is_valid_realm_path(std::string_view path)
+{
+    if (path.size() < 2 || path.size() > 256 || path[0] != '/')
+        return false;
+    for (std::string_view segment : split(path.substr(1), '/')) {
+        if (segment.empty() || segment == "." || segment == "..")
+            return false;
+        for (char c : segment) {
+            if (!is_name_char(c))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool token_issuer::is_acceptable_new_password(std::string_view password)
+{
+    return password.size() >= 8 && password.size() <= g_max_password_size;
+}
+
+bool token_issuer::is_valid_access(const std::vector<std::string>& access)
+{
+    if (access.empty() || access.size() > 2)
+        return false;
+    for (auto& a : access) {
+        if (a != "download" && a != "upload")
+            return false;
+    }
+    return !(access.size() == 2 && access[0] == access[1]);
+}
+
+
+// ---------------------------------------------------------------------------
+// User store
+
+UserStore UserStore::load(const std::string& file)
+{
+    UserStore store;
+    std::ifstream in(file, std::ios::binary);
+    if (!in) {
+        if (std::FILE* f = std::fopen(file.c_str(), "r")) {
+            // Exists but could not be opened as a stream.
+            std::fclose(f);
+            throw InvalidInput("Cannot read user file: " + file);
+        }
+        return store; // no file yet
+    }
+    nlohmann::json doc;
+    try {
+        in >> doc;
+        if (!doc.is_object() || doc.value("version", 0) != 1 || !doc.contains("users") ||
+            !doc["users"].is_object())
+            throw InvalidInput("Unsupported user file format");
+        for (auto& [name, entry] : doc["users"].items()) {
+            if (!is_valid_username(name))
+                throw InvalidInput("Invalid username in user file");
+            UserRecord rec;
+            rec.password_hash = entry.at("password").get<std::string>();
+            rec.access = entry.at("access").get<std::vector<std::string>>();
+            if (entry.contains("path") && !entry["path"].is_null())
+                rec.path = entry["path"].get<std::string>();
+            if (!is_valid_access(rec.access) || (rec.path && !is_valid_realm_path(*rec.path)) ||
+                rec.password_hash.rfind("scrypt$", 0) != 0)
+                throw InvalidInput("Invalid entry in user file");
+            store.m_users.emplace(name, std::move(rec));
+        }
+    }
+    catch (const nlohmann::json::exception&) {
+        throw InvalidInput("Malformed user file: " + file);
+    }
+    return store;
+}
+
+
+void UserStore::save(const std::string& file) const
+{
+    nlohmann::json users = nlohmann::json::object();
+    for (auto& [name, rec] : m_users) {
+        nlohmann::json entry = {{"password", rec.password_hash}, {"access", rec.access}};
+        if (rec.path)
+            entry["path"] = *rec.path;
+        users[name] = std::move(entry);
+    }
+    nlohmann::json doc = {{"version", 1}, {"users", std::move(users)}};
+    std::string text = doc.dump(2) + "\n";
+
+    std::string tmp = file + ".tmp";
+#ifdef _WIN32
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << text;
+        out.flush();
+        if (!out)
+            throw std::runtime_error("Cannot write " + tmp);
+    }
+    std::filesystem::rename(tmp, file); // replaces an existing file
+#else
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        throw std::runtime_error("Cannot write " + tmp);
+    ::fchmod(fd, 0600); // in case the temporary file already existed
+    std::size_t written = 0;
+    while (written < text.size()) {
+        ssize_t n = ::write(fd, text.data() + written, text.size() - written);
+        if (n <= 0) {
+            ::close(fd);
+            ::unlink(tmp.c_str());
+            throw std::runtime_error("Cannot write " + tmp);
+        }
+        written += std::size_t(n);
+    }
+    if (::fsync(fd) != 0 || ::close(fd) != 0) {
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("Cannot write " + tmp);
+    }
+    if (::rename(tmp.c_str(), file.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("Cannot replace " + file);
+    }
+#endif
+}
+
+
+void UserStore::set_user(std::string_view name, std::string_view password, std::vector<std::string> access,
+                         std::optional<std::string> path, const ScryptParams& params)
+{
+    if (!is_valid_username(name))
+        throw InvalidInput("Invalid username (use 1-64 characters from A-Z a-z 0-9 . _ -)");
+    if (!is_acceptable_new_password(password))
+        throw InvalidInput("Password must be between 8 and 1024 bytes");
+    if (!is_valid_access(access))
+        throw InvalidInput("Access must be 'download', 'upload', or both");
+    if (path && !is_valid_realm_path(*path))
+        throw InvalidInput("Invalid Realm path (e.g. /users/alice)");
+
+    UserRecord rec;
+    rec.password_hash = hash_password(password, params);
+    rec.access = std::move(access);
+    rec.path = std::move(path);
+    m_users.insert_or_assign(std::string(name), std::move(rec));
+}
+
+
+bool UserStore::remove_user(std::string_view name)
+{
+    auto i = m_users.find(name);
+    if (i == m_users.end())
+        return false;
+    m_users.erase(i);
+    return true;
+}
+
+
+const UserRecord* UserStore::find(std::string_view name) const
+{
+    auto i = m_users.find(name);
+    return i == m_users.end() ? nullptr : &i->second;
+}
+
+
+// ---------------------------------------------------------------------------
+// Tokens
+
+std::string token_issuer::issue_token(const PKey& private_key, std::string_view username, const UserRecord& user,
+                                      std::chrono::system_clock::time_point now, std::chrono::seconds ttl)
+{
+    auto iat = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+    nlohmann::json header = {{"alg", "RS256"}, {"typ", "JWT"}};
+    nlohmann::json claims = {
+        {"sub", std::string(username)}, {"access", user.access}, {"iat", iat}, {"exp", iat + ttl.count()}};
+    if (user.path)
+        claims["path"] = *user.path;
+
+    std::string signing_input = base64url(header.dump()) + "." + base64url(claims.dump());
+    util::Buffer<unsigned char> signature;
+    private_key.sign(BinaryData{signing_input.data(), signing_input.size()}, signature); // Throws
+    return signing_input + "." +
+           base64url(std::string_view(reinterpret_cast<const char*>(signature.data()), signature.size()));
+}
+
+
+// ---------------------------------------------------------------------------
+// HTTP service
+
+namespace {
+
+constexpr std::size_t g_max_connections = 128;
+constexpr std::chrono::seconds g_connection_timeout{10};
+
+bool is_loopback(const network::Endpoint& endpoint)
+{
+    std::string addr = util::to_string(endpoint.address());
+    return addr.rfind("127.", 0) == 0 || addr == "::1";
+}
+
+} // unnamed namespace
+
+
+struct TokenService::Impl {
+    class Connection;
+
+    Impl(UserStore users, PKey key, Config config)
+        : m_users(std::move(users))
+        , m_key(std::move(key))
+        , m_config(std::move(config))
+        , m_logger(m_config.logger ? m_config.logger : std::make_shared<util::StderrLogger>())
+        , m_acceptor(m_service)
+    {
+        if (!m_key.can_sign())
+            throw InvalidInput("The token service needs a private key");
+        // Unknown users and locked-out users are checked against this hash, so
+        // that their response takes as long as a real password check.
+        m_dummy_hash = hash_password("dummy password for timing equalisation");
+    }
+
+    void start();
+    void initiate_accept();
+    void handle_request(Connection&, const HTTPRequest&);
+    void remove_connection(std::int_fast64_t id);
+
+    std::chrono::system_clock::time_point now() const
+    {
+        return m_config.clock ? m_config.clock->now() : std::chrono::system_clock::now();
+    }
+
+    // Checks the credentials and returns a token, or nullopt.
+    std::optional<std::string> login(const std::string& username, const std::string& password);
+
+    UserStore m_users;
+    PKey m_key;
+    Config m_config;
+    std::shared_ptr<util::Logger> m_logger;
+    std::string m_dummy_hash;
+
+    network::Service m_service;
+    network::Acceptor m_acceptor;
+    std::unique_ptr<network::ssl::Context> m_ssl_context;
+    std::map<std::int_fast64_t, std::unique_ptr<Connection>> m_connections;
+    std::unique_ptr<Connection> m_next_connection;
+    std::int_fast64_t m_next_id = 0;
+
+    struct LoginFailures {
+        unsigned count = 0;
+        std::chrono::system_clock::time_point locked_until;
+    };
+    std::map<std::string, LoginFailures, std::less<>> m_failures; // only for existing users
+};
+
+
+class TokenService::Impl::Connection {
+public:
+    Connection(Impl& service, std::int_fast64_t id)
+        : m_service(service)
+        , m_id(id)
+        , m_socket(service.m_service)
+        , m_timer(service.m_service)
+        , m_http(*this, service.m_logger)
+    {
+        if (service.m_ssl_context)
+            m_ssl = std::make_unique<network::ssl::Stream>(m_socket, *service.m_ssl_context,
+                                                           network::ssl::Stream::server);
+    }
+
+    network::Socket& socket() noexcept
+    {
+        return m_socket;
+    }
+
+    void initiate()
+    {
+        m_timer.async_wait(g_connection_timeout, [this](Status status) {
+            if (status.is_ok())
+                close();
+        });
+        if (m_ssl) {
+            m_ssl->async_handshake([this](std::error_code ec) {
+                if (ec == util::error::operation_aborted)
+                    return;
+                if (ec) {
+                    close();
+                    return;
+                }
+                receive();
+            });
+        }
+        else {
+            receive();
+        }
+    }
+
+    void respond(HTTPStatus status, nlohmann::json body)
+    {
+        HTTPResponse response;
+        response.status = status;
+        response.headers["Content-Type"] = "application/json";
+        response.headers["Cache-Control"] = "no-store";
+        response.headers["Connection"] = "close";
+        response.body = body.dump();
+        response.headers["Content-Length"] = util::to_string(response.body->size());
+        m_http.async_send_response(response, [this](std::error_code ec) {
+            if (ec != util::error::operation_aborted)
+                close();
+        });
+    }
+
+    // Used by HTTPServer
+    template <class H>
+    void async_write(const char* data, std::size_t size, H handler)
+    {
+        if (m_ssl)
+            m_ssl->async_write(data, size, std::move(handler));
+        else
+            m_socket.async_write(data, size, std::move(handler));
+    }
+    template <class H>
+    void async_read(char* buffer, std::size_t size, H handler)
+    {
+        if (m_ssl)
+            m_ssl->async_read(buffer, size, m_read_ahead, std::move(handler));
+        else
+            m_socket.async_read(buffer, size, m_read_ahead, std::move(handler));
+    }
+    template <class H>
+    void async_read_until(char* buffer, std::size_t size, char delim, H handler)
+    {
+        if (m_ssl)
+            m_ssl->async_read_until(buffer, size, delim, m_read_ahead, std::move(handler));
+        else
+            m_socket.async_read_until(buffer, size, delim, m_read_ahead, std::move(handler));
+    }
+
+private:
+    void receive()
+    {
+        m_http.async_receive_request([this](HTTPRequest request, std::error_code ec) {
+            if (ec == util::error::operation_aborted)
+                return;
+            if (ec) {
+                if (ec.category() == make_error_code(HTTPParserError::BadRequest).category()) {
+                    // Malformed or oversized request
+                    respond(HTTPStatus::BadRequest, {{"error", "invalid_request"}});
+                }
+                else {
+                    close(); // connection closed or failed
+                }
+                return;
+            }
+            m_service.handle_request(*this, request);
+        });
+    }
+
+    void close()
+    {
+        if (m_closing)
+            return;
+        m_closing = true;
+        // Destroy the connection outside of any of its own handlers.
+        m_service.m_service.post([&service = m_service, id = m_id](Status) {
+            service.remove_connection(id);
+        });
+    }
+
+    Impl& m_service;
+    const std::int_fast64_t m_id;
+    network::Socket m_socket;
+    network::DeadlineTimer m_timer;
+    network::ReadAheadBuffer m_read_ahead;
+    std::unique_ptr<network::ssl::Stream> m_ssl;
+    HTTPServer<Connection> m_http;
+    bool m_closing = false;
+};
+
+
+void TokenService::Impl::start()
+{
+    if (!m_config.tls_certificate_path.empty() || !m_config.tls_private_key_path.empty()) {
+        m_ssl_context = std::make_unique<network::ssl::Context>();
+        m_ssl_context->use_certificate_chain_file(m_config.tls_certificate_path); // Throws
+        m_ssl_context->use_private_key_file(m_config.tls_private_key_path);       // Throws
+    }
+
+    network::Resolver resolver{m_service};
+    network::Resolver::Query query(m_config.listen_address, m_config.listen_port,
+                                   network::Resolver::Query::passive | network::Resolver::Query::address_configured);
+    network::Endpoint::List endpoints = resolver.resolve(query); // Throws
+    if (endpoints.begin() == endpoints.end())
+        throw std::runtime_error("Could not resolve listen address");
+    const network::Endpoint& endpoint = *endpoints.begin();
+
+    if (!m_ssl_context && !m_config.allow_insecure_http && !is_loopback(endpoint)) {
+        throw InvalidInput("Refusing to accept passwords over plain HTTP on a non-loopback address. "
+                           "Configure TLS, listen on a loopback address behind a TLS proxy, or set "
+                           "allow_insecure_http.");
+    }
+
+    m_acceptor.open(endpoint.protocol());                                  // Throws
+    m_acceptor.set_option(network::SocketBase::reuse_address(true));       // Throws
+    m_acceptor.bind(endpoint);                                             // Throws
+    m_acceptor.listen();                                                   // Throws
+    auto local = m_acceptor.local_endpoint();
+    m_logger->info("Token service listening on %1:%2 (%3)", local.address(), local.port(),
+                   m_ssl_context ? "HTTPS" : "plain HTTP");
+    m_logger->info("Users: %1, token lifetime: %2 s", m_users.users().size(), m_config.token_ttl.count());
+    initiate_accept();
+}
+
+
+void TokenService::Impl::initiate_accept()
+{
+    m_next_connection = std::make_unique<Connection>(*this, ++m_next_id);
+    m_acceptor.async_accept(m_next_connection->socket(), [this](std::error_code ec) {
+        if (ec == util::error::operation_aborted)
+            return;
+        if (!ec) {
+            if (m_connections.size() >= g_max_connections) {
+                m_logger->warn("Too many connections, dropping new connection");
+                m_next_connection.reset(); // closes the socket
+            }
+            else {
+                Connection& conn = *m_next_connection;
+                m_connections.emplace(m_next_id, std::move(m_next_connection));
+                conn.initiate();
+            }
+        }
+        initiate_accept();
+    });
+}
+
+
+void TokenService::Impl::remove_connection(std::int_fast64_t id)
+{
+    m_connections.erase(id);
+}
+
+
+std::optional<std::string> TokenService::Impl::login(const std::string& username, const std::string& password)
+{
+    auto now = this->now();
+    const UserRecord* user = m_users.find(username);
+    LoginFailures* failures = nullptr;
+    bool locked = false;
+    if (user) {
+        failures = &m_failures[username];
+        locked = failures->locked_until > now;
+    }
+
+    if (!user || locked) {
+        // Same cost as a real check, so the response time does not reveal
+        // whether the user exists or is locked out.
+        verify_password(password, m_dummy_hash);
+        if (locked)
+            m_logger->info("Login rejected: account temporarily locked");
+        else
+            m_logger->info("Login failed");
+        return std::nullopt;
+    }
+
+    if (!verify_password(password, user->password_hash)) {
+        if (++failures->count >= m_config.max_failed_logins) {
+            failures->count = 0;
+            failures->locked_until = now + m_config.lockout_duration;
+            m_logger->warn("Too many failed logins, locking account for %1 s",
+                           m_config.lockout_duration.count());
+        }
+        m_logger->info("Login failed");
+        return std::nullopt;
+    }
+
+    m_failures.erase(username);
+    m_logger->info("Token issued");
+    return issue_token(m_key, username, *user, now, m_config.token_ttl);
+}
+
+
+void TokenService::Impl::handle_request(Connection& conn, const HTTPRequest& request)
+{
+    std::string_view path = request.path;
+    path = path.substr(0, path.find('?'));
+    if (path != "/token") {
+        conn.respond(HTTPStatus::NotFound, {{"error", "not_found"}});
+        return;
+    }
+    if (request.method != HTTPMethod::Post) {
+        conn.respond(HTTPStatus::MethodNotAllowed, {{"error", "method_not_allowed"}});
+        return;
+    }
+    auto content_type = request.headers.find("Content-Type");
+    if (content_type == request.headers.end() || content_type->second.rfind("application/json", 0) != 0 ||
+        !request.body) {
+        conn.respond(HTTPStatus::BadRequest, {{"error", "invalid_request"}});
+        return;
+    }
+
+    std::string username, password;
+    try {
+        auto body = nlohmann::json::parse(*request.body);
+        if (!body.is_object() || !body.contains("username") || !body.contains("password") ||
+            !body["username"].is_string() || !body["password"].is_string())
+            throw std::invalid_argument("missing fields");
+        username = body["username"].get<std::string>();
+        password = body["password"].get<std::string>();
+    }
+    catch (const std::exception&) {
+        conn.respond(HTTPStatus::BadRequest, {{"error", "invalid_request"}});
+        return;
+    }
+    if (!is_valid_username(username) || password.empty() || password.size() > g_max_password_size) {
+        conn.respond(HTTPStatus::BadRequest, {{"error", "invalid_request"}});
+        return;
+    }
+
+    std::optional<std::string> token;
+    try {
+        token = login(username, password);
+    }
+    catch (const std::exception& e) {
+        m_logger->error("Could not issue token: %1", e.what());
+        conn.respond(HTTPStatus::InternalServerError, {{"error", "server_error"}});
+        return;
+    }
+    if (!token) {
+        conn.respond(HTTPStatus::Unauthorized, {{"error", "invalid_grant"}});
+        return;
+    }
+    conn.respond(HTTPStatus::Ok, {{"access_token", std::move(*token)},
+                                  {"token_type", "Bearer"},
+                                  {"expires_in", m_config.token_ttl.count()}});
+}
+
+
+TokenService::TokenService(UserStore users, PKey private_key, Config config)
+    : m_impl(std::make_unique<Impl>(std::move(users), std::move(private_key), std::move(config)))
+{
+}
+
+TokenService::~TokenService()
+{
+    // Connections refer to the service, so destroy them first.
+    m_impl->m_connections.clear();
+    m_impl->m_next_connection.reset();
+}
+
+void TokenService::start()
+{
+    m_impl->start();
+}
+
+network::Endpoint TokenService::listen_endpoint() const
+{
+    return m_impl->m_acceptor.local_endpoint();
+}
+
+void TokenService::run()
+{
+    m_impl->m_service.run();
+}
+
+void TokenService::stop() noexcept
+{
+    m_impl->m_service.stop();
+}

@@ -106,6 +106,63 @@ PKey PKey::load_public(BinaryData pem_buffer)
     return result;
 }
 
+static key_type load_private_from_bio(BIO* bio)
+{
+    // A passphrase-protected key makes OpenSSL prompt on the terminal.
+    auto key = as_unique_ptr(PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr), EVP_PKEY_free);
+    if (key == nullptr)
+        throw CryptoError{"Not a valid private key."};
+    if (EVP_PKEY_base_id(key.get()) != EVP_PKEY_RSA)
+        throw CryptoError{"Not an RSA private key."};
+    return key_type{key.release(), EVP_PKEY_free};
+}
+
+PKey PKey::load_private(const std::string& pemfile)
+{
+    int (*bio_free)(BIO*) = BIO_free; // silences warning on VS2017
+    auto bio = as_unique_ptr(BIO_new_file(pemfile.c_str(), "r"), bio_free);
+    if (bio == nullptr)
+        throw CryptoError{std::string("Could not read PEM file: ") + pemfile};
+
+    PKey result;
+    result.m_impl->key = load_private_from_bio(bio.get());
+    result.m_impl->both_parts = true;
+    return result;
+}
+
+PKey PKey::load_private(BinaryData pem_buffer)
+{
+    std::size_t size = pem_buffer.size();
+    int (*bio_free)(BIO*) = BIO_free; // silences a warning on VS2017
+    REALM_ASSERT_RELEASE(int(size) <= std::numeric_limits<int>::max());
+    auto bio = as_unique_ptr(BIO_new_mem_buf(const_cast<char*>(pem_buffer.data()), int(size)), bio_free);
+
+    PKey result;
+    result.m_impl->key = load_private_from_bio(bio.get());
+    result.m_impl->both_parts = true;
+    return result;
+}
+
+void PKey::sign(BinaryData message, util::Buffer<unsigned char>& signature) const
+{
+    if (!can_sign())
+        throw CryptoError{"Cannot sign (no private key)."};
+    auto ctx = as_unique_ptr(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (ctx == nullptr || EVP_DigestSignInit(ctx.get(), nullptr, EVP_sha256(), nullptr, m_impl->key.get()) != 1)
+        throw CryptoError{"Error initializing signature."};
+    auto data = reinterpret_cast<const unsigned char*>(message.data());
+    std::size_t size = 0;
+    if (EVP_DigestSign(ctx.get(), nullptr, &size, data, message.size()) != 1)
+        throw CryptoError{"Error signing message."};
+    signature.set_size(size);
+    if (EVP_DigestSign(ctx.get(), signature.data(), &size, data, message.size()) != 1)
+        throw CryptoError{"Error signing message."};
+    // The actual signature may be shorter than the maximum. (set_size()
+    // would discard the contents, so use resize().)
+    if (size != signature.size())
+        signature.resize(size, 0, size, 0);
+}
+
 bool PKey::can_sign() const noexcept
 {
     return m_impl->both_parts;

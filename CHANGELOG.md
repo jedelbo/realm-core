@@ -21,6 +21,8 @@
 * The test sync server (`sync::Server`) verifies access tokens again. The token is checked during the WebSocket handshake (`baas_at` query parameter or `Authorization: Bearer` header), and per-path download/upload permissions are enforced on BIND and UPLOAD. Connections are closed when their token expires. Without a public key the server now rejects all connections unless `Server::Config::allow_unauthenticated` is set. New option `Server::Config::require_token_expiry`.
 * Fixed a crash in the sync server when a client sent an access token with an empty signature (`base64_decode()` asserted on empty input).
 * The sync server no longer writes access tokens to its log.
+* Added `realm-token-issuer` (target `RealmTokenIssuer`, needs OpenSSL): a small service that exchanges a username and password for an RS256 access token accepted by the sync server. Users are kept in a JSON file with scrypt password hashes.
+* Implemented `PKey::load_private()` and `PKey::sign()` for the OpenSSL backend (previously declared but only defined in the stub backend).
 
 ----------------------------------------------
 

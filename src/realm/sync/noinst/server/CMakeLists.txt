@@ -36,3 +36,16 @@ elseif(REALM_HAVE_OPENSSL)
 else()
     target_sources(SyncServer PRIVATE crypto_server_stub.cpp)
 endif()
+
+# Token issuing service: exchanges a username and password for an access
+# token signed with the private key matching the sync server's public key.
+# Needs OpenSSL (for scrypt password hashing and RSA signing).
+if(REALM_HAVE_OPENSSL)
+    add_library(TokenIssuer STATIC EXCLUDE_FROM_ALL token_issuer.cpp token_issuer.hpp)
+    add_library(Realm::TokenIssuer ALIAS TokenIssuer)
+    target_link_libraries(TokenIssuer PUBLIC SyncServer OpenSSL::Crypto)
+
+    add_executable(RealmTokenIssuer EXCLUDE_FROM_ALL token_issuer_tool.cpp)
+    set_target_properties(RealmTokenIssuer PROPERTIES OUTPUT_NAME "realm-token-issuer")
+    target_link_libraries(RealmTokenIssuer TokenIssuer)
+endif()
