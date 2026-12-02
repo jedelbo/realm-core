@@ -37,6 +37,7 @@
 * `App` keeps its files in `<base_file_path>/realm-sync/<app id>/` instead of `mongodb-realm/<app id>/`, and no longer looks for Realm files in older layouts (the Realm Object Server's, or named by a hash of the partition value).
 * Removed the audit feature (`AuditConfig`, `RealmConfig::audit_config`, `Realm::audit_context()`), which needed partition-based sync and was only built on Apple platforms. The `Object` constructors no longer take a parent object and column, and the unimplemented `realm_config_set_audit_factory()` is removed from the C API.
 * The sync server holds one Realm per App. The sync session binds to the path in the `path` claim of the user's access token, or `/<app id>` if there is none. `SyncConfig::partition_value` and its constructors are gone (`SyncConfig(user)` and `SyncConfig(user, FLXSyncEnabled)` remain), and a user's Realm file defaults to `<base_file_path>/realm-sync/<app id>/<user id>/default.realm`. A refresh refused with 403 (the user's grant for the app was taken away) logs the user out. C API: `realm_sync_config_new()` takes only the user, and `realm_sync_session_get_partition_value()` is removed.
+* Added `realm-sync-client` (target `RealmSyncClient`, needs libuv): a command-line client that logs in at a token issuer with `App` and syncs an app's Realm of notes with `realm-sync-server` (`--help`). The issuer tells it where the sync server is. The login is kept in memory only, and the refresh token is revoked when the client exits.
 
 ----------------------------------------------
 

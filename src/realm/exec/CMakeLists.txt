@@ -78,3 +78,18 @@ set_target_properties(RealmDump PROPERTIES
 install(TARGETS ${ExecTargetsToInstall}
         COMPONENT runtime
         DESTINATION bin)
+
+# Command-line sync client: logs in at realm-token-issuer and syncs a Realm
+# with realm-sync-server. Runs on a libuv event loop (for notifications).
+if(REALM_ENABLE_SYNC AND NOT EMSCRIPTEN AND NOT APPLE AND NOT ANDROID AND NOT WINDOWS_STORE)
+    find_package(LibUV)
+    if(LibUV_FOUND)
+        add_executable(RealmSyncClient EXCLUDE_FROM_ALL realm_sync_client.cpp)
+        set_target_properties(RealmSyncClient PROPERTIES
+            OUTPUT_NAME "realm-sync-client"
+            DEBUG_POSTFIX ${CMAKE_DEBUG_POSTFIX})
+        target_link_libraries(RealmSyncClient ObjectStore LibUV::LibUV)
+    else()
+        message(STATUS "libuv not found: not building realm-sync-client")
+    endif()
+endif()
