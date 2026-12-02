@@ -25,6 +25,7 @@
 * Tokens from `realm-token-issuer` carry a `token_use` claim (`access` or `refresh`). The sync server refuses tokens whose `token_use` is present and is not `access`, so that a refresh token, which has no `path` claim, cannot be taken for an admin token.
 * Implemented `PKey::load_private()` and `PKey::sign()` for the OpenSSL backend (previously declared but only defined in the stub backend).
 * Added `realm-sync-server` (target `RealmSyncServer`): runs `sync::Server` as a standalone program, configured from the command line (`--help`). Refuses plain `ws://` on non-loopback addresses unless `--allow-insecure-transport` is given.
+* Added `tools/run-sync-server.sh`: starts `realm-token-issuer` and `realm-sync-server` together from one data directory, creating the signing key pair on first start, and wraps the issuer's user and app management (`add-user`, `remove-user`, `grant`, `revoke`, `map-app`, `unmap-app`, `list-users`, `list-apps`). It passes `ws(s)://ADDRESS:SYNC_PORT/realm-sync` to the issuer as the sync route, or `--sync-url`, which is required with a wildcard `--address`.
 
 ----------------------------------------------
 
