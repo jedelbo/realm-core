@@ -764,19 +764,6 @@ TEST_CASE("C API (non-database)", "[c_api]") {
         std::string base_url = "https://path/to/app";
         std::string base_url2 = "https://some/other/path";
         auto transport = std::make_shared<UnitTestTransport>(request_timeout);
-        transport->set_expected_options({{"device",
-                                          {{"appId", "app_id_123"},
-                                           {"platform", util::get_library_platform()},
-                                           {"platformVersion", "some_platform_version"},
-                                           {"sdk", "some_sdk_name"},
-                                           {"sdkVersion", "some_sdk_version"},
-                                           {"cpuArch", util::get_library_cpu_arch()},
-                                           {"deviceName", "some_device_name"},
-                                           {"deviceVersion", "some_device_version"},
-                                           {"frameworkName", "some_framework_name"},
-                                           {"frameworkVersion", "some_framework_version"},
-                                           {"coreVersion", REALM_VERSION_STRING},
-                                           {"bundleId", "some_bundle_id"}}}});
         transport->set_base_url(base_url);
         auto http_transport = realm_http_transport(transport);
         auto app_config = cptr(realm_app_config_new("app_id_123", &http_transport));
@@ -849,8 +836,7 @@ TEST_CASE("C API (non-database)", "[c_api]") {
         realm_user_t* sync_user;
         auto user_data_free = [](realm_userdata_t) {};
 
-        // Verify the values above are included in the login request
-        auto credentials = cptr(realm_app_credentials_new_anonymous(true));
+        auto credentials = cptr(realm_app_credentials_new_email_password("alice", {"password", 8}));
         realm_app_log_in_with_credentials(
             test_app.get(), credentials.get(),
             [](realm_userdata_t userdata, realm_user_t* user, const realm_app_error_t* error) {

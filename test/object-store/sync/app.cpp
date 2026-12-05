@@ -65,11 +65,15 @@ using namespace Catch::Matchers;
 
 
 namespace {
-std::shared_ptr<User> log_in(std::shared_ptr<App> app, AppCredentials credentials = AppCredentials::anonymous())
+// The token issuer only supports username and password, so by default a new
+// user with a random name logs in
+AppCredentials random_user_credentials()
 {
-    if (auto transport = dynamic_cast<UnitTestTransport*>(app->config().transport.get())) {
-        transport->set_provider_type(credentials.provider_as_string());
-    }
+    return AppCredentials::username_password(random_string(15), "password");
+}
+
+std::shared_ptr<User> log_in(std::shared_ptr<App> app, AppCredentials credentials = random_user_credentials())
+{
     std::shared_ptr<User> user;
     app->log_in_with_credentials(credentials, [&](std::shared_ptr<User> user_arg, Optional<AppError> error) {
         REQUIRE_FALSE(error);
@@ -80,7 +84,7 @@ std::shared_ptr<User> log_in(std::shared_ptr<App> app, AppCredentials credential
     return user;
 }
 
-AppError failed_log_in(std::shared_ptr<App> app, AppCredentials credentials = AppCredentials::anonymous())
+AppError failed_log_in(std::shared_ptr<App> app, AppCredentials credentials = random_user_credentials())
 {
     Optional<AppError> err;
     app->log_in_with_credentials(credentials, [&](std::shared_ptr<User> user, Optional<AppError> error) {
@@ -104,6 +108,12 @@ public:
 };
 } // namespace realm
 
+static nlohmann::json user_json(std::string access_token, std::string user_id = random_string(15))
+{
+    return {{"access_token", access_token}, {"refresh_token", access_token}, {"user_id", user_id}};
+}
+
+#if REALM_ENABLE_AUTH_TESTS
 static const std::string profile_0_name = "Ursus americanus Ursus boeckhi";
 static const std::string profile_0_first_name = "Ursus americanus";
 static const std::string profile_0_last_name = "Ursus boeckhi";
@@ -119,14 +129,6 @@ static const nlohmann::json profile_0 = {
     {"email", profile_0_email},       {"picture_url", profile_0_picture_url}, {"gender", profile_0_gender},
     {"birthday", profile_0_birthday}, {"min_age", profile_0_min_age},         {"max_age", profile_0_max_age}};
 
-static nlohmann::json user_json(std::string access_token, std::string user_id = random_string(15))
-{
-    return {{"access_token", access_token},
-            {"refresh_token", access_token},
-            {"user_id", user_id},
-            {"device_id", "Panda Bear"}};
-}
-
 static nlohmann::json user_profile_json(std::string user_id = random_string(15),
                                         std::string identity_0_id = "Ursus arctos isabellinus",
                                         std::string identity_1_id = "Ursus arctos horribilis",
@@ -138,6 +140,7 @@ static nlohmann::json user_profile_json(std::string user_id = random_string(15),
               {{"id", identity_1_id}, {"provider_type", "lol_wut"}}}},
             {"data", profile_0}};
 }
+#endif // REALM_ENABLE_AUTH_TESTS
 
 static const std::string good_access_token =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
@@ -4469,7 +4472,6 @@ TEST_CASE("app: custom error handling", "[sync][app][custom errors]") {
 // MARK: - Unit Tests
 
 static const std::string bad_access_token = "lolwut";
-static const std::string dummy_device_id = "123400000000000000000000";
 
 TEST_CASE("subscribable unit tests", "[sync][app]") {
     struct Foo : public Subscribable<Foo> {
@@ -4543,30 +4545,21 @@ TEST_CASE("subscribable unit tests", "[sync][app]") {
 TEST_CASE("app: login_with_credentials unit_tests", "[sync][app][user]") {
     auto transport = std::make_shared<UnitTestTransport>();
     OfflineAppSession::Config config{transport};
-    transport->set_profile(profile_0);
 
-    SECTION("login_anonymous good") {
+    SECTION("login good") {
         config.storage_path = util::make_temp_dir();
         config.metadata_mode = AppConfig::MetadataMode::NoEncryption;
         {
             config.delete_storage = false;
             OfflineAppSession oas(config);
             auto app = oas.app();
-            auto user = log_in(app);
+            auto user = log_in(app, AppCredentials::username_password("alice", "password"));
 
-            REQUIRE(user->identities().size() == 1);
-            CHECK(user->identities()[0].id == UnitTestTransport::identity_0_id);
-            UserProfile user_profile = user->user_profile();
-
-            CHECK(user_profile.name() == profile_0_name);
-            CHECK(user_profile.first_name() == profile_0_first_name);
-            CHECK(user_profile.last_name() == profile_0_last_name);
-            CHECK(user_profile.email() == profile_0_email);
-            CHECK(user_profile.picture_url() == profile_0_picture_url);
-            CHECK(user_profile.gender() == profile_0_gender);
-            CHECK(user_profile.birthday() == profile_0_birthday);
-            CHECK(user_profile.min_age() == profile_0_min_age);
-            CHECK(user_profile.max_age() == profile_0_max_age);
+            // The token issuer uses the username as user id
+            CHECK(user->user_id() == "alice");
+            CHECK(user->is_logged_in());
+            CHECK(app->current_user() == user);
+            CHECK(user->identities().empty());
         }
         // assert everything is stored properly between runs
         {
@@ -4575,28 +4568,30 @@ TEST_CASE("app: login_with_credentials unit_tests", "[sync][app][user]") {
             auto app = oas.app();
             REQUIRE(app->all_users().size() == 1);
             auto user = app->all_users()[0];
-            REQUIRE(user->identities().size() == 1);
-            CHECK(user->identities()[0].id == UnitTestTransport::identity_0_id);
-            UserProfile user_profile = user->user_profile();
-
-            CHECK(user_profile.name() == profile_0_name);
-            CHECK(user_profile.first_name() == profile_0_first_name);
-            CHECK(user_profile.last_name() == profile_0_last_name);
-            CHECK(user_profile.email() == profile_0_email);
-            CHECK(user_profile.picture_url() == profile_0_picture_url);
-            CHECK(user_profile.gender() == profile_0_gender);
-            CHECK(user_profile.birthday() == profile_0_birthday);
-            CHECK(user_profile.min_age() == profile_0_min_age);
-            CHECK(user_profile.max_age() == profile_0_max_age);
+            CHECK(user->user_id() == "alice");
+            CHECK(user->is_logged_in());
+            CHECK(app->current_user() == user);
         }
     }
 
-    SECTION("login_anonymous bad") {
+    SECTION("login fetches the sync route") {
+        OfflineAppSession oas(config);
+        auto app = oas.app();
+        CHECK_FALSE(app->sync_manager()->sync_route().second);
+
+        log_in(app);
+
+        auto [sync_route, verified] = app->sync_manager()->sync_route();
+        CHECK(sync_route == UnitTestTransport::sync_route);
+        CHECK(verified);
+    }
+
+    SECTION("login with a malformed JWT") {
         struct transport : UnitTestTransport {
             void send_request_to_server(const Request& request,
                                         util::UniqueFunction<void(const Response&)>&& completion) override
             {
-                if (request.url.find("/login") != std::string::npos) {
+                if (request.url.find("/token") != std::string::npos) {
                     completion({200, 0, {}, user_json(bad_access_token).dump()});
                 }
                 else {
@@ -4614,57 +4609,100 @@ TEST_CASE("app: login_with_credentials unit_tests", "[sync][app][user]") {
         CHECK(error.code() == ErrorCodes::BadToken);
     }
 
-    SECTION("login_anonynous multiple users") {
+    SECTION("login with a wrong password") {
+        struct transport : UnitTestTransport {
+            void send_request_to_server(const Request& request,
+                                        util::UniqueFunction<void(const Response&)>&& completion) override
+            {
+                if (request.url.find("/token") != std::string::npos) {
+                    completion(
+                        {401,
+                         0,
+                         {{"Content-Type", "application/json"}},
+                         nlohmann::json{{"error", "invalid_grant"}, {"error_code", "InvalidPassword"}}.dump()});
+                }
+                else {
+                    UnitTestTransport::send_request_to_server(request, std::move(completion));
+                }
+            }
+        };
+
+        config.transport = instance_of<transport>;
+        OfflineAppSession oas(config);
+        auto error = failed_log_in(oas.app());
+        CHECK(error.code() == ErrorCodes::InvalidPassword);
+        CHECK(error.is_service_error());
+        CHECK(*error.additional_status_code == 401);
+        CHECK(oas.app()->all_users().empty());
+    }
+
+    SECTION("an invalid sync route fails the login") {
+        struct transport : UnitTestTransport {
+            void send_request_to_server(const Request& request,
+                                        util::UniqueFunction<void(const Response&)>&& completion) override
+            {
+                if (request.url.find("/location") != std::string::npos) {
+                    completion({200, 0, {}, nlohmann::json{{"sync_route", "https://some.fake.url"}}.dump()});
+                }
+                else {
+                    UnitTestTransport::send_request_to_server(request, std::move(completion));
+                }
+            }
+        };
+
+        config.transport = instance_of<transport>;
+        OfflineAppSession oas(config);
+        auto error = failed_log_in(oas.app());
+        CHECK(error.code() == ErrorCodes::MalformedJson);
+        CHECK_FALSE(oas.app()->sync_manager()->sync_route().second);
+    }
+
+    SECTION("a transport failure while fetching the location fails the login") {
+        struct transport : UnitTestTransport {
+            void send_request_to_server(const Request& request,
+                                        util::UniqueFunction<void(const Response&)>&& completion) override
+            {
+                if (request.url.find("/location") != std::string::npos) {
+                    completion(AppUtils::make_clienterror_response(ErrorCodes::HTTPError, "Timed out", std::nullopt));
+                }
+                else {
+                    UnitTestTransport::send_request_to_server(request, std::move(completion));
+                }
+            }
+        };
+
+        config.transport = instance_of<transport>;
+        OfflineAppSession oas(config);
+        auto error = failed_log_in(oas.app());
+        CHECK(error.code() == ErrorCodes::HTTPError);
+        CHECK(error.additional_status_code.value_or(0) == 0);
+        CHECK(error.reason() == "Timed out. Unknown HTTP Error: 0");
+        CHECK(oas.app()->all_users().empty());
+    }
+
+    SECTION("logging in again gives the same user") {
         OfflineAppSession oas(config);
         auto app = oas.app();
 
-        auto user1 = log_in(app);
-        auto user2 = log_in(app, AppCredentials::anonymous(false));
-        CHECK(user1 != user2);
-    }
-}
-
-TEST_CASE("app: UserAPIKeyProviderClient unit_tests", "[sync][app][user][api key]") {
-    OfflineAppSession oas({std::make_shared<UnitTestTransport>()});
-    auto client = oas.app()->provider_client<App::UserAPIKeyProviderClient>();
-
-    auto logged_in_user = oas.make_user();
-    bool processed = false;
-    ObjectId obj_id(UnitTestTransport::api_key_id.c_str());
-
-    SECTION("create api key") {
-        client.create_api_key(UnitTestTransport::api_key_name, logged_in_user,
-                              [&](App::UserAPIKey user_api_key, Optional<AppError> error) {
-                                  REQUIRE_FALSE(error);
-                                  CHECK(user_api_key.disabled == false);
-                                  CHECK(user_api_key.id.to_string() == UnitTestTransport::api_key_id);
-                                  CHECK(user_api_key.key == UnitTestTransport::api_key);
-                                  CHECK(user_api_key.name == UnitTestTransport::api_key_name);
-                              });
+        auto user1 = log_in(app, AppCredentials::username_password("alice", "password"));
+        auto user2 = log_in(app, AppCredentials::username_password("alice", "password"));
+        auto user3 = log_in(app, AppCredentials::username_password("bob", "password"));
+        CHECK(user1 == user2);
+        CHECK(user1 != user3);
+        CHECK(app->all_users().size() == 2);
     }
 
-    SECTION("fetch api key") {
-        client.fetch_api_key(obj_id, logged_in_user, [&](App::UserAPIKey user_api_key, Optional<AppError> error) {
-            REQUIRE_FALSE(error);
-            CHECK(user_api_key.disabled == false);
-            CHECK(user_api_key.id.to_string() == UnitTestTransport::api_key_id);
-            CHECK(user_api_key.name == UnitTestTransport::api_key_name);
-        });
-    }
+    SECTION("only username and password are supported") {
+        OfflineAppSession oas(config);
+        auto app = oas.app();
 
-    SECTION("fetch api keys") {
-        client.fetch_api_keys(logged_in_user,
-                              [&](std::vector<App::UserAPIKey> user_api_keys, Optional<AppError> error) {
-                                  REQUIRE_FALSE(error);
-                                  CHECK(user_api_keys.size() == 2);
-                                  for (auto user_api_key : user_api_keys) {
-                                      CHECK(user_api_key.disabled == false);
-                                      CHECK(user_api_key.id.to_string() == UnitTestTransport::api_key_id);
-                                      CHECK(user_api_key.name == UnitTestTransport::api_key_name);
-                                  }
-                                  processed = true;
-                              });
-        CHECK(processed);
+        for (auto& credentials :
+             {AppCredentials::anonymous(), AppCredentials::anonymous(false), AppCredentials::facebook("a_token"),
+              AppCredentials::api_key("a key"), AppCredentials::custom("a_token")}) {
+            auto error = failed_log_in(app, credentials);
+            CHECK(error.code() == ErrorCodes::AuthProviderNotFound);
+        }
+        CHECK(app->all_users().empty());
     }
 }
 
@@ -4672,11 +4710,11 @@ TEST_CASE("app: user_semantics", "[sync][app][user]") {
     OfflineAppSession oas;
     auto app = oas.app();
 
-    const auto login_user_email_pass = [=] {
+    const auto login_bob = [=] {
         return log_in(app, AppCredentials::username_password("bob", "thompson"));
     };
-    const auto login_user_anonymous = [=] {
-        return log_in(app, AppCredentials::anonymous());
+    const auto login_alice = [=] {
+        return log_in(app, AppCredentials::username_password("alice", "smith"));
     };
 
     CHECK(!app->current_user());
@@ -4689,34 +4727,34 @@ TEST_CASE("app: user_semantics", "[sync][app][user]") {
     });
 
     SECTION("current user is populated") {
-        const auto user1 = login_user_anonymous();
+        const auto user1 = login_bob();
         CHECK(app->current_user()->user_id() == user1->user_id());
         CHECK(event_processed == 1);
     }
 
     SECTION("current user is updated on login") {
-        const auto user1 = login_user_anonymous();
+        const auto user1 = login_bob();
         CHECK(app->current_user()->user_id() == user1->user_id());
-        const auto user2 = login_user_email_pass();
+        const auto user2 = login_alice();
         CHECK(app->current_user()->user_id() == user2->user_id());
         CHECK(user1->user_id() != user2->user_id());
         CHECK(event_processed == 2);
     }
 
     SECTION("current user is updated to last used user on logout") {
-        const auto user1 = login_user_anonymous();
+        const auto user1 = login_bob();
         CHECK(app->current_user()->user_id() == user1->user_id());
         CHECK(app->all_users()[0]->state() == SyncUser::State::LoggedIn);
 
-        const auto user2 = login_user_email_pass();
+        const auto user2 = login_alice();
         CHECK(app->all_users()[0]->state() == SyncUser::State::LoggedIn);
         CHECK(app->all_users()[1]->state() == SyncUser::State::LoggedIn);
         CHECK(app->current_user()->user_id() == user2->user_id());
         CHECK(user1 != user2);
 
-        // should reuse existing session
-        const auto user3 = login_user_anonymous();
+        const auto user3 = login_bob();
         CHECK(user3 == user1);
+        CHECK(app->current_user() == user1);
 
         auto user_events_processed = 0;
         auto _ = user3->subscribe([&user_events_processed](auto&) {
@@ -4725,47 +4763,22 @@ TEST_CASE("app: user_semantics", "[sync][app][user]") {
 
         app->log_out([](auto) {});
         CHECK(user_events_processed == 1);
+        CHECK(user1->state() == SyncUser::State::LoggedOut);
         REQUIRE(app->current_user());
         CHECK(app->current_user()->user_id() == user2->user_id());
-
-        CHECK(app->all_users().size() == 1);
-        CHECK(app->all_users()[0]->state() == SyncUser::State::LoggedIn);
 
         CHECK(event_processed == 4);
     }
 
-    SECTION("anon users are removed on logout") {
-        const auto user1 = login_user_anonymous();
-        CHECK(app->current_user()->user_id() == user1->user_id());
-        CHECK(app->all_users()[0]->state() == SyncUser::State::LoggedIn);
-
-        const auto user2 = login_user_anonymous();
-        CHECK(app->all_users()[0]->state() == SyncUser::State::LoggedIn);
-        CHECK(app->all_users().size() == 1);
-        CHECK(app->current_user()->user_id() == user2->user_id());
-        CHECK(user1->user_id() == user2->user_id());
-
-        app->log_out([](auto) {});
-        CHECK(app->all_users().size() == 0);
-
-        CHECK(event_processed == 3);
-    }
-
     SECTION("logout user") {
-        auto user1 = login_user_email_pass();
-        auto user2 = login_user_anonymous();
+        auto user1 = login_bob();
 
-        // Anonymous users are special
-        app->log_out(user2, [](Optional<AppError> error) {
-            REQUIRE_FALSE(error);
-        });
-        CHECK(user2->state() == SyncUser::State::Removed);
-
-        // Other users can be LoggedOut
         app->log_out(user1, [](Optional<AppError> error) {
             REQUIRE_FALSE(error);
         });
         CHECK(user1->state() == SyncUser::State::LoggedOut);
+        CHECK(app->all_users().size() == 1);
+        CHECK(!app->current_user());
 
         // Logging out already logged out users does nothing
         app->log_out(user1, [](Optional<AppError> error) {
@@ -4773,31 +4786,48 @@ TEST_CASE("app: user_semantics", "[sync][app][user]") {
         });
         CHECK(user1->state() == SyncUser::State::LoggedOut);
 
-        app->log_out(user2, [](Optional<AppError> error) {
-            REQUIRE_FALSE(error);
-        });
-        CHECK(user2->state() == SyncUser::State::Removed);
+        // Logging in again revives the user
+        auto user2 = login_bob();
+        CHECK(user2 == user1);
+        CHECK(user1->state() == SyncUser::State::LoggedIn);
 
-        CHECK(event_processed == 4);
+        CHECK(event_processed == 3);
     }
 
     SECTION("unsubscribed observers no longer process events") {
         app->unsubscribe(token);
 
-        const auto user1 = login_user_anonymous();
+        const auto user1 = login_bob();
         CHECK(app->current_user()->user_id() == user1->user_id());
-        CHECK(app->all_users()[0]->state() == SyncUser::State::LoggedIn);
-
-        const auto user2 = login_user_anonymous();
-        CHECK(app->all_users()[0]->state() == SyncUser::State::LoggedIn);
-        CHECK(app->all_users().size() == 1);
+        const auto user2 = login_alice();
         CHECK(app->current_user()->user_id() == user2->user_id());
-        CHECK(user1->user_id() == user2->user_id());
 
         app->log_out([](auto) {});
-        CHECK(app->all_users().size() == 0);
+        CHECK(user2->state() == SyncUser::State::LoggedOut);
 
         CHECK(event_processed == 0);
+    }
+
+    SECTION("an access token refresh is required until the sync route is known") {
+        auto user =
+            app->create_fake_user_for_testing("carol", encode_fake_jwt("access token"), encode_fake_jwt("refresh"));
+        CHECK_FALSE(app->sync_manager()->sync_route().second);
+        CHECK(user->access_token_refresh_required());
+
+        bool processed = false;
+        user->refresh_custom_data([&](Optional<AppError> error) {
+            REQUIRE_FALSE(error);
+            processed = true;
+        });
+        CHECK(processed);
+        CHECK(app->sync_manager()->sync_route().second);
+        CHECK_FALSE(user->access_token_refresh_required());
+
+        // An expired access token still requires a refresh
+        user->update_data_for_testing([](auto& data) {
+            data.access_token = RealmJWT(encode_fake_jwt("token", 123, 456));
+        });
+        CHECK(user->access_token_refresh_required());
     }
 }
 
@@ -4815,8 +4845,7 @@ struct ErrorCheckingTransport : public GenericNetworkTransport {
             completion(Response{200,
                                 0,
                                 {{"content-type", "application/json"}},
-                                "{\"deployment_model\":\"GLOBAL\",\"location\":\"US-VA\",\"hostname\":"
-                                "\"http://some.fake.url\",\"ws_hostname\":\"ws://some.fake.url\"}"});
+                                "{\"sync_route\":\"ws://some.fake.url/realm-sync\"}"});
             return;
         }
 
@@ -4921,11 +4950,11 @@ TEST_CASE("app: switch user", "[sync][app][user]") {
         CHECK(app->all_users().size() == 0);
 
         // Log in user 1
-        auto user_a = log_in(app, AppCredentials::username_password("test@10gen.com", "password"));
+        auto user_a = log_in(app, AppCredentials::username_password("test", "password"));
         CHECK(app->current_user() == user_a);
 
         // Log in user 2
-        auto user_b = log_in(app, AppCredentials::username_password("test2@10gen.com", "password"));
+        auto user_b = log_in(app, AppCredentials::username_password("test2", "password"));
         CHECK(app->current_user() == user_b);
 
         CHECK(app->all_users().size() == 2);
@@ -4944,7 +4973,7 @@ TEST_CASE("app: switch user", "[sync][app][user]") {
         CHECK(app->all_users().size() == 0);
 
         // Log in user 1
-        auto user_a = log_in(app, AppCredentials::username_password("test@10gen.com", "password"));
+        auto user_a = log_in(app, AppCredentials::username_password("test", "password"));
         CHECK(app->current_user() == user_a);
 
         app->log_out([&](Optional<AppError> error) {
@@ -4955,7 +4984,7 @@ TEST_CASE("app: switch user", "[sync][app][user]") {
         CHECK(user_a->state() == SyncUser::State::LoggedOut);
 
         // Log in user 2
-        auto user_b = log_in(app, AppCredentials::username_password("test2@10gen.com", "password"));
+        auto user_b = log_in(app, AppCredentials::username_password("test2", "password"));
         CHECK(app->current_user() == user_b);
         CHECK(app->all_users().size() == 2);
 
@@ -4968,41 +4997,26 @@ TEST_CASE("app: remove user", "[sync][app][user]") {
     OfflineAppSession oas;
     auto app = oas.app();
 
-    SECTION("remove anonymous user") {
+    SECTION("remove logged in user") {
         CHECK(app->all_users().size() == 0);
 
-        // Log in user 1
         auto user_a = log_in(app);
+        CHECK(app->current_user() == user_a);
         CHECK(user_a->state() == SyncUser::State::LoggedIn);
-
-        app->log_out(user_a, [&](Optional<AppError> error) {
-            REQUIRE_FALSE(error);
-            // a logged out anon user will be marked as Removed, not LoggedOut
-            CHECK(user_a->state() == SyncUser::State::Removed);
-        });
-        CHECK(app->all_users().empty());
-
-        app->remove_user(user_a, [&](Optional<AppError> error) {
-            CHECK(error->reason() == "User has already been removed");
-            CHECK(app->all_users().size() == 0);
-        });
-
-        // Log in user 2
-        auto user_b = log_in(app);
-        CHECK(app->current_user() == user_b);
-        CHECK(user_b->state() == SyncUser::State::LoggedIn);
         CHECK(app->all_users().size() == 1);
 
-        app->remove_user(user_b, [&](Optional<AppError> error) {
+        app->remove_user(user_a, [&](Optional<AppError> error) {
             REQUIRE_FALSE(error);
             CHECK(app->all_users().size() == 0);
         });
 
         CHECK(app->current_user() == nullptr);
-
-        // check both handles are no longer valid
         CHECK(user_a->state() == SyncUser::State::Removed);
-        CHECK(user_b->state() == SyncUser::State::Removed);
+
+        app->remove_user(user_a, [&](Optional<AppError> error) {
+            CHECK(error->reason() == "User has already been removed");
+            CHECK(app->all_users().size() == 0);
+        });
     }
 
     SECTION("remove user with credentials") {
@@ -5038,24 +5052,17 @@ TEST_CASE("app: link_user", "[sync][app][user]") {
     OfflineAppSession oas;
     auto app = oas.app();
 
-    auto email = util::format("realm_tests_do_autoverify%1@%2.com", random_string(10), random_string(10));
-    auto password = random_string(10);
+    auto sync_user = log_in(app);
 
-    auto custom_credentials = AppCredentials::facebook("a_token");
-    auto email_pass_credentials = AppCredentials::username_password(email, password);
-
-    auto sync_user = log_in(app, email_pass_credentials);
-    REQUIRE(sync_user->identities().size() == 2);
-    CHECK(sync_user->identities()[0].provider_type == IdentityProviderUsernamePassword);
-
-    SECTION("successful link") {
+    SECTION("linking is not supported") {
         bool processed = false;
-        app->link_user(sync_user, custom_credentials, [&](std::shared_ptr<SyncUser> user, Optional<AppError> error) {
-            REQUIRE_FALSE(error);
-            REQUIRE(user);
-            CHECK(user->user_id() == sync_user->user_id());
-            processed = true;
-        });
+        app->link_user(sync_user, AppCredentials::username_password("other", "password"),
+                       [&](std::shared_ptr<SyncUser> user, Optional<AppError> error) {
+                           REQUIRE(error);
+                           CHECK(error->code() == ErrorCodes::BadRequest);
+                           CHECK(!user);
+                           processed = true;
+                       });
         CHECK(processed);
     }
 
@@ -5065,11 +5072,12 @@ TEST_CASE("app: link_user", "[sync][app][user]") {
         });
 
         bool processed = false;
-        app->link_user(sync_user, custom_credentials, [&](std::shared_ptr<SyncUser> user, Optional<AppError> error) {
-            CHECK(error->reason() == "The specified user is not logged in.");
-            CHECK(!user);
-            processed = true;
-        });
+        app->link_user(sync_user, AppCredentials::facebook("a_token"),
+                       [&](std::shared_ptr<SyncUser> user, Optional<AppError> error) {
+                           CHECK(error->reason() == "The specified user is not logged in.");
+                           CHECK(!user);
+                           processed = true;
+                       });
         CHECK(processed);
     }
 }
@@ -5183,6 +5191,7 @@ TEST_CASE("app: refresh access token unit tests", "[sync][app][user][token]") {
             processed = true;
         });
         CHECK(processed);
+        CHECK(app->current_user()->access_token() == good_access_token);
     }
 
     SECTION("refresh custom data sad path") {
@@ -5217,56 +5226,82 @@ TEST_CASE("app: refresh access token unit tests", "[sync][app][user][token]") {
         CHECK(processed);
     }
 
+    SECTION("rejected refresh token") {
+        struct transport : UnitTestTransport {
+            void send_request_to_server(const Request& request,
+                                        util::UniqueFunction<void(const Response&)>&& completion) override
+            {
+                if (request.url.find("/session") != std::string::npos && request.method == HttpMethod::post) {
+                    completion({401,
+                                0,
+                                {{"Content-Type", "application/json"}},
+                                nlohmann::json{{"error", "invalid_token"}, {"error_code", "InvalidSession"}}.dump()});
+                }
+                else {
+                    UnitTestTransport::send_request_to_server(request, std::move(completion));
+                }
+            }
+        };
+
+        OfflineAppSession oas(OfflineAppSession::Config{instance_of<transport>});
+        auto app = oas.app();
+        auto user = log_in(app);
+
+        bool processed = false;
+        app->refresh_custom_data(user, [&](const Optional<AppError>& error) {
+            REQUIRE(error);
+            CHECK(error->code() == ErrorCodes::InvalidSession);
+            CHECK(*error->additional_status_code == 401);
+            processed = true;
+        });
+        CHECK(processed);
+    }
+
     SECTION("refresh token ensure flow is correct") {
         /*
          Expected flow:
+         Location - fetched before the first request
          Login - this gets access and refresh tokens
-         Get profile - throw back a 401 error
-         Refresh token - get a new token for the user
-         Get profile - get the profile with the new token
+         Refresh token - get a new access token with the refresh token
+         Log out - revoke the refresh token
          */
         struct transport : GenericNetworkTransport {
-            enum class TestState { unknown, location, login, profile_1, refresh, profile_2 };
+            enum class TestState { unknown, location, login, refresh, logout };
             TestingStateMachine<TestState> state{TestState::unknown};
             void send_request_to_server(const Request& request,
                                         util::UniqueFunction<void(const Response&)>&& completion) override
             {
-                if (request.url.find("/login") != std::string::npos) {
+                if (request.url == "https://services.cloud.mongodb.com/token") {
                     CHECK(state.get() == TestState::location);
+                    CHECK(request.method == HttpMethod::post);
+                    CHECK(nlohmann::json::parse(request.body) ==
+                          nlohmann::json{{"username", "alice"}, {"password", "secret"}, {"app_id", "app_id"}});
                     state.transition_to(TestState::login);
-                    completion({200, 0, {}, user_json(good_access_token).dump()});
+                    completion({200, 0, {}, user_json(good_access_token, "alice").dump()});
                 }
-                else if (request.url.find("/profile") != std::string::npos) {
+                else if (request.url == "https://services.cloud.mongodb.com/session") {
                     auto item = AppUtils::find_header("Authorization", request.headers);
-                    CHECK(item);
-                    auto access_token = item->second;
-                    // simulated bad token request
-                    if (access_token.find(good_access_token2) != std::string::npos) {
-                        CHECK(state.get() == TestState::refresh);
-                        state.transition_to(TestState::profile_2);
-                        completion({200, 0, {}, user_profile_json().dump()});
-                    }
-                    else if (access_token.find(good_access_token) != std::string::npos) {
+                    REQUIRE(item);
+                    // The refresh token from the login
+                    CHECK(item->second == "Bearer " + good_access_token);
+                    if (request.method == HttpMethod::post) {
                         CHECK(state.get() == TestState::login);
-                        state.transition_to(TestState::profile_1);
-                        completion({401, 0, {}});
+                        state.transition_to(TestState::refresh);
+                        nlohmann::json json{{"access_token", good_access_token2}};
+                        completion({200, 0, {}, json.dump()});
+                    }
+                    else {
+                        CHECK(request.method == HttpMethod::del);
+                        CHECK(state.get() == TestState::refresh);
+                        state.transition_to(TestState::logout);
+                        completion({204, 0, {}, ""});
                     }
                 }
-                else if (request.url.find("/session") != std::string::npos && request.method == HttpMethod::post) {
-                    CHECK(state.get() == TestState::profile_1);
-                    state.transition_to(TestState::refresh);
-                    nlohmann::json json{{"access_token", good_access_token2}};
-                    completion({200, 0, {}, json.dump()});
-                }
-                else if (request.url.find("/location") != std::string::npos) {
+                else if (request.url == "https://services.cloud.mongodb.com/location") {
                     CHECK(state.get() == TestState::unknown);
                     state.transition_to(TestState::location);
                     CHECK(request.method == HttpMethod::get);
-                    completion({200,
-                                0,
-                                {},
-                                "{\"deployment_model\":\"GLOBAL\",\"location\":\"US-VA\",\"hostname\":"
-                                "\"http://localhost:9090\",\"ws_hostname\":\"ws://localhost:9090\"}"});
+                    completion({200, 0, {}, "{\"sync_route\":\"ws://localhost:9090/realm-sync\"}"});
                 }
                 else {
                     FAIL("Unexpected request in test code" + request.url);
@@ -5274,9 +5309,23 @@ TEST_CASE("app: refresh access token unit tests", "[sync][app][user][token]") {
             }
         };
 
-        OfflineAppSession oas(OfflineAppSession::Config{instance_of<transport>});
+        auto t = std::make_shared<transport>();
+        OfflineAppSession oas(OfflineAppSession::Config{t});
         auto app = oas.app();
-        REQUIRE(log_in(app));
+        auto user = log_in(app, AppCredentials::username_password("alice", "secret"));
+        CHECK(user->access_token() == good_access_token);
+
+        app->refresh_custom_data(user, [&](const Optional<AppError>& error) {
+            REQUIRE_FALSE(error);
+        });
+        CHECK(user->access_token() == good_access_token2);
+        CHECK(app->sync_manager()->sync_route().first == "ws://localhost:9090/realm-sync");
+
+        app->log_out(user, [&](const Optional<AppError>& error) {
+            REQUIRE_FALSE(error);
+        });
+        CHECK(t->state.get() == transport::TestState::logout);
+        CHECK(user->state() == SyncUser::State::LoggedOut);
     }
 }
 
@@ -5324,11 +5373,11 @@ TEST_CASE("app: app released during async operation", "[app][user]") {
     app_config.base_file_path = base_path;
 
     SECTION("login") {
-        transport->endpoint_to_hook = GENERATE("/location", "/login", "/profile");
+        transport->endpoint_to_hook = GENERATE("/location", "/token");
         bool called = false;
         {
             auto app = App::get_app(App::CacheMode::Disabled, app_config);
-            app->log_in_with_credentials(AppCredentials::anonymous(),
+            app->log_in_with_credentials(AppCredentials::username_password("alice", "password"),
                                          [&](std::shared_ptr<SyncUser> user, util::Optional<AppError> error) mutable {
                                              REQUIRE_FALSE(error);
                                              REQUIRE(user);
@@ -5343,7 +5392,7 @@ TEST_CASE("app: app released during async operation", "[app][user]") {
     }
 
     SECTION("access token refresh") {
-        transport->endpoint_to_hook = "/auth/session";
+        transport->endpoint_to_hook = "/session";
         SECTION("directly via user") {
             bool completion_called = false;
             {
@@ -5380,75 +5429,6 @@ TEST_CASE("app: app released during async operation", "[app][user]") {
     }
 
     REQUIRE_FALSE(transport->has_stored());
-}
-
-TEST_CASE("app: make_streaming_request", "[sync][app][streaming]") {
-    constexpr uint64_t timeout_ms = 60000; // this is the default
-    OfflineAppSession oas({std::make_shared<UnitTestTransport>(timeout_ms)});
-    auto app = oas.app();
-
-    auto user = log_in(app);
-
-    using Headers = decltype(Request().headers);
-
-    const auto url_prefix = "https://some.fake.url/api/client/v2.0/app/app_id/functions/call?baas_request="sv;
-    const auto get_request_args = [&](const Request& req) {
-        REQUIRE(req.url.substr(0, url_prefix.size()) == url_prefix);
-        auto args = req.url.substr(url_prefix.size());
-        if (auto amp = args.find('&'); amp != std::string::npos) {
-            args.resize(amp);
-        }
-
-        auto vec = util::base64_decode_to_vector(util::uri_percent_decode(args));
-        REQUIRE(!!vec);
-        auto parsed = bson::parse({vec->data(), vec->size()});
-        REQUIRE(parsed.type() == bson::Bson::Type::Document);
-        auto out = parsed.operator const bson::BsonDocument&();
-        CHECK(out.size() == 3);
-        return out;
-    };
-
-    const auto make_request = [&](std::shared_ptr<User> user, auto&&... args) {
-        auto req = app->make_streaming_request(user, "func", bson::BsonArray{args...}, {"svc"});
-        CHECK(req.method == HttpMethod::get);
-        CHECK(req.body == "");
-        CHECK(req.headers == Headers{{"Accept", "text/event-stream"}});
-        CHECK(req.timeout_ms == timeout_ms);
-
-        auto req_args = get_request_args(req);
-        CHECK(req_args["name"] == "func");
-        CHECK(req_args["service"] == "svc");
-        CHECK(req_args["arguments"] == bson::BsonArray{args...});
-
-        return req;
-    };
-
-    SECTION("no args") {
-        auto req = make_request(nullptr);
-        CHECK(req.url.find('&') == std::string::npos);
-    }
-    SECTION("args") {
-        auto req = make_request(nullptr, "arg1", "arg2");
-        CHECK(req.url.find('&') == std::string::npos);
-    }
-    SECTION("percent encoding") {
-        // These force the base64 encoding to have + and / bytes and = padding, all of which are uri encoded.
-        auto req = make_request(nullptr, ">>>>>?????");
-
-        CHECK(req.url.find('&') == std::string::npos);
-        CHECK_THAT(req.url, ContainsSubstring("%2B"));     // + (from >)
-        CHECK_THAT(req.url, ContainsSubstring("%2F"));     // / (from ?)
-        CHECK_THAT(req.url, ContainsSubstring("%3D"));     // = (tail padding)
-        CHECK(req.url.rfind("%3D") == req.url.size() - 3); // = (tail padding)
-    }
-    SECTION("with user") {
-        auto req = make_request(user, "arg1", "arg2");
-
-        auto amp = req.url.find('&');
-        REQUIRE(amp != std::string::npos);
-        auto tail = req.url.substr(amp);
-        REQUIRE(tail == ("&baas_at=" + user->access_token()));
-    }
 }
 
 TEST_CASE("app: sync_user_profile unit tests", "[sync][app][user]") {

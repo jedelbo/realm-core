@@ -88,6 +88,9 @@ struct AppConfig {
     // HTTP transport for requests to the server. If not set, App uses
     // DefaultNetworkTransport (or the fetch API under Emscripten).
     std::shared_ptr<GenericNetworkTransport> transport;
+    // URL of realm-token-issuer, e.g. "https://auth.example.com:8443". App
+    // logs in with POST /token, refreshes and revokes with /session, and
+    // fetches the sync server's URL from GET /location.
     std::optional<std::string> base_url;
     std::optional<uint64_t> default_request_timeout_ms;
     DeviceInfo device_info;

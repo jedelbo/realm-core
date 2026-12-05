@@ -133,6 +133,18 @@ Response AppUtils::make_apperror_response(const AppError& error)
     }
 
     if (ErrorCodes::error_categories(error.code()).test(ErrorCategory::http_error)) {
+        // Without an HTTP status the request never got an answer, e.g. the
+        // transport timed out. Keep it a client error, or the response would
+        // look like a success with an empty body.
+        if (error.additional_status_code.value_or(0) == 0) {
+            std::string message(error.reason());
+            static constexpr std::string_view suffix = ". Unknown HTTP Error: 0";
+            if (message.size() >= suffix.size() &&
+                message.compare(message.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                message.resize(message.size() - suffix.size());
+            }
+            return make_clienterror_response(error.code(), message, std::nullopt);
+        }
         std::string message;
         // Try to extract the original body from the reason code
         static const char* match = "http error code considered fatal: ";

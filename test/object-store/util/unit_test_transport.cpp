@@ -20,101 +20,76 @@
 
 #include "util/test_utils.hpp"
 
-#include <realm/object-store/util/uuid.hpp>
-#include <realm/object-store/sync/app_credentials.hpp>
 #include <realm/object-store/sync/app_utils.hpp>
-#include <realm/util/platform_info.hpp>
+#include <realm/util/uri.hpp>
 
 #include <catch2/catch_all.hpp>
+
+#include <algorithm>
 
 using namespace realm;
 using namespace realm::app;
 
 static const std::string access_token = encode_fake_jwt("fake access token");
-const std::string UnitTestTransport::api_key = "lVRPQVYBJSIbGos2ZZn0mGaIq1SIOsGaZ5lrcp8bxlR5jg4OGuGwQq1GkektNQ3i";
-const std::string UnitTestTransport::api_key_id = "5e5e6f0abe4ae2a2c2c2d329";
-const std::string UnitTestTransport::api_key_name = "some_api_key_name";
-const std::string UnitTestTransport::auth_route = "https://mongodb.com/unittests";
-const std::string UnitTestTransport::identity_0_id = "Ursus arctos isabellinus";
-const std::string UnitTestTransport::identity_1_id = "Ursus arctos horribilis";
+static const std::string refresh_token = encode_fake_jwt("fake refresh token");
+const std::string UnitTestTransport::sync_route = "wss://some.fake.url/realm-sync";
 
-UnitTestTransport::UnitTestTransport(const std::string& provider_type, uint64_t request_timeout)
-    : m_provider_type(provider_type)
-    , m_request_timeout(request_timeout)
-    , m_options({{"device",
-                  {{"appId", "app_id"},
-                   {"platform", util::get_library_platform()},
-                   {"platformVersion", "Object Store Test Platform Version"},
-                   {"sdk", "SDK Name"},
-                   {"sdkVersion", "SDK Version"},
-                   {"cpuArch", util::get_library_cpu_arch()},
-                   {"deviceName", "Device Name"},
-                   {"deviceVersion", "Device Version"},
-                   {"frameworkName", "Framework Name"},
-                   {"frameworkVersion", "Framework Version"},
-                   {"coreVersion", REALM_VERSION_STRING},
-                   {"bundleId", "Bundle Id"}}}})
+static Response json_response(int status, const nlohmann::json& body)
 {
+    return Response{status, 0, {{"Content-Type", "application/json"}}, body.dump()};
 }
 
-void UnitTestTransport::handle_profile(const Request& request,
-                                       util::UniqueFunction<void(const Response&)>&& completion)
+// The last path segment, so that a base url with a path works too
+static std::string endpoint_of(const std::string& url)
 {
-    CHECK(request.method == HttpMethod::get);
+    std::string path = util::Uri::parse(url).get_path();
+    auto slash = path.rfind('/');
+    return slash == std::string::npos ? path : path.substr(slash);
+}
+
+void UnitTestTransport::check_common(const Request& request)
+{
     auto content_type = AppUtils::find_header("Content-Type", request.headers);
     CHECK(content_type);
-    CHECK(content_type->second == "application/json;charset=utf-8");
-    auto authorization = AppUtils::find_header("Authorization", request.headers);
-    CHECK(authorization);
-    CHECK(authorization->second == "Bearer " + access_token);
-    CHECK(request.body.empty());
+    if (content_type)
+        CHECK(content_type->second == "application/json;charset=utf-8");
     CHECK(request.timeout_ms == m_request_timeout);
+}
 
-    std::string user_id = util::uuid_string();
-    std::string response;
-    // "anon-user" is the value of the IdentityProviderAnonymous constant
-    // which is not available here in non REALM_APP_SERVICES configurations
-    if (m_provider_type == "anon-user") {
-        response = nlohmann::json({{"user_id", user_id},
-                                   {"identities", {{{"id", identity_0_id}, {"provider_type", m_provider_type}}}},
-                                   {"data", m_user_profile}})
-                       .dump();
-    }
-    else {
-        response = nlohmann::json({{"user_id", user_id},
-                                   {"identities",
-                                    {{{"id", identity_0_id}, {"provider_type", m_provider_type}},
-                                     {{"id", identity_1_id}, {"provider_type", "lol_wut"}}}},
-                                   {"data", m_user_profile}})
-                       .dump();
-    }
-
-    completion(Response{200, 0, {}, response});
+// The same rule as realm-token-issuer's
+static bool is_valid_username(const std::string& name)
+{
+    return !name.empty() && name.size() <= 64 && std::all_of(name.begin(), name.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+               c == '-';
+    });
 }
 
 void UnitTestTransport::handle_login(const Request& request, util::UniqueFunction<void(const Response&)>&& completion)
 {
-    CHECK(request.method == HttpMethod::post);
-    auto item = AppUtils::find_header("Content-Type", request.headers);
-    CHECK(item);
-    CHECK(item->second == "application/json;charset=utf-8");
-    CHECK(nlohmann::json::parse(request.body)["options"] == m_options);
+    check_common(request);
+    CHECK(!AppUtils::find_header("Authorization", request.headers));
 
-    CHECK(request.timeout_ms == m_request_timeout);
+    auto body = nlohmann::json::parse(request.body);
+    CHECK(body.size() == 3);
+    REQUIRE(body["username"].is_string());
+    REQUIRE(body["password"].is_string());
+    REQUIRE(body["app_id"].is_string());
+    if (!is_valid_username(body["username"].get<std::string>())) {
+        completion(json_response(400, {{"error", "invalid_request"}}));
+        return;
+    }
 
-    std::string response = nlohmann::json({{"access_token", access_token},
-                                           {"refresh_token", access_token},
-                                           {"user_id", util::uuid_string()},
-                                           {"device_id", "Panda Bear"}})
-                               .dump();
-
-    completion(Response{200, 0, {}, response});
+    completion(json_response(200, {{"user_id", body["username"]},
+                                   {"access_token", access_token},
+                                   {"refresh_token", refresh_token},
+                                   {"token_type", "Bearer"},
+                                   {"expires_in", 1800}}));
 }
 
 void UnitTestTransport::handle_location(const Request& request,
                                         util::UniqueFunction<void(const Response&)>&& completion)
 {
-    CHECK(request.method == HttpMethod::get);
     CHECK(request.timeout_ms == m_request_timeout);
 
     if (m_base_url) {
@@ -122,113 +97,42 @@ void UnitTestTransport::handle_location(const Request& request,
         m_location_called = true;
     }
 
-    // The actual values don't matter
-    std::string response = nlohmann::json({{"deployment_model", "DOESN'T"},
-                                           {"hostname", "https://some.fake.url"},
-                                           {"ws_hostname", "wss://ws.some.fake.url"},
-                                           {"location", "MATTER"}})
-                               .dump();
-
-    completion(Response{200, 0, {}, response});
+    completion(json_response(200, {{"sync_route", sync_route}}));
 }
 
-void UnitTestTransport::handle_create_api_key(const Request& request,
-                                              util::UniqueFunction<void(const Response&)>&& completion)
+void UnitTestTransport::handle_session(const Request& request,
+                                       util::UniqueFunction<void(const Response&)>&& completion)
 {
-    CHECK(request.method == HttpMethod::post);
-    auto item = AppUtils::find_header("Content-Type", request.headers);
-    CHECK(item);
-    CHECK(item->second == "application/json;charset=utf-8");
-    CHECK(nlohmann::json::parse(request.body) == nlohmann::json({{"name", api_key_name}}));
-    CHECK(request.timeout_ms == m_request_timeout);
+    check_common(request);
+    CHECK(request.body.empty());
+    auto authorization = AppUtils::find_header("Authorization", request.headers);
+    CHECK(authorization);
+    if (authorization)
+        CHECK(authorization->second.rfind("Bearer ", 0) == 0);
 
-    std::string response =
-        nlohmann::json({{"_id", api_key_id}, {"key", api_key}, {"name", api_key_name}, {"disabled", false}}).dump();
-
-    completion(Response{200, 0, {}, response});
-}
-
-void UnitTestTransport::handle_fetch_api_key(const Request& request,
-                                             util::UniqueFunction<void(const Response&)>&& completion)
-{
-    CHECK(request.method == HttpMethod::get);
-    auto item = AppUtils::find_header("Content-Type", request.headers);
-    CHECK(item);
-    CHECK(item->second == "application/json;charset=utf-8");
-
-    CHECK(request.body == "");
-    CHECK(request.timeout_ms == m_request_timeout);
-
-    std::string response = nlohmann::json({{"_id", api_key_id}, {"name", api_key_name}, {"disabled", false}}).dump();
-
-    completion(Response{200, 0, {}, response});
-}
-
-void UnitTestTransport::handle_fetch_api_keys(const Request& request,
-                                              util::UniqueFunction<void(const Response&)>&& completion)
-{
-    CHECK(request.method == HttpMethod::get);
-    auto item = AppUtils::find_header("Content-Type", request.headers);
-    CHECK(item);
-    CHECK(item->second == "application/json;charset=utf-8");
-
-    CHECK(request.body == "");
-    CHECK(request.timeout_ms == m_request_timeout);
-
-    auto elements = std::vector<nlohmann::json>();
-    for (int i = 0; i < 2; i++) {
-        elements.push_back({{"_id", api_key_id}, {"name", api_key_name}, {"disabled", false}});
+    if (request.method == HttpMethod::post) {
+        completion(
+            json_response(200, {{"access_token", access_token}, {"token_type", "Bearer"}, {"expires_in", 1800}}));
     }
-
-    completion(Response{200, 0, {}, nlohmann::json(elements).dump()});
-}
-
-void UnitTestTransport::handle_token_refresh(const Request& request,
-                                             util::UniqueFunction<void(const Response&)>&& completion)
-{
-    CHECK(request.method == HttpMethod::post);
-    auto item = AppUtils::find_header("Content-Type", request.headers);
-    CHECK(item);
-    CHECK(item->second == "application/json;charset=utf-8");
-
-    CHECK(request.body == "");
-    CHECK(request.timeout_ms == m_request_timeout);
-
-    auto elements = std::vector<nlohmann::json>();
-    nlohmann::json json{{"access_token", access_token}};
-
-    completion(Response{200, 0, {}, json.dump()});
+    else {
+        completion(Response{204, 0, {}, ""});
+    }
 }
 
 void UnitTestTransport::send_request_to_server(const Request& request,
                                                util::UniqueFunction<void(const Response&)>&& completion)
 {
-    if (request.url.find("/login") != std::string::npos) {
+    auto path = endpoint_of(request.url);
+    if (path == "/token" && request.method == HttpMethod::post) {
         handle_login(request, std::move(completion));
     }
-    else if (request.url.find("/profile") != std::string::npos) {
-        handle_profile(request, std::move(completion));
+    else if (path == "/session" && (request.method == HttpMethod::post || request.method == HttpMethod::del)) {
+        handle_session(request, std::move(completion));
     }
-    else if (request.url.find("/session") != std::string::npos && request.method != HttpMethod::post) {
-        completion(Response{200, 0, {}, ""});
-    }
-    else if (request.url.find("/api_keys") != std::string::npos && request.method == HttpMethod::post) {
-        handle_create_api_key(request, std::move(completion));
-    }
-    else if (request.url.find(util::format("/api_keys/%1", api_key_id)) != std::string::npos &&
-             request.method == HttpMethod::get) {
-        handle_fetch_api_key(request, std::move(completion));
-    }
-    else if (request.url.find("/api_keys") != std::string::npos && request.method == HttpMethod::get) {
-        handle_fetch_api_keys(request, std::move(completion));
-    }
-    else if (request.url.find("/session") != std::string::npos && request.method == HttpMethod::post) {
-        handle_token_refresh(request, std::move(completion));
-    }
-    else if (request.url.find("/location") != std::string::npos && request.method == HttpMethod::get) {
+    else if (path == "/location" && request.method == HttpMethod::get) {
         handle_location(request, std::move(completion));
     }
     else {
-        completion(Response{200, 0, {}, "something arbitrary"});
+        completion(Response{200, 0, {}, ""});
     }
 }

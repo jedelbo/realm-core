@@ -23,25 +23,18 @@
 
 #include <external/json/json.hpp>
 
+/// Answers App's requests the way realm-token-issuer does: GET /location,
+/// POST /token, POST /session and DELETE /session. A login succeeds for any
+/// username and password, and the user id is the username. Other requests get
+/// an empty 200 response.
 class UnitTestTransport : public realm::app::GenericNetworkTransport {
 public:
-    UnitTestTransport(const std::string& provider_type, uint64_t request_timeout);
-
-    explicit UnitTestTransport(const std::string& provider_type = "anon-user")
-        : UnitTestTransport(provider_type, 60000)
-    {
-    }
-    explicit UnitTestTransport(uint64_t request_timeout)
-        : UnitTestTransport("anon-user", request_timeout)
+    explicit UnitTestTransport(uint64_t request_timeout = 60000)
+        : m_request_timeout(request_timeout)
     {
     }
 
-    static const std::string api_key;
-    static const std::string api_key_id;
-    static const std::string api_key_name;
-    static const std::string auth_route;
-    static const std::string identity_0_id;
-    static const std::string identity_1_id;
+    static const std::string sync_route;
 
     void set_base_url(const std::string_view base_url)
     {
@@ -54,46 +47,21 @@ public:
         return m_location_called;
     }
 
-    void set_provider_type(const std::string& provider_type)
-    {
-        m_provider_type = provider_type;
-    }
-
-    void set_profile(nlohmann::json profile)
-    {
-        m_user_profile = std::move(profile);
-    }
-
-    void set_expected_options(nlohmann::json options)
-    {
-        m_options = std::move(options);
-    }
-
     void send_request_to_server(const realm::app::Request& request,
                                 realm::util::UniqueFunction<void(const realm::app::Response&)>&& completion) override;
 
 private:
-    std::string m_provider_type;
     uint64_t m_request_timeout = 60000;
     realm::util::Optional<std::string> m_base_url = realm::util::none;
     bool m_location_called = false;
-    nlohmann::json m_user_profile = nlohmann::json::object();
-    nlohmann::json m_options;
 
-    void handle_profile(const realm::app::Request& request,
-                        realm::util::UniqueFunction<void(const realm::app::Response&)>&& completion);
+    void check_common(const realm::app::Request& request);
     void handle_login(const realm::app::Request& request,
                       realm::util::UniqueFunction<void(const realm::app::Response&)>&& completion);
     void handle_location(const realm::app::Request& request,
                          realm::util::UniqueFunction<void(const realm::app::Response&)>&& completion);
-    void handle_create_api_key(const realm::app::Request& request,
-                               realm::util::UniqueFunction<void(const realm::app::Response&)>&& completion);
-    void handle_fetch_api_key(const realm::app::Request& request,
-                              realm::util::UniqueFunction<void(const realm::app::Response&)>&& completion);
-    void handle_fetch_api_keys(const realm::app::Request& request,
-                               realm::util::UniqueFunction<void(const realm::app::Response&)>&& completion);
-    void handle_token_refresh(const realm::app::Request& request,
-                              realm::util::UniqueFunction<void(const realm::app::Response&)>&& completion);
+    void handle_session(const realm::app::Request& request,
+                        realm::util::UniqueFunction<void(const realm::app::Response&)>&& completion);
 };
 
 #endif // REALM_TEST_UTIL_TRANSPORT_HPP

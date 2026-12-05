@@ -1280,7 +1280,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
         transport->request_hook = [&](const app::Request& req) -> std::optional<app::Response> {
             static constexpr int CURLE_OPERATION_TIMEDOUT = 28;
             std::lock_guard<std::mutex> lock(mutex);
-            if (req.url.find("/auth/session") != std::string::npos) {
+            if (req.url.find("/session") != std::string::npos) {
                 token_refresh_called = true;
                 if (failure == FailureMode::token_not_authorized) {
                     return app::Response{403, 0, {}, "403 not authorized"};
@@ -1504,7 +1504,7 @@ TEST_CASE("Synchronized realm: AutoOpen", "[sync][baas][pbs][async open]") {
     transport->request_hook = [&](const app::Request& req) -> std::optional<app::Response> {
         static constexpr int CURLE_OPERATION_TIMEDOUT = 28;
         std::lock_guard<std::mutex> lock(mutex);
-        if (req.url.find("/auth/session") != std::string::npos) {
+        if (req.url.find("/session") != std::string::npos) {
             token_refresh_called = true;
             if (failure == FailureMode::token_not_authorized) {
                 return app::Response{403, 0, {}, "403 not authorized"};

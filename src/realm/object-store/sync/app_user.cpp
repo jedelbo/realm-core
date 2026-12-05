@@ -152,11 +152,22 @@ bool User::access_token_refresh_required() const
 {
     using namespace std::chrono;
     constexpr size_t buffer_seconds = 5; // arbitrary
-    util::CheckedLockGuard lock(m_mutex);
-    const auto now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count() +
-                     m_seconds_to_adjust_time_for_testing.load(std::memory_order_relaxed);
-    const auto threshold = now - buffer_seconds;
-    return m_data.access_token && m_data.access_token.expires_at < static_cast<int64_t>(threshold);
+    std::shared_ptr<App> app;
+    {
+        util::CheckedLockGuard lock(m_mutex);
+        if (!m_data.access_token)
+            return false;
+        const auto now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count() +
+                         m_seconds_to_adjust_time_for_testing.load(std::memory_order_relaxed);
+        const auto threshold = now - buffer_seconds;
+        if (m_data.access_token.expires_at < static_cast<int64_t>(threshold))
+            return true;
+        app = m_app;
+    }
+    // Until the sync route has been fetched from the token issuer, a refresh is
+    // needed, because the refresh request fetches the location first. The
+    // sync manager is asked outside our lock, so the locks never nest.
+    return app && !app->sync_manager()->sync_route().second;
 }
 
 void User::log_out()

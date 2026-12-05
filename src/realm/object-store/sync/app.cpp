@@ -184,8 +184,6 @@ UniqueFunction<void(const Response&)> handle_default_response(UniqueFunction<voi
     };
 }
 
-constexpr static std::string_view s_base_path = "/api/client/v2.0";
-constexpr static std::string_view s_app_path = "/app";
 constexpr static std::string_view s_auth_path = "/auth";
 constexpr static std::string_view s_sync_path = "/realm-sync";
 constexpr static uint64_t s_default_timeout_ms = 60000;
@@ -285,9 +283,9 @@ App::App(Private, const AppConfig& config)
     if (m_config.base_url) {
         util::Uri::parse(*m_config.base_url);
     }
-    // Setup a baseline set of routes using the provided or default base url
-    // These will be updated when the location info is refreshed prior to sending the
-    // first AppServices HTTP request.
+    // Set up the routes using the provided or default base url. The sync route is
+    // a guess until the location is fetched from the token issuer, which happens
+    // before the first request is sent.
     configure_route(m_base_url, "");
     m_sync_manager->set_sync_route(make_sync_route(), false);
 
@@ -366,8 +364,7 @@ std::string App::get_ws_host_url()
 
 std::string App::make_sync_route(Optional<std::string> ws_host_url)
 {
-    return util::format("%1%2%3/%4%5", ws_host_url.value_or(m_ws_host_url), s_base_path, s_app_path, m_config.app_id,
-                        s_sync_path);
+    return util::format("%1%2", ws_host_url.value_or(m_ws_host_url), s_sync_path);
 }
 
 void App::configure_route(const std::string& host_url, const std::string& ws_host_url)
@@ -377,13 +374,11 @@ void App::configure_route(const std::string& host_url, const std::string& ws_hos
     if (m_ws_host_url.empty())
         m_ws_host_url = App::create_ws_host_url(m_host_url);
 
-    // host_url is the url to the server: e.g., https://services.cloud.mongodb.com or https://localhost:9090
-    // base_route is the baseline client api path: e.g. <host_url>/api/client/v2.0
-    m_base_route = util::format("%1%2", m_host_url, s_base_path);
-    // app_route is the cloud app URL: <host_url>/api/client/v2.0/app/<app_id>
-    m_app_route = util::format("%1%2/%3", m_base_route, s_app_path, m_config.app_id);
-    // auth_route is cloud app auth URL: <host_url>/api/client/v2.0/app/<app_id>/auth
-    m_auth_route = util::format("%1%2", m_app_route, s_auth_path);
+    // The token issuer serves all of its endpoints (/location, /token and
+    // /session) directly below the host url, e.g. https://localhost:9090
+    m_base_route = m_host_url;
+    m_app_route = m_host_url;
+    m_auth_route = m_host_url;
 }
 
 // Create a temporary websocket URL domain using the given host URL
@@ -772,77 +767,49 @@ void App::attach_auth_options(BsonDocument& body)
 void App::log_in_with_credentials(const AppCredentials& credentials, const std::shared_ptr<User>& linking_user,
                                   UniqueFunction<void(const std::shared_ptr<User>&, Optional<AppError>)>&& completion)
 {
-    if (would_log(util::Logger::Level::debug)) {
-        auto app_info = util::format("app_id: %1", m_config.app_id);
-        log_debug("App: log_in_with_credentials: %1", app_info);
-    }
-    // if we try logging in with an anonymous user while there
-    // is already an anonymous session active, reuse it
-    std::shared_ptr<User> anon_user;
-    if (credentials.provider() == AuthProvider::ANONYMOUS) {
-        util::CheckedLockGuard lock(m_user_mutex);
-        for (auto& [_, user] : m_users) {
-            if (user->is_anonymous()) {
-                anon_user = try_lock(*user);
-                if (!anon_user)
-                    continue;
-                m_current_user = user;
-                m_metadata_store->set_current_user(user->user_id());
-                break;
-            }
-        }
-    }
+    log_debug("App: log_in_with_credentials: provider: %1", credentials.provider_as_string());
 
-    if (anon_user) {
-        emit_change_to_subscribers();
-        completion(anon_user, util::none);
-        return;
+    // The token issuer only knows users with a password
+    if (credentials.provider() != AuthProvider::USERNAME_PASSWORD) {
+        return completion(nullptr, AppError(ErrorCodes::AuthProviderNotFound,
+                                            util::format("Authentication provider '%1' is not supported",
+                                                         credentials.provider_as_string())));
     }
-
     if (linking_user) {
-        util::CheckedLockGuard lock(m_user_mutex);
-        if (!verify_user_present(linking_user)) {
-            return completion(nullptr, AppError(ErrorCodes::ClientUserNotFound, "The specified user was not found."));
-        }
+        return completion(nullptr, AppError(ErrorCodes::BadRequest, "Linking users is not supported"));
     }
 
-    // construct the route
-    std::string route = util::format("%1/providers/%2/login%3", auth_route(), credentials.provider_as_string(),
-                                     linking_user ? "?link=true" : "");
-
-    BsonDocument body = credentials.serialize_as_bson();
-    attach_auth_options(body);
+    // The issuer lets the user in if they have been granted this app, and the tokens are for the app's Realm
+    nlohmann::json body;
+    try {
+        auto payload = credentials.serialize_as_bson();
+        body = {{"username", get<std::string>(payload, "username")},
+                {"password", get<std::string>(payload, "password")},
+                {"app_id", m_config.app_id}};
+    }
+    catch (const AppError& e) {
+        return completion(nullptr, e);
+    }
 
     do_request(
-        make_request(HttpMethod::post, std::move(route), linking_user, RequestTokenType::AccessToken,
-                     Bson(body).to_string()),
-        [completion = std::move(completion), credentials, linking_user, self = shared_from_this(),
-         this](auto&&, const Response& response) mutable {
+        make_request(HttpMethod::post, url_for_path("/token"), nullptr, RequestTokenType::NoAuth, body.dump()),
+        [completion = std::move(completion), self = shared_from_this(), this](auto&&,
+                                                                              const Response& response) mutable {
             if (auto error = AppUtils::check_for_errors(response)) {
                 log_error("App: log_in_with_credentials failed: %1 message: %2", response.http_status_code,
                           error->what());
                 return completion(nullptr, std::move(error));
             }
 
-            std::shared_ptr<User> user = linking_user;
+            std::shared_ptr<User> user;
             try {
                 auto json = parse<BsonDocument>(response.body);
-                if (linking_user) {
-                    m_metadata_store->update_user(linking_user->user_id(), [&](auto& data) {
-                        data.access_token = RealmJWT(get<std::string>(json, "access_token"));
-                        // FIXME: should be powered by callback
-                        linking_user->update_backing_data(data);
-                    });
-                }
-                else {
-                    auto user_id = get<std::string>(json, "user_id");
-                    m_metadata_store->create_user(user_id, get<std::string>(json, "refresh_token"),
-                                                  get<std::string>(json, "access_token"),
-                                                  get<std::string>(json, "device_id"));
-                    util::CheckedLockGuard lock(m_user_mutex);
-                    user_data_updated(user_id); // FIXME: needs to be callback from metadata store
-                    user = get_user_for_id(user_id);
-                }
+                auto user_id = get<std::string>(json, "user_id");
+                m_metadata_store->create_user(user_id, get<std::string>(json, "refresh_token"),
+                                              get<std::string>(json, "access_token"), "");
+                util::CheckedLockGuard lock(m_user_mutex);
+                user_data_updated(user_id); // FIXME: needs to be callback from metadata store
+                user = get_user_for_id(user_id);
             }
             catch (const AppError& e) {
                 return completion(nullptr, e);
@@ -853,13 +820,8 @@ void App::log_in_with_credentials(const AppCredentials& credentials, const std::
                                   AppError(ErrorCodes::BadToken, "Could not log in user: received malformed JWT"));
             }
 
-            get_profile(user, [this, completion = std::move(completion)](const std::shared_ptr<User>& user,
-                                                                         Optional<AppError> error) {
-                if (!error) {
-                    switch_user(user);
-                }
-                completion(user, error);
-            });
+            switch_user(user);
+            completion(user, util::none);
         },
         false);
 }
@@ -882,8 +844,7 @@ void App::log_out(const std::shared_ptr<User>& user, SyncUser::State new_state,
     }
 
     log_debug("App: log_out(%1)", user->user_id());
-    auto request =
-        make_request(HttpMethod::del, url_for_path("/auth/session"), user, RequestTokenType::RefreshToken, "");
+    auto request = make_request(HttpMethod::del, url_for_path("/session"), user, RequestTokenType::RefreshToken, "");
 
     m_metadata_store->log_out(user->user_id(), new_state);
     user->update_backing_data(m_metadata_store->get_user(user->user_id()));
@@ -1054,7 +1015,7 @@ std::string App::url_for_path(const std::string& path = "") const
 std::string App::get_app_route(const Optional<std::string>& hostname) const
 {
     if (hostname) {
-        return util::format("%1%2%3/%4", *hostname, s_base_path, s_app_path, m_config.app_id);
+        return trim_base_url(*hostname);
     }
     return m_app_route;
 }
@@ -1119,22 +1080,20 @@ std::optional<AppError> App::update_location(const Response& response, const std
         return error;
     }
 
-    // Update the location info with the data from the response
+    // The token issuer answers with the sync server's websocket URL
     try {
         auto json = parse<BsonDocument>(response.body);
-        auto hostname = get<std::string>(json, "hostname");
-        auto ws_hostname = get<std::string>(json, "ws_hostname");
-        std::optional<std::string> sync_route;
-        read_field(json, "sync_route", sync_route);
+        auto sync_route = get<std::string>(json, "sync_route");
+        if (sync_route.rfind("ws://", 0) != 0 && sync_route.rfind("wss://", 0) != 0) {
+            throw AppError(ErrorCodes::MalformedJson,
+                           util::format("Location response has an invalid sync_route: '%1'", sync_route));
+        }
 
         util::CheckedLockGuard guard(m_route_mutex);
-        // Update the local hostname and path information
-        update_hostname(hostname, ws_hostname, base_url);
+        // Requests keep going to the base url
+        update_hostname("", "", base_url);
         m_location_updated = true;
-        if (!sync_route) {
-            sync_route = make_sync_route();
-        }
-        m_sync_manager->set_sync_route(*sync_route, true);
+        m_sync_manager->set_sync_route(sync_route, true);
     }
     catch (const AppError& ex) {
         return ex;
@@ -1144,8 +1103,9 @@ std::optional<AppError> App::update_location(const Response& response, const std
 
 void App::update_location_and_resend(std::unique_ptr<Request>&& request, IntermediateCompletion&& completion)
 {
-    // Update the location information if a redirect response was received or m_location_updated == false
-    // and then send the request to the server with request.url updated to the new AppServices hostname.
+    // Update the location information if m_location_updated == false and then send the request
+    // to the server. The token issuer does not move requests to another host, so the request
+    // is sent unchanged.
     request_location(
         [completion = std::move(completion), request = std::move(request),
          self = shared_from_this()](Optional<AppError> error) mutable {
@@ -1154,14 +1114,8 @@ void App::update_location_and_resend(std::unique_ptr<Request>&& request, Interme
                 return completion(std::move(request), AppUtils::make_apperror_response(*error));
             }
 
-            // If the location info was updated, update the original request to point
-            // to the new location URL.
-            auto url = util::Uri::parse(request->url);
-            request->url =
-                util::format("%1%2%3%4", self->get_host_url(), url.get_path(), url.get_query(), url.get_frag());
-
             self->log_debug("App: send_request(after location update): %1 %2", request->method, request->url);
-            // Retry the original request with the updated url
+            // Send the original request
             auto& request_ref = *request;
             self->m_config.transport->send_request_to_server(
                 request_ref,
@@ -1192,8 +1146,9 @@ void App::do_request(std::unique_ptr<Request>&& request, IntermediateCompletion&
 
     // Verify the request URL to make sure it is valid
     if (auto valid_url = util::Uri::try_parse(request->url); !valid_url.is_ok()) {
+        // AppError only takes app error codes
         completion(std::move(request), AppUtils::make_apperror_response(
-                                           AppError{valid_url.get_status().code(), valid_url.get_status().reason()}));
+                                           AppError{ErrorCodes::BadRequest, valid_url.get_status().reason()}));
         return;
     }
 
@@ -1298,7 +1253,7 @@ void App::refresh_access_token(const std::shared_ptr<User>& user, bool update_lo
 
     // If update_location is set, force the location info to be updated before sending the request
     do_request(
-        make_request(HttpMethod::post, url_for_path("/auth/session"), user, RequestTokenType::RefreshToken, ""),
+        make_request(HttpMethod::post, url_for_path("/session"), user, RequestTokenType::RefreshToken, ""),
         [completion = std::move(completion), self = shared_from_this(), user](auto&&, const Response& response) {
             if (auto error = AppUtils::check_for_errors(response)) {
                 self->log_error("App: refresh_access_token: %1 -> %2 ERROR: %3", user->user_id(),
