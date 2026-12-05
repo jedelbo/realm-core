@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -2834,13 +2835,40 @@ TEST(Sync_SSL_Certificate_Verify_Callback_2)
 }
 
 
+// The PEM blocks ("-----BEGIN CERTIFICATE-----" to "-----END CERTIFICATE-----\n")
+// in a certificate chain file, in order. `openssl ca` writes a text dump of each
+// certificate before its PEM block; that is skipped.
+std::vector<std::string> read_pem_certificates(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string text = ss.str();
+    const std::string begin = "-----BEGIN CERTIFICATE-----";
+    const std::string end = "-----END CERTIFICATE-----\n";
+    std::vector<std::string> blocks;
+    for (std::size_t i = text.find(begin); i != std::string::npos; i = text.find(begin, i)) {
+        std::size_t j = text.find(end, i);
+        if (j == std::string::npos)
+            break;
+        blocks.push_back(text.substr(i, j + end.size() - i));
+        i = j + end.size();
+    }
+    return blocks;
+}
+
 // This test checks that the verify callback function receives the expected
-// certificates.
+// certificates: the server's at depth 0 and the signing CA's at depth 1, as in
+// the chain the server presents.
 TEST(Sync_SSL_Certificate_Verify_Callback_3)
 {
     TEST_DIR(server_dir);
     TEST_CLIENT_DB(db);
     std::string ca_dir = get_test_resource_path();
+    std::vector<std::string> chain = read_pem_certificates(ca_dir + "localhost-chain.crt.pem");
+    CHECK_EQUAL(chain.size(), 2);
+    if (chain.size() != 2)
+        return;
 
     Session::port_type server_port_ssl = 0;
     auto ssl_verify_callback = [&](const std::string server_address, Session::port_type server_port,
@@ -2849,17 +2877,10 @@ TEST(Sync_SSL_Certificate_Verify_Callback_3)
         server_port_ssl = server_port;
 
         CHECK(depth == 0 || depth == 1);
-        if (depth == 1) {
-            CHECK_EQUAL(pem_size, 2082);
-            CHECK_EQUAL(pem_data[93], 'G');
-        }
-        else {
-            CHECK_EQUAL(pem_size, 1700);
+        if (depth == 0 || depth == 1)
+            CHECK_EQUAL(std::string(pem_data, pem_size), chain[depth]);
+        if (depth == 0)
             CHECK_EQUAL(preverify_ok, 1);
-            CHECK_EQUAL(pem_data[1667], 'J');
-            CHECK_EQUAL(pem_data[1698], '-');
-            CHECK_EQUAL(pem_data[1699], '\n');
-        }
 
         return true;
     };

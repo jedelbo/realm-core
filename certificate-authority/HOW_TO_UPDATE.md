@@ -1,3 +1,24 @@
+## Renewing the server certificates
+
+The root and signing CAs are valid until 2124. The server certificates are
+issued for 825 days (`default_days` in signing-ca.conf), and the tests fail
+with "certificate verify failed" once they have expired. To renew them with
+the same keys, re-sign their requests and rebuild the chains:
+
+    for name in dns-checked-server ip-server localhost-server; do
+        openssl ca -config signing-ca.conf -in certs/$name.csr.pem -out certs/$name.crt.pem -extensions server_ext -batch
+    done
+    cat certs/dns-checked-server.crt.pem signing-ca/crt.pem > certs/dns-chain.crt.pem
+    cat certs/ip-server.crt.pem signing-ca/crt.pem > certs/ip-chain.crt.pem
+    cat certs/localhost-server.crt.pem signing-ca/crt.pem > certs/localhost-chain.crt.pem
+    openssl x509 -in certs/localhost-chain.crt.pem -outform der -out certs/localhost-chain.crt.cer
+
+Then remove the files `openssl ca` leaves behind (signing-ca/<serial>.pem and
+signing-ca/db/*.old), and commit the rest, including signing-ca/db. The test
+binaries copy the certificates when they are built, so rebuild them.
+
+## Recreating everything
+
 Do this to recreate all the certificate files:
 
     openssl req -new -config root-ca.conf -out root-ca/csr.pem -keyout root-ca/key.pem

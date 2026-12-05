@@ -44,10 +44,16 @@ namespace {
 
 const ScryptParams g_fast{1 << 10, 8, 1};
 
+enum class Tls {
+    none,
+    self_signed, // CN=Test, so it only passes without verification
+    localhost,   // for "localhost", issued by the test CA (crt.pem)
+};
+
 // realm-token-issuer on its own thread, on 127.0.0.1.
 class TestIssuer {
 public:
-    explicit TestIssuer(bool tls = false)
+    explicit TestIssuer(Tls tls = Tls::none)
         : m_tls(tls)
         , m_service(make_users(), sync::PKey::load_private(test_util::get_test_resource_path() + "test.pem"),
                     make_config(tls))
@@ -62,10 +68,10 @@ public:
         m_service.stop();
         m_thread.join();
     }
-    std::string url(const std::string& path) const
+    std::string url(const std::string& path, const std::string& host = "127.0.0.1") const
     {
-        return util::format("%1://127.0.0.1:%2%3", m_tls ? "https" : "http", m_service.listen_endpoint().port(),
-                            path);
+        return util::format("%1://%2:%3%4", m_tls == Tls::none ? "http" : "https", host,
+                            m_service.listen_endpoint().port(), path);
     }
 
 private:
@@ -76,21 +82,25 @@ private:
         users.grant("alice", "notes", {"download", "upload"});
         return users;
     }
-    static TokenService::Config make_config(bool tls)
+    static TokenService::Config make_config(Tls tls)
     {
         TokenService::Config config;
         config.logger = util::Logger::get_default_logger();
         config.listen_port = "";
         config.sync_route = "ws://127.0.0.1:7800/realm-sync";
-        if (tls) {
-            // Self-signed, CN=Test, so it only passes without verification.
-            config.tls_certificate_path = test_util::get_test_resource_path() + "test_util_network_ssl_ca.pem";
-            config.tls_private_key_path = test_util::get_test_resource_path() + "test_util_network_ssl_key.pem";
+        std::string dir = test_util::get_test_resource_path();
+        if (tls == Tls::self_signed) {
+            config.tls_certificate_path = dir + "test_util_network_ssl_ca.pem";
+            config.tls_private_key_path = dir + "test_util_network_ssl_key.pem";
+        }
+        else if (tls == Tls::localhost) {
+            config.tls_certificate_path = dir + "localhost-chain.crt.pem";
+            config.tls_private_key_path = dir + "localhost-server.key.pem";
         }
         return config;
     }
 
-    const bool m_tls;
+    const Tls m_tls;
     TokenService m_service;
     std::thread m_thread;
 };
@@ -293,16 +303,38 @@ TEST_CASE("DefaultNetworkTransport: failures", "[sync][transport]") {
 
 
 TEST_CASE("DefaultNetworkTransport: https", "[sync][transport]") {
-    TestIssuer issuer(/* tls */ true);
+    SECTION("a certificate from a trusted CA") {
+        TestIssuer issuer(Tls::localhost);
+        DefaultNetworkTransport::Config config;
+        config.ssl_trust_certificate_path = test_util::get_test_resource_path() + "crt.pem";
+        DefaultNetworkTransport transport(config);
+        CHECK(send(transport, make_request(HttpMethod::get, issuer.url("/location", "localhost"))).http_status_code ==
+              200);
+
+        // The certificate is for "localhost", not "127.0.0.1"
+        Response response = send(transport, make_request(HttpMethod::get, issuer.url("/location", "127.0.0.1")));
+        CHECK(is_transport_error(response));
+        CHECK_THAT(response.body, Catch::Matchers::ContainsSubstring("TLS handshake"));
+    }
+
+    SECTION("a CA that is not trusted") {
+        TestIssuer issuer(Tls::localhost);
+        DefaultNetworkTransport transport; // system trust store only
+        Response response = send(transport, make_request(HttpMethod::get, issuer.url("/location", "localhost")));
+        CHECK(is_transport_error(response));
+        CHECK_THAT(response.body, Catch::Matchers::ContainsSubstring("TLS handshake"));
+    }
 
     SECTION("without certificate verification") {
+        TestIssuer issuer(Tls::self_signed);
         DefaultNetworkTransport::Config config;
         config.verify_ssl_certificate = false;
         DefaultNetworkTransport transport(config);
         CHECK(send(transport, login_request(issuer, "correct horse")).http_status_code == 200);
     }
 
-    SECTION("an untrusted certificate is refused") {
+    SECTION("a self-signed certificate is refused") {
+        TestIssuer issuer(Tls::self_signed);
         DefaultNetworkTransport transport;
         Response response = send(transport, login_request(issuer, "correct horse"));
         CHECK(is_transport_error(response));

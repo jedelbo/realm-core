@@ -41,7 +41,11 @@ if (REALM_ENABLE_GEOSPATIAL)
     list(APPEND SOURCES geospatial.cpp)
 endif()
 
-file(GLOB RESOURCES "*.realm" "../*.pem")
+file(GLOB RESOURCES "*.realm" "../*.pem"
+    # A server certificate for "localhost" issued by the test CA, and the CA
+    "../../certificate-authority/certs/localhost-chain.crt.pem"
+    "../../certificate-authority/certs/localhost-server.key.pem"
+    "../../certificate-authority/root-ca/crt.pem")
 
 if(REALM_ENABLE_AUTH_TESTS)
     list(APPEND SOURCES util/sync/baas_admin_api.cpp)
