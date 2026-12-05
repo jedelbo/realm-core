@@ -21,7 +21,6 @@ headers:
   - "realm/object-store/sync/sync_session.hpp"
   - "realm/object-store/sync/sync_user.hpp"
   - "realm/object-store/sync/app_user.hpp"
-  - "realm/object-store/sync/mongo_collection.hpp"
   - "realm/util/bson/bson.hpp"
 
 primitives:
@@ -65,7 +64,6 @@ typeAliases:
   KeyPath: std::vector<std::pair<TableKey, ColKey>>
   KeyPathArray: std::vector<KeyPath>
   IndexRange: std::pair<count_t, count_t>
-  AppCredentialsToken: std::string
   Email: std::string
   SchemaVersion: int64_t # is uint64_t in C++ but -1 is used as a sentinel.
   PortType: int32_t # is uint_fast16_t in C++ but we don't want to add more primitive types and expect SDKs to reject port number > 65535
@@ -200,19 +198,6 @@ enums:
       TypedLink: 16
       UUID: 17
 
-  AuthProvider:
-    cppName: app::AuthProvider
-    values:
-      - ANONYMOUS
-      - ANONYMOUS_NO_REUSE
-      - FACEBOOK
-      - GOOGLE
-      - APPLE
-      - CUSTOM
-      - USERNAME_PASSWORD
-      - FUNCTION
-      - API_KEY
-
   AppCacheMode:
     cppName: app::App::CacheMode
     values:
@@ -318,13 +303,6 @@ enums:
       - Error
       - Superseded
       - AwaitingMark
-
-  WatchStreamState:
-    cppName: app::WatchStream::State
-    values:
-      - NEED_DATA
-      - HAVE_EVENT
-      - HAVE_ERROR
 
   ProxyType:
     cppName: SyncConfig::ProxyConfig::Type
@@ -456,26 +434,6 @@ records:
       automatically_handle_backlinks_in_migrations:
         type: bool
         default: false
-
-  UserIdentity:
-    cppName: app::UserIdentity
-    fields:
-      id:
-        type: std::string
-      provider_type:
-        type: std::string
-
-  UserAPIKey:
-    cppName: app::App::UserAPIKey
-    fields:
-      id:
-        type: ObjectId
-      key:
-        type: std::optional<std::string>
-      name:
-        type: std::string
-      disabled:
-        type: bool
 
   SyncProxyConfig:
     cppName: SyncConfig::ProxyConfig
@@ -657,18 +615,6 @@ records:
       headers: std::map<std::string, std::string>
       body: std::string
 
-  DeviceInfo:
-    cppName: app::AppConfig::DeviceInfo
-    fields:
-      platform_version: std::string
-      sdk_version: std::string
-      sdk: std::string
-      device_name: std::string
-      device_version: std::string
-      framework_name: std::string
-      framework_version: std::string
-      bundle_id: std::string
-
   AppConfig:
     cppName: app::AppConfig
     fields:
@@ -676,7 +622,6 @@ records:
       transport: SharedGenericNetworkTransport
       base_url: std::optional<std::string>
       default_request_timeout_ms: std::optional<uint64_t>
-      device_info: DeviceInfo
       base_file_path: std::string
       sync_client_config: SyncClientConfig
       metadata_mode:
@@ -734,7 +679,6 @@ classes:
       erase_subscription: '(subs: MutableSyncSubscriptionSet&, sub_to_remove: const SyncSubscription&) -> bool'
       # This is added due to DescriptorOrdering not being exposed
       get_results_description: '(results: const Results&) -> StringData'
-      feed_buffer: '(ws: WatchStream&, buffer: BinaryData)'
       # Converts char* and length to a combined string_view argument to callback.
       # TODO: Consider making preverify_ok a bool.
       make_ssl_verify_callback: '(callback: (server_address: const std::string&, server_port: int, pem_data: std::string_view, preverify_ok: int, depth: int) off_thread -> bool) -> SSLVerifyCallback'
@@ -1171,38 +1115,14 @@ classes:
       remove_all: '()'
       try_erase: '(key: StringData) -> bool'
 
-  # These are a bit of a hack.
-  # TODO rename one of the AppCredentials::google() functions.
-  GoogleAuthCode:
-    cppName: app::AuthCode
-    constructors:
-      make: '(code: std::string)'
-  GoogleIdToken:
-    cppName: app::IdToken
-    constructors:
-      make: '(token: std::string)'
 
   AppCredentials:
     cppName: app::AppCredentials
     staticMethods:
-      facebook: '(access_token: const AppCredentialsToken) -> AppCredentials'
-      anonymous: '(reuse_anonymous_credentials: bool) -> AppCredentials'
-      apple: '(id_token: const AppCredentialsToken) -> AppCredentials'
-      google:
-        - sig: '(id_token: GoogleAuthCode&&) -> AppCredentials'
-          suffix: auth
-        - sig: '(id_token: GoogleIdToken&&) -> AppCredentials'
-          suffix: id
-      custom: '(token: const AppCredentialsToken) -> AppCredentials'
       username_password: '(username: std::string, password: std::string) -> AppCredentials'
-      function:
-        - '(serialized_payload: const EJsonObj&) -> AppCredentials'
-        - sig: '(payload: const bson::BsonDocument&) -> AppCredentials'
-          suffix: 'bson'
-      api_key: '(api_key: std::string) -> AppCredentials'
     properties:
-      provider: AuthProvider
-      provider_as_string: std::string
+      username: const std::string&
+      password: const std::string&
 
   UserSubscriptionToken:
     cppName: app::User::Token
@@ -1223,12 +1143,6 @@ classes:
       access_token: std::string
       refresh_token: std::string
       state: SyncUserState
-      is_anonymous: bool
-      device_id: std::string
-      has_device_id: bool
-      user_profile: UserProfile
-      identities: std::vector<UserIdentity>
-      custom_data: std::optional<bson::BsonDocument>
       subscribers_count: count_t
       app: SharedApp
     methods:
@@ -1242,20 +1156,6 @@ classes:
       request_access_token: '(cb: AsyncCallback<(err: std::optional<AppError>)>&&)'
       track_realm: '(path: std::string_view)'
       create_file_action: '(action: SyncFileAction, original_path: std::string_view, requested_recovery_dir: std::optional<std::string>, partition_value: std::string_view) -> std::string'
-
-  UserProfile:
-    cppName: app::UserProfile
-    methods:
-      name: '() -> std::optional<std::string>'
-      email: '() -> std::optional<std::string>'
-      picture_url: '() -> std::optional<std::string>'
-      first_name: '() -> std::optional<std::string>'
-      last_name: '() -> std::optional<std::string>'
-      gender: '() -> std::optional<std::string>'
-      birthday: '() -> std::optional<std::string>'
-      min_age: '() -> std::optional<std::string>'
-      max_age: '() -> std::optional<std::string>'
-      data: '() -> bson::BsonDocument'
 
   AppSubscriptionToken:
     cppName: app::App::Token
@@ -1282,61 +1182,13 @@ classes:
         - sig: '(user: SharedUser, cb: AsyncCallback<(err: std::optional<AppError>)>&&)'
           suffix: user
       refresh_custom_data: '(user: SharedUser, cb: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      link_user: '(user: SharedUser, credentials: const AppCredentials&, cb: AsyncCallback<(user: const Nullable<SharedUser>&, err: std::optional<AppError>)>&&)'
       switch_user: '(user: SharedUser)'
       remove_user: '(user: SharedUser, cb: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      delete_user: '(user: SharedUser, cb: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      usernamePasswordProviderClient:
-        - sig: () -> UsernamePasswordProviderClient
-          cppName: provider_client<app::App::UsernamePasswordProviderClient>
-      userAPIKeyProviderClient:
-        - sig: () -> UserAPIKeyProviderClient
-          cppName: provider_client<app::App::UserAPIKeyProviderClient>
-      push_notification_client: '(service_name: const std::string&) -> PushClient'
       subscribe: '(observer: (app: IgnoreArgument<const App&>)) -> AppSubscriptionToken'
       unsubscribe: '(token: AppSubscriptionToken)'
-      call_function: '(user: const SharedUser&, name: std::string, args: EJsonArray, service_name: std::optional<std::string>, cb: AsyncCallback<(result: Nullable<const EJson*>, err: std::optional<AppError>)>)'
-      make_streaming_request: '(user: SharedUser, name: std::string, args: bson::BsonArray, service_name: std::optional<std::string>) -> Request'
       update_base_url: '(base_url: std::string_view, cb: AsyncCallback<(err: std::optional<AppError>)>&&)'
       get_base_url: '() const -> std::string'
       immediately_run_file_actions: '(realm_path: std::string) -> bool'
-
-  WatchStream:
-    cppName: app::WatchStream
-    constructors:
-      make: ()
-    properties:
-      state: WatchStreamState
-      error: AppError
-    methods:
-      next_event: '() -> bson::BsonDocument'
-
-  PushClient:
-    cppName: app::PushClient
-    methods:
-      register_device: '(registration_token: const std::string&, sync_user: const SharedUser&, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      deregister_device: '(sync_user: const SharedUser&, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-
-  UsernamePasswordProviderClient:
-    cppName: app::App::UsernamePasswordProviderClient
-    methods:
-      register_email: '(email: const std::string&, password: const std::string&, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      retry_custom_confirmation: '(email: const std::string&, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      confirm_user: '(token: const std::string&, token_id: const std::string&, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      resend_confirmation_email: '(email: const std::string&, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      reset_password: '(password: const std::string&, token: const std::string&, token_id: const std::string&, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      send_reset_password_email: '(email: const std::string&, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      call_reset_password_function: '(email: const std::string&, password: const std::string&, args: const bson::BsonArray&, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-
-  UserAPIKeyProviderClient:
-    cppName: app::App::UserAPIKeyProviderClient
-    methods:
-      create_api_key: '(name: const std::string&, user: SharedUser, completion: AsyncCallback<(apiKey: UserAPIKey&&, err: std::optional<AppError>)>&&)'
-      fetch_api_key: '(id: ObjectId&, user: const SharedUser, completion: AsyncCallback<(apiKey: UserAPIKey&&, err: std::optional<AppError>)>&&)'
-      fetch_api_keys: '(user: const SharedUser, completion: AsyncCallback<(apiKeys: std::vector<UserAPIKey>&&, err: std::optional<AppError>)>&&)'
-      delete_api_key: '(id: ObjectId&, user: const SharedUser, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      enable_api_key: '(id: ObjectId&, user: const SharedUser, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
-      disable_api_key: '(id: ObjectId&, user: const SharedUser, completion: AsyncCallback<(err: std::optional<AppError>)>&&)'
 
   # See Helpers::make_loger_factory to construct one.
   # Using an opaque class here rather than exposing the factory to avoid having to

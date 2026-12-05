@@ -72,18 +72,6 @@ struct SyncClientConfig {
 
 namespace app {
 struct AppConfig {
-    // Information about the device where the app is running
-    struct DeviceInfo {
-        std::string platform_version;  // json: platformVersion
-        std::string sdk_version;       // json: sdkVersion
-        std::string sdk;               // json: sdk
-        std::string device_name;       // json: deviceName
-        std::string device_version;    // json: deviceVersion
-        std::string framework_name;    // json: frameworkName
-        std::string framework_version; // json: frameworkVersion
-        std::string bundle_id;         // json: bundleId
-    };
-
     std::string app_id;
     // HTTP transport for requests to the server. If not set, App uses
     // DefaultNetworkTransport (or the fetch API under Emscripten).
@@ -93,7 +81,6 @@ struct AppConfig {
     // fetches the sync server's URL from GET /location.
     std::optional<std::string> base_url;
     std::optional<uint64_t> default_request_timeout_ms;
-    DeviceInfo device_info;
 
     std::string base_file_path;
     SyncClientConfig sync_client_config;

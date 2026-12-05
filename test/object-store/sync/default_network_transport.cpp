@@ -409,9 +409,6 @@ TEST_CASE("DefaultNetworkTransport: App uses it by default", "[sync][transport]"
     AppConfig config;
     config.app_id = "default-transport";
     config.base_url = "http://127.0.0.1:1";
-    config.device_info.platform_version = "test";
-    config.device_info.sdk = "test";
-    config.device_info.sdk_version = "1";
     config.metadata_mode = AppConfig::MetadataMode::InMemory;
     config.base_file_path = util::make_temp_dir();
     auto app = App::get_app(App::CacheMode::Disabled, config);

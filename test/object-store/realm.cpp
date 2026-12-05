@@ -44,12 +44,8 @@
 #include <realm/util/scope_exit.hpp>
 
 #if REALM_ENABLE_SYNC
-#include <util/sync/flx_sync_harness.hpp>
 #include <util/sync/sync_test_utils.hpp>
 #include <util/test_file.hpp>
-#ifdef REALM_ENABLE_AUTH_TESTS
-#include <util/sync/baas_admin_api.hpp>
-#endif // REALM_ENABLE_AUTH_TESTS
 
 #include <realm/object-store/sync/async_open_task.hpp>
 #include <realm/object-store/sync/impl/app_metadata.hpp>
@@ -1450,114 +1446,6 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
     _impl::RealmCoordinator::assert_no_open_realms();
 }
 
-#if REALM_ENABLE_AUTH_TESTS
-
-TEST_CASE("Synchronized realm: AutoOpen", "[sync][baas][pbs][async open]") {
-    const auto partition = random_string(100);
-    auto schema = get_default_schema();
-    enum TestMode { expired_at_start, expired_by_websocket, websocket_fails };
-    enum FailureMode { location_fails, token_fails, token_not_authorized };
-
-    auto logger = util::Logger::get_default_logger();
-    auto transport = std::make_shared<HookedTransport<>>();
-    auto socket_provider = std::make_shared<HookedSocketProvider>(logger, "some user agent");
-    std::mutex mutex;
-
-    // Create the app session and get the logged in user identity
-    auto app_session = create_app(minimal_app_config("autoopen-realm", schema));
-    std::string identity;
-    TestAppSession::Config tas_config;
-    {
-        // Keep the app and realm storage
-        TestAppSession session(app_session, {transport, realm::ReconnectMode::normal, socket_provider},
-                               DeleteApp{false}, false);
-        auto user = session.current_user();
-        REQUIRE(user);
-        REQUIRE(user->is_logged_in());
-        identity = user->user_id();
-        tas_config = session.config(); // get config with storage path and user creds populated
-    }
-    REQUIRE_FALSE(identity.empty());
-    TestAppSession session(app_session, tas_config);
-    auto user = session.app()->get_existing_logged_in_user(identity);
-
-    SyncTestFile config(user, partition, schema);
-    config.sync_config->cancel_waits_on_nonfatal_error = true;
-    config.sync_config->error_handler = [&logger](std::shared_ptr<SyncSession> session, SyncError error) {
-        logger->debug("The sync error handler caught an error: '%1' for '%2'", error.status, session->path());
-        // Ignore connection failed non-fatal errors and check for access token refresh unauthorized fatal errors
-        if (error.status.code() == ErrorCodes::SyncConnectFailed) {
-            REQUIRE_FALSE(error.is_fatal);
-            return;
-        }
-        // If it's not SyncConnectFailed, then it should be AuthError
-        REQUIRE(error.status.code() == ErrorCodes::AuthError);
-        REQUIRE(error.is_fatal);
-    };
-
-    bool not_authorized = false;
-    bool token_refresh_called = false;
-    bool location_refresh_called = false;
-
-    FailureMode failure = FailureMode::location_fails;
-
-    transport->request_hook = [&](const app::Request& req) -> std::optional<app::Response> {
-        static constexpr int CURLE_OPERATION_TIMEDOUT = 28;
-        std::lock_guard<std::mutex> lock(mutex);
-        if (req.url.find("/session") != std::string::npos) {
-            token_refresh_called = true;
-            if (failure == FailureMode::token_not_authorized) {
-                return app::Response{403, 0, {}, "403 not authorized"};
-            }
-            if (failure == FailureMode::token_fails) {
-                return app::Response{0, CURLE_OPERATION_TIMEDOUT, {}, "Operation timed out"};
-            }
-        }
-        else if (req.url.find("/location") != std::string::npos) {
-            location_refresh_called = true;
-            if (failure == FailureMode::location_fails) {
-                // Fake "offline/request timed out" custom error response
-                return app::Response{0, CURLE_OPERATION_TIMEDOUT, {}, "Operation timed out"};
-            }
-        }
-        return std::nullopt;
-    };
-
-    socket_provider->websocket_connect_func = [&]() -> std::optional<SocketProviderError> {
-        if (not_authorized) {
-            not_authorized = false; // one shot
-            return SocketProviderError(sync::websocket::WebSocketError::websocket_unauthorized, "403 not authorized");
-        }
-        return SocketProviderError(sync::websocket::WebSocketError::websocket_connection_failed,
-                                   "Operation timed out");
-    };
-
-    auto task = Realm::get_synchronized_realm(config);
-    auto pf = util::make_promise_future<std::exception_ptr>();
-    task->start([&pf](auto ref, auto error) mutable {
-        REQUIRE(!ref);
-        REQUIRE(error);
-        pf.promise.emplace_value(error);
-    });
-
-    auto result = pf.future.get_no_throw();
-    REQUIRE(result.is_ok());
-    REQUIRE(result.get_value());
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        REQUIRE(location_refresh_called);
-        if (failure != FailureMode::location_fails) {
-            REQUIRE(token_refresh_called);
-        }
-    }
-
-    transport->request_hook = nullptr;
-    socket_provider->websocket_connect_func = nullptr;
-    auto r = Realm::get_shared_realm(config);
-    wait_for_download(*r);
-}
-
-#endif // REALM_ENABLE_AUTH_TESTS
 
 TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
     TestSyncManager tsm;

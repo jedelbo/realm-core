@@ -115,15 +115,9 @@ if(REALM_ENABLE_SYNC)
             sync/app.hpp
             sync/app_config.hpp
             sync/app_credentials.hpp
-            sync/app_service_client.hpp
             sync/app_user.hpp
             sync/app_utils.hpp
-            sync/auth_request_client.hpp
             sync/impl/app_metadata.hpp
-            sync/mongo_client.hpp
-            sync/mongo_collection.hpp
-            sync/mongo_database.hpp
-            sync/push_client.hpp
             sync/subscribable.hpp
         )
         list(APPEND SOURCES
@@ -132,10 +126,6 @@ if(REALM_ENABLE_SYNC)
             sync/app_user.cpp
             sync/app_utils.cpp
             sync/impl/app_metadata.cpp
-            sync/mongo_client.cpp
-            sync/mongo_collection.cpp
-            sync/mongo_database.cpp
-            sync/push_client.cpp
         )
     endif()
 

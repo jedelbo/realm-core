@@ -2912,49 +2912,12 @@ typedef struct realm_app_error {
 typedef struct realm_app realm_app_t;
 typedef struct realm_app_credentials realm_app_credentials_t;
 
-typedef enum realm_auth_provider {
-    RLM_AUTH_PROVIDER_ANONYMOUS,
-    RLM_AUTH_PROVIDER_ANONYMOUS_NO_REUSE,
-    RLM_AUTH_PROVIDER_FACEBOOK,
-    RLM_AUTH_PROVIDER_GOOGLE,
-    RLM_AUTH_PROVIDER_APPLE,
-    RLM_AUTH_PROVIDER_CUSTOM,
-    RLM_AUTH_PROVIDER_EMAIL_PASSWORD,
-    RLM_AUTH_PROVIDER_FUNCTION,
-    RLM_AUTH_PROVIDER_API_KEY,
-} realm_auth_provider_e;
-
 typedef enum realm_sync_client_metadata_mode {
     RLM_SYNC_CLIENT_METADATA_MODE_PLAINTEXT,
     RLM_SYNC_CLIENT_METADATA_MODE_ENCRYPTED,
     RLM_SYNC_CLIENT_METADATA_MODE_DISABLED,
 } realm_sync_client_metadata_mode_e;
 
-typedef struct realm_app_user_apikey {
-    realm_object_id_t id;
-    const char* key;
-    const char* name;
-    bool disabled;
-} realm_app_user_apikey_t;
-
-typedef struct realm_user_identity {
-    /**
-     * Ptr to null terminated string representing user identity (memory has to be freed by SDK)
-     */
-    char* id;
-    /**
-     * Enum representing the list of auth providers
-     */
-    realm_auth_provider_e provider_type;
-} realm_user_identity_t;
-
-typedef void (*realm_return_apikey_func_t)(realm_userdata_t userdata, realm_app_user_apikey_t*,
-                                           const realm_app_error_t*);
-typedef void (*realm_return_apikey_list_func_t)(realm_userdata_t userdata, realm_app_user_apikey_t[], size_t count,
-                                                realm_app_error_t*);
-
-typedef void (*realm_return_string_func_t)(realm_userdata_t userdata, const char* serialized_ejson_response,
-                                           const realm_app_error_t*);
 /**
  * Generic completion callback for asynchronous Realm App operations.
  *
@@ -2973,63 +2936,28 @@ typedef void (*realm_app_void_completion_func_t)(realm_userdata_t userdata, cons
 typedef void (*realm_app_user_completion_func_t)(realm_userdata_t userdata, realm_user_t* user,
                                                  const realm_app_error_t* error);
 
-RLM_API realm_app_credentials_t* realm_app_credentials_new_anonymous(bool reuse_credentials) RLM_API_NOEXCEPT;
-RLM_API realm_app_credentials_t* realm_app_credentials_new_facebook(const char* access_token) RLM_API_NOEXCEPT;
-RLM_API realm_app_credentials_t* realm_app_credentials_new_google_id_token(const char* id_token) RLM_API_NOEXCEPT;
-RLM_API realm_app_credentials_t* realm_app_credentials_new_google_auth_code(const char* auth_code) RLM_API_NOEXCEPT;
-RLM_API realm_app_credentials_t* realm_app_credentials_new_apple(const char* id_token) RLM_API_NOEXCEPT;
-RLM_API realm_app_credentials_t* realm_app_credentials_new_jwt(const char* jwt_token) RLM_API_NOEXCEPT;
 RLM_API realm_app_credentials_t* realm_app_credentials_new_email_password(const char* email,
                                                                           realm_string_t password) RLM_API_NOEXCEPT;
-RLM_API realm_app_credentials_t* realm_app_credentials_new_api_key(const char* api_key) RLM_API_NOEXCEPT;
-
-/**
- * Create Custom Function authentication app credentials.
- *
- * @param serialized_ejson_payload The arguments array to invoke the function with,
- *                                 serialized as an Extended JSON string.
- * @return null, if an error occurred.
- */
-RLM_API realm_app_credentials_t* realm_app_credentials_new_function(const char* serialized_ejson_payload);
-
-RLM_API realm_auth_provider_e realm_auth_credentials_get_provider(realm_app_credentials_t*) RLM_API_NOEXCEPT;
 
 /**
  * Create a new app configuration.
  *
- * @param app_id The MongoDB Realm app id.
+ * @param app_id A name for the app; it separates the local files of different apps.
  * @param http_transport The HTTP transport used to make network calls.
  */
 RLM_API realm_app_config_t* realm_app_config_new(const char* app_id,
                                                  const realm_http_transport_t* http_transport) RLM_API_NOEXCEPT;
 
-RLM_API const char* realm_app_get_default_base_url(void) RLM_API_NOEXCEPT;
+/**
+ * Set the URL of realm-token-issuer, e.g. "https://auth.example.com". Required.
+ */
 RLM_API void realm_app_config_set_base_url(realm_app_config_t*, const char*) RLM_API_NOEXCEPT;
 RLM_API void realm_app_config_set_default_request_timeout(realm_app_config_t*, uint64_t ms) RLM_API_NOEXCEPT;
-RLM_API void realm_app_config_set_platform_version(realm_app_config_t*, const char*) RLM_API_NOEXCEPT;
-RLM_API void realm_app_config_set_sdk_version(realm_app_config_t*, const char*) RLM_API_NOEXCEPT;
-RLM_API void realm_app_config_set_sdk(realm_app_config_t* config, const char* sdk) RLM_API_NOEXCEPT;
-RLM_API void realm_app_config_set_device_name(realm_app_config_t* config, const char* device_name) RLM_API_NOEXCEPT;
-RLM_API void realm_app_config_set_device_version(realm_app_config_t* config,
-                                                 const char* device_version) RLM_API_NOEXCEPT;
-RLM_API void realm_app_config_set_framework_name(realm_app_config_t* config,
-                                                 const char* framework_name) RLM_API_NOEXCEPT;
-RLM_API void realm_app_config_set_framework_version(realm_app_config_t* config,
-                                                    const char* framework_version) RLM_API_NOEXCEPT;
-RLM_API void realm_app_config_set_bundle_id(realm_app_config_t* config, const char* bundle_id) RLM_API_NOEXCEPT;
 RLM_API void realm_app_config_set_base_file_path(realm_app_config_t*, const char*) RLM_API_NOEXCEPT;
 RLM_API void realm_app_config_set_metadata_mode(realm_app_config_t*,
                                                 realm_sync_client_metadata_mode_e) RLM_API_NOEXCEPT;
 RLM_API void realm_app_config_set_metadata_encryption_key(realm_app_config_t*, const uint8_t[64]) RLM_API_NOEXCEPT;
 RLM_API void realm_app_config_set_security_access_group(realm_app_config_t*, const char*) RLM_API_NOEXCEPT;
-
-/**
- * Get an existing @a realm_app_credentials_t and return it's json representation
- * Note: the caller must delete the pointer to the string via realm_release
- *
- * @return: a non-null ptr to the string representing the json configuration.
- */
-RLM_API const char* realm_app_credentials_serialize_as_json(realm_app_credentials_t*) RLM_API_NOEXCEPT;
 
 /**
  * Create realm_app_t* instance given a valid realm app configuration.
@@ -3065,15 +2993,14 @@ RLM_API const char* realm_app_get_app_id(const realm_app_t*) RLM_API_NOEXCEPT;
 RLM_API realm_user_t* realm_app_get_current_user(const realm_app_t*) RLM_API_NOEXCEPT;
 
 /**
- * Update the URL used to communicate with the Realm server. This function will update the location
+ * Update the URL of the token issuer. This function will update the location
  * information used for http and websocket requests to the server. Once this operation has completed,
  * the new base_url value returned by realm_app_get_base_url() will match the base_url value provided
  * to this function. Any App requests performed while the base URl update is currently in progress
  * will continue to use the original base URL value.
  *
  * @param app ptr to realm_app
- * @param base_url The new base URL value to set as the Realm server URL - a null or empty string will
- *                 use the default base URL value
+ * @param base_url The new URL of the token issuer; must not be null or empty
  * @param callback invoked once operation has completed
  * @return True if no error has been recorded, False otherwise
  */
@@ -3155,21 +3082,6 @@ RLM_API bool realm_app_log_out(realm_app_t* app, realm_user_t* user, realm_app_v
                                realm_userdata_t userdata, realm_free_userdata_func_t userdata_free);
 
 /**
- * Links the currently authenticated user with a new identity, where the identity is defined by the credentia
- * specified as a parameter.
- * @param app ptr to realm_app
- * @param user ptr to the user to link
- * @param credentials sync credentials
- * @param callback invoked once operation has completed
- * @param userdata custom userdata ptr
- * @param userdata_free deleter for custom userdata
- * @return True if no error has been recorded, False otherwise
- */
-RLM_API bool realm_app_link_user(realm_app_t* app, realm_user_t* user, realm_app_credentials_t* credentials,
-                                 realm_app_user_completion_func_t callback, void* userdata,
-                                 realm_free_userdata_func_t userdata_free);
-
-/**
  * Switches the active user with the specified one. The user must exist in the list of all users who have logged into
  * this application.
  * @param app ptr to realm_app
@@ -3189,193 +3101,6 @@ RLM_API bool realm_app_switch_user(realm_app_t* app, realm_user_t* user);
  */
 RLM_API bool realm_app_remove_user(realm_app_t* app, realm_user_t* user, realm_app_void_completion_func_t callback,
                                    void* userdata, realm_free_userdata_func_t userdata_free);
-
-/**
- * Deletes a user and all its data from the server.
- * @param app ptr to realm_app
- * @param user ptr to the user to delete
- * @param callback invoked once operation has completed
- * @return True if no error has been recorded, False otherwise
- */
-RLM_API bool realm_app_delete_user(realm_app_t* app, realm_user_t* user, realm_app_void_completion_func_t callback,
-                                   realm_userdata_t userdata, realm_free_userdata_func_t userdata_free);
-
-/**
- * Registers a new email identity with the username/password provider and send confirmation email.
- * @param app ptr to realm_app
- * @param email identity email
- * @param password associated to the identity
- * @param callback invoked once operation has completed
- * @return True if no error has been recorded, False otherwise
- */
-RLM_API bool realm_app_email_password_provider_client_register_email(realm_app_t* app, const char* email,
-                                                                     realm_string_t password,
-                                                                     realm_app_void_completion_func_t callback,
-                                                                     realm_userdata_t userdata,
-                                                                     realm_free_userdata_func_t userdata_free);
-
-/**
- * Confirms an email identity with the username/password provider.
- * @param app ptr to realm_app
- * @param token string emailed
- * @param token_id string emailed
- * @param callback invoked once operation has completed
- * @return True if no error has been recorded, False otherwise
- */
-RLM_API bool realm_app_email_password_provider_client_confirm_user(realm_app_t* app, const char* token,
-                                                                   const char* token_id,
-                                                                   realm_app_void_completion_func_t callback,
-                                                                   realm_userdata_t userdata,
-                                                                   realm_free_userdata_func_t userdata_free);
-
-/**
- * Re-sends a confirmation email to a user that has registered but not yet confirmed their email address.
- * @param app ptr to realm_app
- * @param email to use
- * @param callback invoked once operation has completed
- * @return True if no error has been recorded, False otherwise
- */
-RLM_API bool realm_app_email_password_provider_client_resend_confirmation_email(
-    realm_app_t* app, const char* email, realm_app_void_completion_func_t callback, realm_userdata_t userdata,
-    realm_free_userdata_func_t userdata_free);
-
-/**
- * Send reset password to the email specified in the parameter passed to the function.
- * @param app ptr to realm_app
- * @param email where to send the reset instructions
- * @param callback invoked once operation has completed
- * @return True if no error has been recorded, False otherwise
- */
-RLM_API bool realm_app_email_password_provider_client_send_reset_password_email(
-    realm_app_t* app, const char* email, realm_app_void_completion_func_t callback, realm_userdata_t userdata,
-    realm_free_userdata_func_t userdata_free);
-
-/**
- * Retries the custom confirmation function on a user for a given email.
- * @param app ptr to realm_app
- * @param email email for the user
- * @param callback invoked once operation has completed
- * @return True if no error has been recorded, False otherwise
- */
-RLM_API bool realm_app_email_password_provider_client_retry_custom_confirmation(
-    realm_app_t* app, const char* email, realm_app_void_completion_func_t callback, realm_userdata_t userdata,
-    realm_free_userdata_func_t userdata_free);
-
-/**
- * Resets the password of an email identity using the password reset token emailed to a user.
- * @param app ptr to realm_app
- * @param password new password to set
- * @param token ptr to token string emailed to the user
- * @param token_id ptr to token_id emailed to the user
- * @return True if no error has been recorded, False otherwise
- */
-RLM_API bool realm_app_email_password_provider_client_reset_password(realm_app_t* app, realm_string_t password,
-                                                                     const char* token, const char* token_id,
-                                                                     realm_app_void_completion_func_t callback,
-                                                                     realm_userdata_t userdata,
-                                                                     realm_free_userdata_func_t userdata_free);
-
-/**
- * Run the Email/Password Authentication provider's password reset function.
- *
- * @param serialized_ejson_payload The arguments array to invoke the function with,
- *                                 serialized as an Extended JSON string.
- * @return true, if no error occurred.
- */
-RLM_API bool realm_app_email_password_provider_client_call_reset_password_function(
-    realm_app_t*, const char* email, realm_string_t password, const char* serialized_ejson_payload,
-    realm_app_void_completion_func_t callback, realm_userdata_t userdata, realm_free_userdata_func_t userdata_free);
-
-/**
- * Creates a user API key that can be used to authenticate as the current user.
- * @return True if no error was recorded. False otherwise
- */
-RLM_API bool realm_app_user_apikey_provider_client_create_apikey(const realm_app_t*, const realm_user_t*,
-                                                                 const char* name,
-                                                                 realm_return_apikey_func_t callback,
-                                                                 realm_userdata_t userdata,
-                                                                 realm_free_userdata_func_t userdata_free);
-
-/**
- * Fetches a user API key associated with the current user.
- * @return True if no error was recorded. False otherwise
- */
-RLM_API bool realm_app_user_apikey_provider_client_fetch_apikey(const realm_app_t*, const realm_user_t*,
-                                                                realm_object_id_t id,
-                                                                realm_return_apikey_func_t callback,
-                                                                realm_userdata_t userdata,
-                                                                realm_free_userdata_func_t userdata_free);
-
-/**
- * Fetches the user API keys associated with the current user.
- * @return True if no error was recorded. False otherwise
- */
-RLM_API bool realm_app_user_apikey_provider_client_fetch_apikeys(const realm_app_t*, const realm_user_t*,
-                                                                 realm_return_apikey_list_func_t callback,
-                                                                 realm_userdata_t userdata,
-                                                                 realm_free_userdata_func_t userdata_free);
-
-/**
- * Deletes a user API key associated with the current user.
- * @return True if no error was recorded. False otherwise
- */
-RLM_API bool realm_app_user_apikey_provider_client_delete_apikey(const realm_app_t*, const realm_user_t*,
-                                                                 realm_object_id_t id,
-                                                                 realm_app_void_completion_func_t callback,
-                                                                 realm_userdata_t userdata,
-                                                                 realm_free_userdata_func_t userdata_free);
-
-/**
- * Enables a user API key associated with the current user.
- * @return True if no error was recorded. False otherwise
- */
-RLM_API bool realm_app_user_apikey_provider_client_enable_apikey(const realm_app_t*, const realm_user_t*,
-                                                                 realm_object_id_t id,
-                                                                 realm_app_void_completion_func_t callback,
-                                                                 realm_userdata_t userdata,
-                                                                 realm_free_userdata_func_t userdata_free);
-
-/**
- * Disables a user API key associated with the current user.
- * @return True if no error was recorded. False otherwise
- */
-RLM_API bool realm_app_user_apikey_provider_client_disable_apikey(const realm_app_t*, const realm_user_t*,
-                                                                  realm_object_id_t id,
-                                                                  realm_app_void_completion_func_t callback,
-                                                                  realm_userdata_t userdata,
-                                                                  realm_free_userdata_func_t userdata_free);
-
-/**
- * Register a device for push notifications.
- * @return True if no error was recorded. False otherwise
- */
-RLM_API bool realm_app_push_notification_client_register_device(
-    const realm_app_t*, const realm_user_t*, const char* service_name, const char* registration_token,
-    realm_app_void_completion_func_t, realm_userdata_t userdata, realm_free_userdata_func_t userdata_free);
-
-/**
- * Deregister a device for push notificatons
- * @return True if no error was recorded. False otherwise
- */
-RLM_API bool realm_app_push_notification_client_deregister_device(const realm_app_t*, const realm_user_t*,
-                                                                  const char* service_name,
-                                                                  realm_app_void_completion_func_t,
-                                                                  realm_userdata_t userdata,
-                                                                  realm_free_userdata_func_t userdata_free);
-
-/**
- * Run a named MongoDB Realm function.
- *
- * @param serialized_ejson_args The arguments array to invoke the function with,
- *                        serialized as an Extended JSON string.
- * @param service_name The name of the remote service whose system function to call. Can be null,
- *                        in which case the called function is expected to be a user function.
- * @return true, if no error occurred.
- */
-RLM_API bool realm_app_call_function(const realm_app_t*, const realm_user_t*, const char* function_name,
-                                     const char* serialized_ejson_args, const char* service_name,
-                                     realm_return_string_func_t callback, realm_userdata_t userdata,
-                                     realm_free_userdata_func_t userdata_free);
 
 /**
  * Instruct this app's sync client to immediately reconnect.
@@ -3410,22 +3135,6 @@ RLM_API char* realm_app_sync_client_get_default_file_path_for_realm(const realm_
                                                                     const char* custom_filename);
 
 /**
- * Get the list of identities of this @a user.
- *
- * @param out_identities A pointer to an array of `realm_user_identity_t`, which
- *                       will be populated with the list of identities of this user.
- *                       Array may be NULL, in this case no data will be copied and `out_n` set if not NULL.
- * @param capacity The maximum number of elements `out_identities` can hold.
- * @param out_n The actual number of entries written to `out_identities`. May be NULL.
- * @return true, if no errors occurred.
- */
-RLM_API bool realm_user_get_all_identities(const realm_user_t* user, realm_user_identity_t* out_identities,
-                                           size_t capacity, size_t* out_n);
-
-// returned pointer must be manually released with realm_free()
-RLM_API char* realm_user_get_device_id(const realm_user_t*) RLM_API_NOEXCEPT;
-
-/**
  * Log out the user and mark it as logged out.
  *
  * Any active sync sessions associated with this user will be stopped.
@@ -3433,26 +3142,6 @@ RLM_API char* realm_user_get_device_id(const realm_user_t*) RLM_API_NOEXCEPT;
  * @return true, if no errors occurred.
  */
 RLM_API bool realm_user_log_out(realm_user_t*);
-
-/**
- * Get the custom user data from the user's access token.
- *
- * Returned value must be manually released with realm_free().
- *
- * @return An Extended JSON document serialized as string,
- *         or null if token doesn't have any custom data.
- */
-RLM_API char* realm_user_get_custom_data(const realm_user_t*) RLM_API_NOEXCEPT;
-
-/**
- * Get the user profile associated with this user.
- *
- * Returned value must be manually released with realm_free().
- *
- * @return An Extended JSON document serialized as string,
- *         or null if an error occurred.
- */
-RLM_API char* realm_user_get_profile_data(const realm_user_t*);
 
 /**
  * Return the identiy for the user passed as argument
@@ -4163,228 +3852,6 @@ RLM_API void realm_sync_session_handle_error_for_testing(const realm_sync_sessio
  */
 RLM_API void realm_register_user_code_callback_error(realm_userdata_t usercode_error) RLM_API_NOEXCEPT;
 
-
-#if REALM_APP_SERVICES
-
-typedef struct realm_mongodb_collection realm_mongodb_collection_t;
-
-typedef struct realm_mongodb_find_options {
-    realm_string_t projection_bson;
-    realm_string_t sort_bson;
-    int64_t limit;
-} realm_mongodb_find_options_t;
-
-typedef struct realm_mongodb_find_one_and_modify_options {
-    realm_string_t projection_bson;
-    realm_string_t sort_bson;
-    bool upsert;
-    bool return_new_document;
-} realm_mongodb_find_one_and_modify_options_t;
-
-typedef void (*realm_mongodb_callback_t)(realm_userdata_t userdata, realm_string_t bson,
-                                         realm_app_error_t* app_error);
-
-/**
- *  Get mongo db collection from realm mongo db client
- *  @param user ptr to the sync realm user of which we want to retrieve the remote collection for
- *  @param service name of the service where the collection will be found
- *  @param database name of the database where the collection will be found
- *  @param collection name of the collection to fetch
- *  @return a ptr to a valid mongodb collection if such collection exists, nullptr otherwise
- */
-RLM_API realm_mongodb_collection_t* realm_mongo_collection_get(realm_user_t* user, const char* service,
-                                                               const char* database, const char* collection);
-
-/**
- *  Implement find for mongodb collection
- *  @param collection ptr to the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param options set of possible options to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_find(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                         const realm_mongodb_find_options_t* options, realm_userdata_t data,
-                                         realm_free_userdata_func_t delete_data, realm_mongodb_callback_t callback);
-
-/**
- *  Implement find_one for mongodb collection
- *  @param collection ptr to the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param options set of possible options to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_find_one(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                             const realm_mongodb_find_options_t* options, realm_userdata_t data,
-                                             realm_free_userdata_func_t delete_data,
-                                             realm_mongodb_callback_t callback);
-
-/**
- *  Implement aggregate for mongodb collection
- *  @param collection ptr to the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_aggregate(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                              realm_userdata_t data, realm_free_userdata_func_t delete_data,
-                                              realm_mongodb_callback_t callback);
-
-/**
- *  Implement count for mongodb collection
- *  @param collection ptr to the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param limit number of collectio
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_count(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                          int64_t limit, realm_userdata_t data,
-                                          realm_free_userdata_func_t delete_data, realm_mongodb_callback_t callback);
-
-/**
- *  Implement insert_one for mongodb collection
- *  @param collection name of the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_insert_one(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                               realm_userdata_t data, realm_free_userdata_func_t delete_data,
-                                               realm_mongodb_callback_t callback);
-
-/**
- *  Implement insert_many for mongodb collection
- *  @param collection name of the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_insert_many(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                                realm_userdata_t data, realm_free_userdata_func_t delete_data,
-                                                realm_mongodb_callback_t callback);
-
-/**
- *  Implement delete_one for mongodb collection
- *  @param collection name of the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_delete_one(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                               realm_userdata_t data, realm_free_userdata_func_t delete_data,
-                                               realm_mongodb_callback_t callback);
-
-/**
- *  Implement delete_many for mongodb collection
- *  @param collection name of the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- */
-RLM_API bool realm_mongo_collection_delete_many(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                                realm_userdata_t data, realm_free_userdata_func_t delete_data,
-                                                realm_mongodb_callback_t callback);
-
-/**
- *  Implement update_one for mongodb collection
- *  @param collection name of the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param update_ejson extended json string serialization representing the update to apply to this operation
- *  @param upsert boolean flag to set for enable or disable upsert for the collection
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_update_one(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                               realm_string_t update_ejson, bool upsert, realm_userdata_t data,
-                                               realm_free_userdata_func_t delete_data,
-                                               realm_mongodb_callback_t callback);
-
-/**
- *  Implement update_many for mongodb collection
- *  @param collection name of the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param update_ejson extended json string serialization representing the update to apply to this operation
- *  @param upsert boolean flag to set for enable or disable upsert for the collection
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_update_many(realm_mongodb_collection_t* collection, realm_string_t filter_ejson,
-                                                realm_string_t update_ejson, bool upsert, realm_userdata_t data,
-                                                realm_free_userdata_func_t delete_data,
-                                                realm_mongodb_callback_t callback);
-
-/**
- *  Implement find one and update for mongodb collection
- *  @param collection name of the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param update_ejson extended json string serialization representing the update to apply to this operation
- *  @param options set of possible options to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_find_one_and_update(realm_mongodb_collection_t* collection,
-                                                        realm_string_t filter_ejson, realm_string_t update_ejson,
-                                                        const realm_mongodb_find_one_and_modify_options_t* options,
-                                                        realm_userdata_t data, realm_free_userdata_func_t delete_data,
-                                                        realm_mongodb_callback_t callback);
-
-/**
- *  Implement find_one and replace for mongodb collection
- *  @param collection name of the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param replacement_ejson extended json string serialization representing the replacement object to apply to this
- * operation
- *  @param options set of possible options to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_find_one_and_replace(
-    realm_mongodb_collection_t* collection, realm_string_t filter_ejson, realm_string_t replacement_ejson,
-    const realm_mongodb_find_one_and_modify_options_t* options, realm_userdata_t data,
-    realm_free_userdata_func_t delete_data, realm_mongodb_callback_t callback);
-
-/**
- *  Implement find_one and delete  for mongodb collection
- *  @param collection name of the collection to fetch from
- *  @param filter_ejson extended json string serialization representing the filter to apply to this operation
- *  @param options set of possible options to apply to this operation
- *  @param data user data to pass down to this function
- *  @param delete_data deleter for user data
- *  @param callback to invoke with the result
- *  @return True if completes successfully, False otherwise
- */
-RLM_API bool realm_mongo_collection_find_one_and_delete(realm_mongodb_collection_t* collection,
-                                                        realm_string_t filter_ejson,
-                                                        const realm_mongodb_find_one_and_modify_options_t* options,
-                                                        realm_userdata_t data, realm_free_userdata_func_t delete_data,
-                                                        realm_mongodb_callback_t callback);
-
-#endif // REALM_APP_SERVICES
 
 /**
  * Creates a new sync socket instance for the Sync Client that handles the operations for a custom
