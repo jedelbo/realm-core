@@ -31,6 +31,8 @@
 
 #ifdef __EMSCRIPTEN__
 #include <realm/object-store/sync/impl/emscripten/network_transport.hpp>
+#else
+#include <realm/object-store/sync/default_network_transport.hpp>
 #endif
 
 #include <external/json/json.hpp>
@@ -228,6 +230,12 @@ SharedApp App::make_app(const AppConfig& config)
     }
     return std::make_shared<App>(Private(), config);
 #else
+    if (!config.transport) {
+        // Make a copy and provide a default transport if not provided
+        AppConfig config_copy = config;
+        config_copy.transport = std::make_shared<DefaultNetworkTransport>();
+        return std::make_shared<App>(Private(), config_copy);
+    }
     return std::make_shared<App>(Private(), config);
 #endif
 }

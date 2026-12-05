@@ -85,6 +85,8 @@ struct AppConfig {
     };
 
     std::string app_id;
+    // HTTP transport for requests to the server. If not set, App uses
+    // DefaultNetworkTransport (or the fetch API under Emscripten).
     std::shared_ptr<GenericNetworkTransport> transport;
     std::optional<std::string> base_url;
     std::optional<uint64_t> default_request_timeout_ms;

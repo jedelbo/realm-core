@@ -148,7 +148,16 @@ if(REALM_ENABLE_SYNC)
             audit.mm
             sync/impl/apple/network_reachability_observer.cpp
             sync/impl/apple/system_configuration.cpp)
-    elseif(EMSCRIPTEN)
+    endif()
+
+    # App's default HTTP transport uses the native network layer, which is
+    # not available under Emscripten.
+    if(NOT EMSCRIPTEN)
+        list(APPEND HEADERS sync/default_network_transport.hpp)
+        list(APPEND SOURCES sync/default_network_transport.cpp)
+    endif()
+
+    if(EMSCRIPTEN)
         list(APPEND HEADERS
             sync/impl/emscripten/network_transport.hpp
             sync/impl/emscripten/socket_provider.hpp)

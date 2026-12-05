@@ -343,9 +343,11 @@ struct HTTPParser : protected HTTPParserBase {
             m_socket.async_read(m_read_buffer.get(), *m_found_content_length, std::move(handler));
         }
         else if (m_has_chunked_encoding) {
+            // As in the other handlers, an aborted operation must not touch
+            // the parser: it may have been destroyed (that is how a pending
+            // request is cancelled).
             auto chunk_size_handler = [this](std::error_code ec, size_t n) {
                 if (ec == util::error::operation_aborted) {
-                    on_complete(ec);
                     return;
                 }
                 if (ec) {
@@ -374,7 +376,6 @@ struct HTTPParser : protected HTTPParserBase {
 
                 auto handler = [this, chunk_size = *chunk_size](std::error_code ec, size_t n) {
                     if (ec == util::error::operation_aborted) {
-                        on_complete(ec);
                         return;
                     }
                     if (ec) {
