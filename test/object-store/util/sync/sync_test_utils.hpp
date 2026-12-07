@@ -121,12 +121,9 @@ util::Future<T> wait_for_future(util::Future<T>&& input, std::chrono::millisecon
 
 struct ExpectedRealmPaths {
     ExpectedRealmPaths(const std::string& base_path, const std::string& app_id, const std::string& user_identity,
-                       const std::vector<std::string>& legacy_identities, const std::string& partition);
+                       const std::string& realm_file_name);
     std::string current_preferred_path;
     std::string fallback_hashed_path;
-    std::string legacy_local_id_path;
-    std::string legacy_sync_path;
-    std::vector<std::string> legacy_sync_directories_to_make;
 };
 
 // Takes a string_view of a possibly quoted string (i.e. the string begins with '"' and ends with '"')

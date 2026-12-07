@@ -135,15 +135,11 @@ TEST_CASE("sync_file: URL manipulation APIs", "[sync][file]") {
 TEST_CASE("sync_file: SyncFileManager APIs", "[sync][file]") {
     realm::test_util::TestDirGuard test_dir(make_temp_dir(), false);
     const std::string identity = "abcdefghi";
-    const std::vector<std::string> legacy_identities = {"legacy1", "legacy2"};
-    const auto& local_identity = legacy_identities[0];
     const std::string app_id = "test_app_id*$#@!%1";
-    const std::string partition_str = random_string(10);
-    const std::string partition = bson::Bson(partition_str).to_string();
     const std::string expected_clean_app_id = "test_app_id%2A%24%23%40%21%251";
     const auto manager_base_path = fs::path{test_dir.c_str()}.make_preferred() / "file-manager";
     util::try_make_dir(manager_base_path.string());
-    const auto manager_path = manager_base_path / "mongodb-realm" / expected_clean_app_id / "";
+    const auto manager_path = manager_base_path / "realm-sync" / expected_clean_app_id / "";
     app::AppConfig config;
     config.app_id = app_id;
     config.base_file_path = manager_base_path.string();
@@ -151,23 +147,23 @@ TEST_CASE("sync_file: SyncFileManager APIs", "[sync][file]") {
     REQUIRE(manager.app_path() == manager_path);
 
     SECTION("Realm path APIs") {
-        auto relative_path = "s_" + partition_str;
-        ExpectedRealmPaths expected_paths(manager_base_path.string(), app_id, identity, legacy_identities, partition);
+        const std::string relative_path = random_string(10);
+        ExpectedRealmPaths expected_paths(manager_base_path.string(), app_id, identity, relative_path);
 
         SECTION("getting a Realm path") {
-            auto actual = manager.realm_file_path(identity, legacy_identities, relative_path, partition);
+            auto actual = manager.realm_file_path(identity, relative_path);
             REQUIRE(expected_paths.current_preferred_path == actual);
         }
 
         SECTION("deleting a Realm for a valid user") {
-            manager.realm_file_path(identity, legacy_identities, relative_path, partition);
+            manager.realm_file_path(identity, relative_path);
             // Create the required files
             REQUIRE_NOTHROW(create_dummy_realm(expected_paths.current_preferred_path));
             REQUIRE(File::exists(expected_paths.current_preferred_path));
             REQUIRE(File::exists(expected_paths.current_preferred_path + ".lock"));
             REQUIRE_DIR_EXISTS(expected_paths.current_preferred_path + ".management");
             // Delete the Realm
-            REQUIRE(manager.remove_realm(identity, legacy_identities, relative_path, partition));
+            REQUIRE(manager.remove_realm(identity, relative_path));
             // Ensure the files don't exist anymore
             REQUIRE(!File::exists(expected_paths.current_preferred_path));
             REQUIRE(!File::exists(expected_paths.current_preferred_path + ".lock"));
@@ -175,7 +171,7 @@ TEST_CASE("sync_file: SyncFileManager APIs", "[sync][file]") {
         }
 
         SECTION("deleting a Realm for an invalid user") {
-            REQUIRE(!manager.remove_realm("invalid_user", legacy_identities, relative_path, partition));
+            REQUIRE(!manager.remove_realm("invalid_user", relative_path));
         }
 
         SECTION("hashed path is used if it already exists") {
@@ -186,73 +182,23 @@ TEST_CASE("sync_file: SyncFileManager APIs", "[sync][file]") {
             REQUIRE_NOTHROW(create_dummy_realm(expected_paths.fallback_hashed_path));
             REQUIRE(File::exists(expected_paths.fallback_hashed_path));
             REQUIRE(!File::exists(expected_paths.current_preferred_path));
-            auto actual = manager.realm_file_path(identity, legacy_identities, relative_path, partition);
+            auto actual = manager.realm_file_path(identity, relative_path);
             REQUIRE(actual == expected_paths.fallback_hashed_path);
             REQUIRE(File::exists(expected_paths.fallback_hashed_path));
-            REQUIRE(!File::exists(expected_paths.current_preferred_path));
-        }
-
-        SECTION("legacy local identity path is detected and used") {
-            util::try_make_dir(manager_path.string());
-            util::try_make_dir((manager_path / local_identity).string());
-            REQUIRE(!File::exists(expected_paths.legacy_local_id_path));
-            REQUIRE(!File::exists(expected_paths.current_preferred_path));
-            REQUIRE_NOTHROW(create_dummy_realm(expected_paths.legacy_local_id_path));
-            REQUIRE(File::exists(expected_paths.legacy_local_id_path));
-            REQUIRE(!File::exists(expected_paths.current_preferred_path));
-
-            auto actual = manager.realm_file_path(identity, legacy_identities, relative_path, partition);
-            REQUIRE(actual == expected_paths.legacy_local_id_path);
-            REQUIRE(File::exists(expected_paths.legacy_local_id_path));
-            REQUIRE(!File::exists(expected_paths.current_preferred_path));
-        }
-
-        SECTION("multiple legacy local identities are supported") {
-            // ExpectedRealmPaths uses the first legacy identity, so construct
-            // a second one with only the second identity
-            const std::vector<std::string> legacy_identities_2 = {"legacy2"};
-            const auto& local_identity_2 = legacy_identities_2[0];
-            ExpectedRealmPaths expected_paths_2(manager_base_path.string(), app_id, identity, legacy_identities_2,
-                                                partition);
-
-            util::try_make_dir(manager_path.string());
-            util::try_make_dir((manager_path / local_identity_2).string());
-            REQUIRE_NOTHROW(create_dummy_realm(expected_paths_2.legacy_local_id_path));
-
-            // Note: intentionally not legacy_identities_2. We're passing both
-            // in and validating that it'll open the second one.
-            auto actual = manager.realm_file_path(identity, legacy_identities, relative_path, partition);
-            REQUIRE(actual == expected_paths_2.legacy_local_id_path);
-            REQUIRE(File::exists(expected_paths_2.legacy_local_id_path));
-            REQUIRE(!File::exists(expected_paths_2.current_preferred_path));
-        }
-
-        SECTION("legacy sync paths are detected and used") {
-            REQUIRE(!File::exists(expected_paths.legacy_sync_path));
-            REQUIRE(!File::exists(expected_paths.current_preferred_path));
-            for (auto& dir : expected_paths.legacy_sync_directories_to_make) {
-                util::try_make_dir(dir);
-            }
-            REQUIRE_NOTHROW(create_dummy_realm(expected_paths.legacy_sync_path));
-            REQUIRE(File::exists(expected_paths.legacy_sync_path));
-            REQUIRE(!File::exists(expected_paths.current_preferred_path));
-            auto actual = manager.realm_file_path(identity, legacy_identities, relative_path, partition);
-            REQUIRE(actual == expected_paths.legacy_sync_path);
-            REQUIRE(File::exists(expected_paths.legacy_sync_path));
             REQUIRE(!File::exists(expected_paths.current_preferred_path));
         }
 
         SECTION("paths have a fallback hashed location if the preferred path is too long") {
             const std::string long_path_name = std::string(500, 'a');
             REQUIRE(long_path_name.length() > 255); // linux name length limit
-            auto actual = manager.realm_file_path(identity, legacy_identities, long_path_name, partition);
+            auto actual = manager.realm_file_path(identity, long_path_name);
             REQUIRE(actual.length() < 500);
             REQUIRE_NOTHROW(create_dummy_realm(actual));
         }
 
         SECTION("paths have a fallbach hashed location if the preferred length is 240 > length < 255") {
             const std::string long_path_name = std::string(241, 'a');
-            auto actual = manager.realm_file_path(identity, legacy_identities, long_path_name, partition);
+            auto actual = manager.realm_file_path(identity, long_path_name);
             REQUIRE_NOTHROW(create_dummy_realm(actual));
             REQUIRE(File::exists(actual));
         }

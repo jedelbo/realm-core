@@ -48,8 +48,7 @@ TEST_CASE("App: path_for_realm API", "[sync][app][file]") {
     SECTION("should work properly") {
         OfflineAppSession oas;
         auto user = oas.make_user();
-        auto base_path =
-            fs::path{oas.base_file_path()}.make_preferred() / "mongodb-realm" / "app_id" / user->user_id();
+        auto base_path = fs::path{oas.base_file_path()}.make_preferred() / "realm-sync" / "app_id" / user->user_id();
         const auto expected = base_path / "realms%3A%2F%2Frealm.example.org%2Fa%2Fb%2F%7E%2F123456%2Fxyz.realm";
         SyncConfig sync_config(user, bson::Bson{});
         REQUIRE(oas.app()->path_for_realm(sync_config, raw_url) == expected);
@@ -60,8 +59,7 @@ TEST_CASE("App: path_for_realm API", "[sync][app][file]") {
     SECTION("should produce the expected path for all partition key types") {
         OfflineAppSession oas;
         auto user = oas.make_user();
-        auto base_path =
-            fs::path{oas.base_file_path()}.make_preferred() / "mongodb-realm" / "app_id" / user->user_id();
+        auto base_path = fs::path{oas.base_file_path()}.make_preferred() / "realm-sync" / "app_id" / user->user_id();
         auto app = oas.app();
         // Directory should not be created until we get the path
         REQUIRE_DIR_PATH_DOES_NOT_EXIST(base_path);
@@ -79,7 +77,7 @@ TEST_CASE("App: path_for_realm API", "[sync][app][file]") {
             SyncConfig config(user, partition);
 
             // Note: does not include `identity` as that's in the hashed part
-            auto base_path = fs::path{oas.base_file_path()}.make_preferred() / "mongodb-realm" / "app_id";
+            auto base_path = fs::path{oas.base_file_path()}.make_preferred() / "realm-sync" / "app_id";
             const std::string expected_suffix = ".realm";
             std::string actual = oas.app()->path_for_realm(config);
             size_t expected_length = base_path.string().length() + 1 + 64 + expected_suffix.length();

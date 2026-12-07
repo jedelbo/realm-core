@@ -103,54 +103,14 @@ auto do_hash = [](const std::string& name) -> std::string {
 };
 
 ExpectedRealmPaths::ExpectedRealmPaths(const std::string& base_path, const std::string& app_id,
-                                       const std::string& identity, const std::vector<std::string>& legacy_identities,
-                                       const std::string& partition)
+                                       const std::string& identity, const std::string& realm_file_name)
 {
-    // This is copied from SyncManager.cpp string_from_partition() in order to prevent
-    // us changing that function and therefore breaking user's existing paths unknowingly.
-    std::string cleaned_partition;
-    bson::Bson partition_value = bson::parse(partition);
-    switch (partition_value.type()) {
-        case bson::Bson::Type::Int32:
-            cleaned_partition = util::format("i_%1", static_cast<int32_t>(partition_value));
-            break;
-        case bson::Bson::Type::Int64:
-            cleaned_partition = util::format("l_%1", static_cast<int64_t>(partition_value));
-            break;
-        case bson::Bson::Type::String:
-            cleaned_partition = util::format("s_%1", static_cast<std::string>(partition_value));
-            break;
-        case bson::Bson::Type::ObjectId:
-            cleaned_partition = util::format("o_%1", static_cast<ObjectId>(partition_value).to_string());
-            break;
-        case bson::Bson::Type::Uuid:
-            cleaned_partition = util::format("u_%1", static_cast<UUID>(partition_value).to_string());
-            break;
-        case bson::Bson::Type::Null:
-            cleaned_partition = "null";
-            break;
-        default:
-            REALM_ASSERT(false);
-    }
-
-    std::string clean_name = cleaned_partition;
+    std::string clean_name = util::make_percent_encoded_string(realm_file_name);
     std::string cleaned_app_id = util::make_percent_encoded_string(app_id);
-    const auto manager_path = fs::path{base_path}.make_preferred() / "mongodb-realm" / cleaned_app_id;
+    const auto manager_path = fs::path{base_path}.make_preferred() / "realm-sync" / cleaned_app_id;
     const auto preferred_name = manager_path / identity / clean_name;
     current_preferred_path = preferred_name.string() + ".realm";
     fallback_hashed_path = (manager_path / do_hash(preferred_name.string())).string() + ".realm";
-
-    if (legacy_identities.size() < 1)
-        return;
-    auto& local_identity = legacy_identities[0];
-    legacy_sync_directories_to_make.push_back((manager_path / local_identity).string());
-    std::string encoded_partition = util::make_percent_encoded_string(partition);
-    legacy_local_id_path = (manager_path / local_identity / encoded_partition).concat(".realm").string();
-    auto dir_builder = manager_path / "realm-object-server";
-    legacy_sync_directories_to_make.push_back(dir_builder.string());
-    dir_builder /= local_identity;
-    legacy_sync_directories_to_make.push_back(dir_builder.string());
-    legacy_sync_path = (dir_builder / cleaned_partition).string();
 }
 
 std::string unquote_string(std::string_view possibly_quoted_string)

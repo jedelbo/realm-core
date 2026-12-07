@@ -72,23 +72,19 @@ public:
     static bool try_file_exists(const std::string& path) noexcept;
 
     std::optional<std::string> get_existing_realm_file_path(const std::string& user_id,
-                                                            const std::vector<std::string>& legacy_user_identities,
-                                                            const std::string& realm_file_name,
-                                                            const std::string& partition) const;
+                                                            const std::string& realm_file_name) const;
     /// Return the path for a given Realm, creating the user directory if it does not already exist.
-    std::string realm_file_path(const std::string& user_id, const std::vector<std::string>& legacy_user_identities,
-                                const std::string& realm_file_name, const std::string& partition) const;
+    std::string realm_file_path(const std::string& user_id, const std::string& realm_file_name) const;
 
     // Get the default path for a Realm for the given configuration.
-    // The default value is `<rootDir>/<appId>/<userId>/<partitionValue>.realm`.
+    // The default value is `<basePath>/realm-sync/<appId>/<userId>/<partitionValue>.realm`.
     // If the file cannot be created at this location, for example due to path length restrictions,
-    // this function may pass back `<rootDir>/<hashedFileName>.realm`
+    // this function may pass back `<basePath>/realm-sync/<appId>/<hashedFileName>.realm`
     std::string path_for_realm(const SyncConfig& config,
                                std::optional<std::string> custom_file_name = std::nullopt) const;
 
     /// Remove the Realm at a given path for a given user. Returns `true` if the remove operation fully succeeds.
-    bool remove_realm(const std::string& user_id, const std::vector<std::string>& legacy_user_identities,
-                      const std::string& realm_file_name, const std::string& partition) const;
+    bool remove_realm(const std::string& user_id, const std::string& realm_file_name) const;
 
     /// Remove the Realm whose primary Realm file is located at `absolute_path`. Returns `true` if the remove
     /// operation fully succeeds.
@@ -119,14 +115,13 @@ public:
     }
 
 private:
-    // Denotes the base path for the mongodb-realm app associated with this sync manager.
-    // Expected to be `base_path` + "mongodb-realm/" + `app_id` + "/".
+    // The root directory for the files of every App under AppConfig::base_file_path:
+    // `base_file_path` + "realm-sync/".
     const std::string m_base_path;
-    // Denotes the root path for any mongodb-realm app for the passed in `base_path`.
-    // Expected to be `base_path` + "mongodb-realm/".
+    // The directory for the files of this App: `m_base_path` + `app_id` + "/".
     const std::string m_app_path;
 
-    static constexpr const char c_sync_directory[] = "mongodb-realm";
+    static constexpr const char c_sync_directory[] = "realm-sync";
     static constexpr const char c_utility_directory[] = "server-utility";
     static constexpr const char c_recovery_directory[] = "recovered-realms";
     static constexpr const char c_metadata_directory[] = "metadata";
@@ -134,7 +129,6 @@ private:
     static constexpr const char c_realm_file_suffix[] = ".realm";
     static constexpr const char c_realm_file_test_suffix[] =
         ".rtest.management"; // Must have same length as the biggest path name we might use.
-    static constexpr const char c_legacy_sync_directory[] = "realm-object-server";
 
     std::string get_special_directory(std::string directory_name) const;
 
@@ -146,11 +140,6 @@ private:
     std::string user_directory(const std::string& user_id) const;
     // Construct the absolute path to the users directory
     std::string get_user_directory_path(const std::string& user_id) const;
-    std::string legacy_hashed_partition_path(const std::string& user_id, const std::string& partition) const;
-    std::string legacy_realm_file_path(const std::string& local_user_identity,
-                                       const std::string& realm_file_name) const;
-    std::string legacy_local_identity_path(const std::string& local_user_identity,
-                                           const std::string& realm_file_name) const;
     std::string preferred_realm_path_without_suffix(const std::string& user_id,
                                                     const std::string& realm_file_name) const;
     std::string fallback_hashed_realm_file_path(const std::string& preferred_path) const;
