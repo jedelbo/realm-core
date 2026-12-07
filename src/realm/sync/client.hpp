@@ -14,7 +14,6 @@
 
 namespace realm::sync {
 
-class MigrationStore;
 class SubscriptionStore;
 
 class Client {
@@ -431,8 +430,7 @@ public:
     };
 
     /// \brief Start a new session for the specified client-side Realm.
-    Session(Client&, std::shared_ptr<DB>, std::shared_ptr<SubscriptionStore>, std::shared_ptr<MigrationStore>,
-            Config&& = {});
+    Session(Client&, std::shared_ptr<DB>, std::shared_ptr<SubscriptionStore>, Config&& = {});
 
     /// This leaves the right-hand side session object detached. See "Thread
     /// safety" section under detach().

@@ -1645,12 +1645,6 @@ void Session::on_changesets_integrated(version_type client_version, const SyncPr
 
     check_for_download_completion(); // Throws
 
-    // If the client migrated from PBS to FLX, create subscriptions when new tables are received from server.
-    if (auto migration_store = get_migration_store(); migration_store && m_is_flx_sync_session) {
-        auto& flx_subscription_store = *get_flx_subscription_store();
-        get_migration_store()->create_subscriptions(flx_subscription_store);
-    }
-
     // Since the deactivation process has not been initiated, the UNBIND
     // message cannot have been sent unless an ERROR message was received.
     REALM_ASSERT(m_suspended || m_error_message_received || !m_unbind_message_sent);
@@ -1827,29 +1821,6 @@ void Session::send_message()
     if (m_target_download_mark > m_last_download_mark_sent)
         return send_mark_message(); // Throws
 
-    auto is_upload_allowed = [&]() -> bool {
-        if (!m_is_flx_sync_session) {
-            return true;
-        }
-
-        auto migration_store = get_migration_store();
-        if (!migration_store) {
-            return true;
-        }
-
-        auto sentinel_query_version = migration_store->get_sentinel_subscription_set_version();
-        if (!sentinel_query_version) {
-            return true;
-        }
-
-        // Do not allow upload if the last query sent is the sentinel one used by the migration store.
-        return m_last_sent_flx_query_version != *sentinel_query_version;
-    };
-
-    if (!is_upload_allowed()) {
-        return;
-    }
-
     auto check_pending_flx_version = [&]() -> bool {
         if (!m_is_flx_sync_session) {
             return false;
@@ -1899,9 +1870,6 @@ void Session::send_bind_message()
     std::string empty_access_token;
     if (m_is_flx_sync_session) {
         nlohmann::json bind_json_data;
-        if (auto migrated_partition = get_migration_store()->get_migrated_partition()) {
-            bind_json_data["migratedPartition"] = *migrated_partition;
-        }
         bind_json_data["sessionReason"] = static_cast<uint64_t>(get_session_reason());
         auto schema_version = get_schema_version();
         // Send 0 if schema is not versioned.
@@ -2280,11 +2248,6 @@ bool Session::client_reset_if_needed()
 
     // Checks if there is a pending client reset
     handle_pending_client_reset_acknowledgement();
-
-    // If a migration or rollback is in progress, mark it complete when client reset is completed.
-    if (auto migration_store = get_migration_store()) {
-        migration_store->complete_migration_or_rollback();
-    }
 
     return true;
 }

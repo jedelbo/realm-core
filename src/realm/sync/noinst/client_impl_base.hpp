@@ -9,7 +9,6 @@
 #include <realm/sync/network/default_socket.hpp>
 #include <realm/sync/network/network_ssl.hpp>
 #include <realm/sync/noinst/client_history_impl.hpp>
-#include <realm/sync/noinst/migration_store.hpp>
 #include <realm/sync/noinst/protocol_codec.hpp>
 #include <realm/sync/protocol.hpp>
 #include <realm/sync/subscriptions.hpp>
@@ -780,9 +779,6 @@ public:
 
     /// \brief Gets the subscription store associated with this Session.
     SubscriptionStore* get_flx_subscription_store();
-
-    /// \brief Gets the migration store associated with this Session.
-    MigrationStore* get_migration_store();
 
     /// If this session is currently suspended, resume it immediately.
     ///

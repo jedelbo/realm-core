@@ -173,7 +173,7 @@ Outcome run_session(unit_test::TestContext& test_context, network::Endpoint::por
                 state->settle();
             }
         };
-        Session session(client, db, nullptr, nullptr, std::move(session_config));
+        Session session(client, db, nullptr, std::move(session_config));
 
         if (write) {
             WriteTransaction wt(db);
@@ -371,7 +371,7 @@ TEST(SyncServer_Auth_ClosesConnectionWhenTokenExpires)
             else if (state->errors.size() == 2)
                 state->second_error->emplace_value();
         };
-        Session session(client, db, nullptr, nullptr, std::move(session_config));
+        Session session(client, db, nullptr, std::move(session_config));
 
         auto wait_upload = [&] {
             auto pf = util::make_promise_future<bool>();

@@ -298,17 +298,6 @@ public:
                             json.at("backoffMultiplier").get<int>();
                     }
 
-                    if (info.raw_error_code == static_cast<int>(sync::ProtocolError::migrate_to_flx)) {
-                        auto query_string = json.find("partitionQuery");
-                        if (query_string == json.end() || !query_string->is_string() ||
-                            query_string->get<std::string_view>().empty()) {
-                            return report_error(
-                                "Missing/invalid partition query string in migrate to flexible sync error response");
-                        }
-
-                        info.migration_query_string.emplace(query_string->get<std::string_view>());
-                    }
-
                     if (info.raw_error_code == static_cast<int>(sync::ProtocolError::schema_version_changed)) {
                         auto schema_version = json.find("previousSchemaVersion");
                         if (schema_version == json.end() || !schema_version->is_number_unsigned()) {
@@ -547,8 +536,6 @@ private:
             {"DeleteRealm", action::DeleteRealm},
             {"ClientReset", action::ClientReset},
             {"ClientResetNoRecovery", action::ClientResetNoRecovery},
-            {"MigrateToFLX", action::MigrateToFLX},
-            {"RevertToPBS", action::RevertToPBS},
             {"RefreshUser", action::RefreshUser},
             {"RefreshLocation", action::RefreshLocation},
             {"LogOutUser", action::LogOutUser},

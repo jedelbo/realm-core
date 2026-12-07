@@ -116,13 +116,8 @@ const char* get_protocol_error_message(int error_code) noexcept
         case ProtocolError::compensating_write:
             return "Client attempted a write that is disallowed by permissions, or modifies an object outside the "
                    "current query, and the server undid the change";
-        case ProtocolError::migrate_to_flx:
-            return "Server migrated to flexible sync - migrating client to use flexible sync";
         case ProtocolError::bad_progress:
             return "Bad progress information (DOWNLOAD)";
-        case ProtocolError::revert_to_pbs:
-            return "Server rolled back after flexible sync migration - reverting client to partition based "
-                   "sync";
         case ProtocolError::bad_schema_version:
             return "Client tried to open a session with an invalid schema version (BIND)";
         case ProtocolError::schema_version_changed:
@@ -215,10 +210,6 @@ Status protocol_error_to_status(ProtocolError error_code, std::string_view msg)
                 return ErrorCodes::SyncCompensatingWrite;
             case ProtocolError::bad_progress:
                 return ErrorCodes::SyncProtocolInvariantFailed;
-            case ProtocolError::migrate_to_flx:
-                [[fallthrough]];
-            case ProtocolError::revert_to_pbs:
-                return ErrorCodes::WrongSyncType;
             case ProtocolError::bad_schema_version:
                 [[fallthrough]];
             case ProtocolError::schema_version_changed:

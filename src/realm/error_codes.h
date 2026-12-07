@@ -261,9 +261,9 @@ typedef enum realm_sync_errno_session {
     RLM_SYNC_ERR_SESSION_INITIAL_SYNC_NOT_COMPLETED = 229,
     RLM_SYNC_ERR_SESSION_WRITE_NOT_ALLOWED = 230,
     RLM_SYNC_ERR_SESSION_COMPENSATING_WRITE = 231,
-    RLM_SYNC_ERR_SESSION_MIGRATE_TO_FLX = 232,
+    // 232 was RLM_SYNC_ERR_SESSION_MIGRATE_TO_FLX (partition-based to flexible sync migration, removed)
     RLM_SYNC_ERR_SESSION_BAD_PROGRESS = 233,
-    RLM_SYNC_ERR_SESSION_REVERT_TO_PBS = 234,
+    // 234 was RLM_SYNC_ERR_SESSION_REVERT_TO_PBS (partition-based to flexible sync migration, removed)
     RLM_SYNC_ERR_SESSION_BAD_SCHEMA_VERSION = 235,
     RLM_SYNC_ERR_SESSION_SCHEMA_VERSION_CHANGED = 236,
     // Error code 299 is reserved as an "unknown session error" in tests

@@ -724,7 +724,7 @@ public:
             config.connection_state_change_listener = fallback_listener;
         }
 
-        return Session{*m_clients[client_index], std::move(db), nullptr, nullptr, std::move(config)};
+        return Session{*m_clients[client_index], std::move(db), nullptr, std::move(config)};
     }
 
     Session make_bound_session(int client_index, DBRef db, int server_index, std::string server_path,

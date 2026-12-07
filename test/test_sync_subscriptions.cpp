@@ -899,6 +899,8 @@ TEST(Sync_SyncMetadataSchemaVersions)
     int64_t flx_version = 234, flx_version2 = 77777;
     int64_t btstrp_version = 567, btstrp_version2 = 888888;
     int64_t mig_version = 890, mig_version2 = 9999999;
+    // A schema group that no sync component owns, to check that unrelated groups are versioned independently.
+    constexpr std::string_view c_test_schema_group("test_schema_group");
 
     auto check_version = [this, &db](SyncMetadataSchemaVersionsReader& schema_versions,
                                      const std::string_view& group_name, int64_t expected_version) {
@@ -915,12 +917,12 @@ TEST(Sync_SyncMetadataSchemaVersions)
         tr->promote_to_write();
         schema_versions.set_version_for(tr, internal_schema_groups::c_flx_subscription_store, flx_version);
         schema_versions.set_version_for(tr, internal_schema_groups::c_pending_bootstraps, btstrp_version);
-        schema_versions.set_version_for(tr, internal_schema_groups::c_flx_migration_store, mig_version);
+        schema_versions.set_version_for(tr, c_test_schema_group, mig_version);
         tr->commit();
 
         check_version(schema_versions, internal_schema_groups::c_flx_subscription_store, flx_version);
         check_version(schema_versions, internal_schema_groups::c_pending_bootstraps, btstrp_version);
-        check_version(schema_versions, internal_schema_groups::c_flx_migration_store, mig_version);
+        check_version(schema_versions, c_test_schema_group, mig_version);
     }
 
     {
@@ -930,7 +932,7 @@ TEST(Sync_SyncMetadataSchemaVersions)
 
         check_version(schema_versions, internal_schema_groups::c_flx_subscription_store, flx_version);
         check_version(schema_versions, internal_schema_groups::c_pending_bootstraps, btstrp_version);
-        check_version(schema_versions, internal_schema_groups::c_flx_migration_store, mig_version);
+        check_version(schema_versions, c_test_schema_group, mig_version);
     }
 
     {
@@ -942,12 +944,12 @@ TEST(Sync_SyncMetadataSchemaVersions)
         tr->commit_and_continue_writing();
         schema_versions.set_version_for(tr, internal_schema_groups::c_pending_bootstraps, btstrp_version2);
         tr->commit_and_continue_writing();
-        schema_versions.set_version_for(tr, internal_schema_groups::c_flx_migration_store, mig_version2);
+        schema_versions.set_version_for(tr, c_test_schema_group, mig_version2);
         tr->commit();
 
         check_version(schema_versions, internal_schema_groups::c_flx_subscription_store, flx_version2);
         check_version(schema_versions, internal_schema_groups::c_pending_bootstraps, btstrp_version2);
-        check_version(schema_versions, internal_schema_groups::c_flx_migration_store, mig_version2);
+        check_version(schema_versions, c_test_schema_group, mig_version2);
     }
 
     {
@@ -957,7 +959,7 @@ TEST(Sync_SyncMetadataSchemaVersions)
 
         check_version(schema_versions, internal_schema_groups::c_flx_subscription_store, flx_version2);
         check_version(schema_versions, internal_schema_groups::c_pending_bootstraps, btstrp_version2);
-        check_version(schema_versions, internal_schema_groups::c_flx_migration_store, mig_version2);
+        check_version(schema_versions, c_test_schema_group, mig_version2);
     }
 }
 

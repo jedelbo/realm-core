@@ -321,8 +321,6 @@ struct ProtocolErrorInfo {
         DeleteRealm,
         ClientReset,
         ClientResetNoRecovery,
-        MigrateToFLX,
-        RevertToPBS,
         // The RefreshUser/RefreshLocation/LogOutUser actions are currently generated internally when the
         // sync websocket is closed with specific error codes.
         RefreshUser,
@@ -352,7 +350,6 @@ struct ProtocolErrorInfo {
     std::vector<CompensatingWriteErrorInfo> compensating_writes;
     std::optional<ResumptionDelayInfo> resumption_delay_interval;
     Action server_requests_action;
-    std::optional<std::string> migration_query_string;
     std::optional<uint64_t> previous_schema_version;
 };
 
@@ -420,9 +417,7 @@ enum class ProtocolError {
     compensating_write           = RLM_SYNC_ERR_SESSION_COMPENSATING_WRITE,         // Client attempted a write that is disallowed by permissions, or modifies an
                                                                                     // object outside the current query, and the server undid the modification
                                                                                     // (UPLOAD)
-    migrate_to_flx               = RLM_SYNC_ERR_SESSION_MIGRATE_TO_FLX,             // Server migrated from PBS to FLX - migrate client to FLX (BIND)
     bad_progress                 = RLM_SYNC_ERR_SESSION_BAD_PROGRESS,               // Bad progress information (ERROR)
-    revert_to_pbs                = RLM_SYNC_ERR_SESSION_REVERT_TO_PBS,              // Server rolled back to PBS after FLX migration - revert FLX client migration (BIND)
     bad_schema_version           = RLM_SYNC_ERR_SESSION_BAD_SCHEMA_VERSION,         // Client tried to open a session with an invalid schema version (BIND)
     schema_version_changed       = RLM_SYNC_ERR_SESSION_SCHEMA_VERSION_CHANGED,     // Client opened a session with a new valid schema version - migrate client to use new schema version (BIND)
 
@@ -492,10 +487,6 @@ inline std::ostream& operator<<(std::ostream& o, ProtocolErrorInfo::Action actio
             return o << "ClientReset";
         case ProtocolErrorInfo::Action::ClientResetNoRecovery:
             return o << "ClientResetNoRecovery";
-        case ProtocolErrorInfo::Action::MigrateToFLX:
-            return o << "MigrateToFLX";
-        case ProtocolErrorInfo::Action::RevertToPBS:
-            return o << "RevertToPBS";
         case ProtocolErrorInfo::Action::RefreshUser:
             return o << "RefreshUser";
         case ProtocolErrorInfo::Action::RefreshLocation:
