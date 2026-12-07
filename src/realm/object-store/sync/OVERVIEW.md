@@ -1,355 +1,356 @@
-# Sync in the Object Store: classes, ownership and lifetime
+# Sync: classes, ownership and lifetime
 
-This describes the client-side sync layer in `src/sync/` and how it attaches to
-`Realm` / `RealmCoordinator`. The wire protocol, connections and changeset
-handling live in the external realm-sync library (`REALM_SYNC_VERSION=2.0.0-rc15`,
-`<realm/sync/client.hpp>`). Here we only see its two main types:
-`sync::Client` and `sync::Session`.
+This covers how a synced Realm is wired up in this repo, from the SDK-facing `App` down to
+the WebSocket. There are two layers, and both are now in this repository:
 
-Note: the Object Store does **no HTTP authentication**. Getting refresh and access
-tokens is the binding's job. The Object Store asks for an access token through
-`SyncConfig::bind_session_handler`, and the binding returns it with
-`SyncSession::refresh_access_token()`.
+- **Object Store sync layer**: `src/realm/object-store/sync/`. Contains `App`, `User`, `SyncManager` and `SyncSession`.
+  It decides *when* to sync. It handles tokens, stop policy, client reset and FLX/PBS migration,
+  and holds the SDK-facing state.
+- **Sync engine**: `src/realm/sync/` (`client.{hpp,cpp}`, `noinst/client_impl_base.{hpp,cpp}`,
+  `network/`). Contains `sync::Client` / `sync::Session` and the classes behind them: `ClientImpl`,
+  `SessionWrapper`, `Connection` and `SessionImpl`. It decides *how* to sync: the protocol, changesets and the
+  event loop.
 
 ---
 
 ## 1. Cast of classes
 
+### Object Store layer
+
 | Class | File | Role | Cardinality |
 |---|---|---|---|
-| `SyncManager` | `sync_manager.{hpp,cpp}` | Process-wide singleton and registry. Owns the sync client, the file and metadata managers, all `SyncUser`s, and an internal strong reference to every live `SyncSession`. The entry point for bindings. | 1 per process |
-| `_impl::SyncClient` | `impl/sync_client.hpp` | A thin RAII wrapper around `sync::Client`. It owns the logger, the **sync event-loop thread** (`client.run()`) and, on Apple, the network reachability observer. | 0..1, created lazily |
-| `sync::Client` *(realm-sync)* | external | Event loop and connection pool. Each `sync::Session` is attached to one. | 1 per `SyncClient` |
-| `SyncUser` | `sync_user.{hpp,cpp}` | One account: identity, auth server URL, refresh token, and state (`Active` / `LoggedOut` / `Error`). Holds a **non-owning (weak)** index of its sessions so it can bring them down on logout and back up on login. | 1 per (identity, auth URL), plus admin-token users |
-| `SyncUserContext` | `sync_user.hpp` | Opaque binding data attached to each user, created by a factory set with `SyncUser::set_binding_context_factory`. | 0..1 per user |
-| `SyncConfig` | `sync_config.hpp` | Plain value: user, `realm_url`, stop policy, bind handler, error handler, transformer, encryption key, SSL options. Held in `Realm::Config::sync_config` as a `shared_ptr<SyncConfig>`, and copied by value into `SyncSession`. | per config |
-| `SyncSession` | `sync_session.{hpp,cpp}` | The Object Store state machine for syncing **one Realm file (keyed by path)**. Owns at most one `sync::Session`. Handles token flow, stop policy, errors, client-reset file actions, progress notifiers and completion waits. | 1 per synced path |
-| `SyncSession::ExternalReference` | `sync_session.cpp` | A token whose existence means "someone outside the sync subsystem wants this session alive". When the last one is destroyed, `close()` runs according to the stop policy. | 0..1 per session |
-| `SyncSession::State` + 5 subclasses | `sync_session.cpp` | Stateless singleton strategy objects: `WaitingForAccessToken`, `Active`, `Dying`, `Inactive`, `Error`. `SyncSession::m_state` points at one of them. | static |
-| `sync::Session` *(realm-sync)* | external | The actual protocol session for one file. It opens the Realm file **itself**, with its own `SharedGroup` and client history, uploads and downloads changesets, and calls back on the sync thread. | 0..1 per `SyncSession` |
-| `SyncFileManager` | `impl/sync_file.{hpp,cpp}` | Path policy: `<base>/realm-object-server/<local_uuid>/<percent-encoded url>`. Also holds the metadata dir and the recovery dir. Deletes and copies Realm files. Holds no live objects. | 1, owned by manager |
-| `SyncMetadataManager` | `impl/sync_metadata.{hpp,cpp}` | Gives access to the local (non-synced, optionally encrypted) **metadata Realm**: `UserMetadata` (persisted users and tokens) and `FileActionMetadata` (pending delete or backup-then-delete for client reset). | 1, owned by manager |
-| `SyncUserMetadata` / `SyncFileActionMetadata` / `SyncMetadataResults<T>` | `impl/sync_metadata.hpp` | Row accessors. Each one **holds a `SharedRealm`** to the metadata Realm, so that Realm stays open while the accessor exists. | transient |
-| `RealmCoordinator` | `../impl/realm_coordinator.{hpp,cpp}` | The per-path coordinator shared by every `Realm` instance on that path. On the Object Store side, it **owns the external reference** that keeps the session alive while any `Realm` for the path is open. Connects the session's callbacks to change notifications. | 1 per open path |
-| `Realm` | `../shared_realm.{hpp,cpp}` | Opens the file with `sync::make_client_history()` when `sync_config` is set. It never talks to `SyncSession` directly. | many per path |
-| `Permissions` | `sync_permission.{hpp,cpp}` | Helper that opens the `__management` / `__permission` Realms (stop policy `Immediately`) and registers them on the user. | – |
-| `NetworkReachabilityObserver` | `impl/apple/…` | Apple only. When the network comes back, it calls `SyncManager::shared().reconnect()`. | 0..1, owned by `SyncClient` |
+| `app::App` | `app.{hpp,cpp}` | Root object the SDK holds. Owns the file manager, the metadata store and **its own `SyncManager`**. Does the HTTP/auth work (login, token refresh, location and sync route discovery) through the SDK-supplied `GenericNetworkTransport`. Keeps a registry of live users as **raw** pointers. | 1 per (app_id, base_url) if cached (`s_apps_cache`). Otherwise any number. |
+| `SyncFileManager` | `impl/sync_file.{hpp,cpp}` | Path policy for user and Realm files, the metadata dir and the recovery dir. Deletes and copies files. | 1 per `App` |
+| `app::MetadataStore` | `impl/app_metadata.{hpp,cpp}` | Persists users (tokens, state, device id, Realm paths) and pending file actions in a local metadata Realm. **At creation it runs pending file actions and deletes the files of `Removed` users.** | 1 per `App` |
+| `SyncUser` | `sync_user.hpp` | Abstract interface that the sync layer needs from a user: tokens, state (`LoggedOut` / `LoggedIn` / `Removed`), `sync_manager()`, `request_access_token()`, `request_log_out()`, `create_file_action()`, `track_realm()`. | – |
+| `app::User` | `app_user.{hpp,cpp}` | The concrete `SyncUser`. **Holds `shared_ptr<App>`**. Created on demand by `App::get_user_for_id` from metadata. When its data changes (login, logout, token), it tells `SyncManager::update_sessions_for`. | 1 live object per user id while anyone holds it |
+| `SyncManager` | `sync_manager.{hpp,cpp}` | Per-App registry of `SyncSession`s keyed by path. Owns the lazily created `_impl::SyncClient`. Holds the client config and the current sync route (WebSocket URL), which comes from `App`'s location discovery. **No longer a singleton, and no longer owns users.** | 1 per `App` |
+| `_impl::SyncClient` | `impl/sync_client.hpp` | Owns the `SyncSocketProvider` (by default `DefaultSocketProvider`, which **owns the event loop thread**), the `sync::Client`, and on Apple the reachability observer. Creates `sync::Session`s. | 0..1 per `SyncManager` |
+| `SyncConfig` | `../../sync/config.hpp` | Value type: `shared_ptr<SyncUser>`, partition or FLX flag, stop policy (default **`AfterChangesUploaded`**), error handler, client reset mode and callbacks, SSL/proxy settings and so on. Held as `shared_ptr` in `RealmConfig::sync_config`. | per config |
+| `SyncSession` | `sync_session.{hpp,cpp}` | State machine for syncing **one Realm file (keyed by path)**. Owns **a `DBRef`**, the FLX `SubscriptionStore`, the `MigrationStore`, the progress and connection-state notifiers, and at most one `sync::Session`. Handles tokens, stop policy, errors and client reset (including downloading a fresh copy). | 1 per synced path per `SyncManager` |
+| `SyncSession::ExternalReference` | `sync_session.cpp` | A token meaning "someone outside sync wants this session". When the last one goes away, `close()` runs and the stop policy applies. | 0..1 per session |
+| `RealmCoordinator` | `../impl/realm_coordinator.{hpp,cpp}` | Per-path coordinator for all `Realm` instances. Opens the `DB`, or **reuses the DB of a lingering `SyncSession`**. Holds the external reference. Revives the session when a Realm is opened. | 1 per open path |
+| `AsyncOpenTask` | `async_open_task.{hpp,cpp}` | Holds a coordinator and a session while waiting for the initial download, then hands over a Realm. | transient |
+
+### Sync engine layer
+
+| Class | File | Role | Lifetime / owner |
+|---|---|---|---|
+| `sync::Client` | `client.{hpp,cpp}` | A pimpl wrapper. Owns `unique_ptr<ClientImpl>`. | Owned by `SyncClient` |
+| `ClientImpl` | `noinst/client_impl_base.hpp` | Runs everything on the event loop through the socket provider (`post`, timers, triggers). Owns `ServerSlot`s (one per `ServerEndpoint`), each holding the `Connection`s for that endpoint. Holds the queues of session wrappers waiting to be actualized or finalized. | Owned by `sync::Client` |
+| `sync::Session` | `client.hpp` | A thin handle that holds a **raw pointer to `SessionWrapper` which owns one reference**. Its destructor calls `abandon()`. | Owned by `SyncSession::m_session` |
+| `SessionWrapper` | `client.cpp` | The thread-safe front of a session. Ref-counted (`bind_ptr`). Holds the `DBRef`, its config, the completion handlers and progress state. It is a `DB::CommitListener`. Goes through **actualize → force_close → finalize** on the event loop. | Shared by the `sync::Session` handle and the `ClientImpl` work queues. Freed when both are done with it |
+| `ClientImpl::Connection` | `noinst/client_impl_base.{hpp,cpp}` | One WebSocket (`WebSocketInterface` from the socket provider). Handles reconnect and backoff, ping/pong and linger. **Owns its `SessionImpl`s** (`map<session_ident, unique_ptr<Session>>`). | Owned by `ClientImpl::ServerSlot` |
+| `ClientImpl::Session` / `SessionImpl` | `noinst/client_impl_base.*`, `client.cpp` | Protocol state for one file on one connection: BIND/IDENT/UPLOAD/DOWNLOAD/MARK, integration, FLX bootstrap. States: `Unactivated → Active → Deactivating → Deactivated`. | Owned by `Connection`. Holds `SessionWrapper&` |
+| `SyncSocketProvider` / `DefaultSocketProvider` | `socket_provider.hpp`, `network/default_socket.*` | Event loop, timers and WebSocket factory. The default provider owns `network::Service` and the **event loop `std::thread`**, which starts in its constructor. An SDK can provide its own, in which case the SDK owns the loop. | `shared_ptr`, held by `SyncClient` and `ClientImpl` |
 
 ---
 
 ## 2. Ownership graph
 
-`══►` strong (`shared_ptr` / `unique_ptr` / by value), `--►` weak, `··►` raw reference
+`══►` strong (`shared_ptr` / `unique_ptr` / `bind_ptr` / by value), `--►` weak, `··►` raw pointer or reference
 
 ```
-SyncManager::shared()   (heap-allocated, intentionally leaked; lives to process exit)
- ├══► unique_ptr<SyncFileManager>
- ├══► unique_ptr<SyncMetadataManager> ── Realm::Config for metadata Realm
- ├══► unique_ptr<_impl::SyncClient>         (lazy, first get_session())
- │      ├══► sync::Client
- │      ├══► unique_ptr<util::Logger>        (sync::Client holds Logger* into this)
- │      ├══► std::thread  ── runs client.run()
- │      └══► NetworkReachabilityObserver     (Apple)
- ├══► map<SyncUserIdentifier, shared_ptr<SyncUser>>   m_users
- ├══► map<string, shared_ptr<SyncUser>>               m_admin_token_users
- └══► map<path, shared_ptr<SyncSession>>              m_sessions   ("internal" ref)
-                     │
-                     ▼
-               SyncSession
-                 ├══► SyncConfig m_config ══► shared_ptr<SyncUser>   (session keeps its user alive)
-                 ├··► _impl::SyncClient& m_client
-                 ├══► unique_ptr<sync::Session>  (only while WaitingForAccessToken/Active/Dying)
-                 │        └··► sync::Client      (must outlive every sync::Session!)
-                 └--► weak_ptr<ExternalReference>
+s_apps_cache (static, CacheMode::Enabled) ══► App
+SDK ══► App, ══► User, ══► Realm, (optionally) ══► SyncSession external ref
+
+App
+ ├══► SyncFileManager
+ ├══► MetadataStore ── metadata Realm
+ ├══► shared_ptr<SyncManager>
+ └··► map<user_id, User*>   m_users           (registry only; User unregisters itself in ~User)
+
+User ══► shared_ptr<App>                       (set to null on Removed: detach_and_tear_down)
+
+SyncManager
+ ├══► unique_ptr<_impl::SyncClient>            (lazy, on first get_session)
+ │      ├══► shared_ptr<SyncSocketProvider> ══► event-loop std::thread (default provider)
+ │      ├══► sync::Client ══► ClientImpl
+ │      │                       ├══► shared_ptr<SyncSocketProvider>
+ │      │                       ├══► ServerSlot[endpoint] ══► Connection(s)
+ │      │                       │                               ├══► WebSocketInterface
+ │      │                       │                               └══► SessionImpl(s) ··► SessionWrapper&
+ │      │                       └══► bind_ptr<SessionWrapper> in unactualized / abandoned stacks (transient)
+ │      └══► NetworkReachabilityObserver ──► weak_ptr<SyncManager>  (Apple)
+ └══► map<path, shared_ptr<SyncSession>>   m_sessions   ("internal" ref)
+
+SyncSession
+ ├══► RealmConfig m_config ══► shared_ptr<SyncConfig> ══► shared_ptr<SyncUser> ══► App ══► SyncManager   (!)
+ ├══► m_original_sync_config / m_migrated_sync_config (same user)
+ ├══► DBRef m_db
+ ├══► SubscriptionStore (FLX), MigrationStore
+ ├══► DBRef m_client_reset_fresh_copy           (during client reset only)
+ ├══► unique_ptr<sync::Session> m_session ──(owns +1 ref)──► SessionWrapper
+ │                                                              ├══► DBRef           (until finalize)
+ │                                                              ├══► SubscriptionStore, MigrationStore (until force_close)
+ │                                                              └··► ClientImpl&
+ ├··► _impl::SyncClient& m_client
+ ├··► SyncManager* m_sync_manager               (nulled by ~SyncManager via detach_from_sync_manager)
+ └--► weak_ptr<ExternalReference>
 
 ExternalReference ══► shared_ptr<SyncSession>
 
-SyncUser
- ├--► map<path, weak_ptr<SyncSession>>  m_sessions          (active)
- ├--► map<path, weak_ptr<SyncSession>>  m_waiting_sessions  (parked while logged out)
- ├--► weak_ptr<SyncSession> m_management_session / m_permission_session
- └══► shared_ptr<SyncUserContext>
-
-Realm ══► shared_ptr<RealmCoordinator> ══► shared_ptr<SyncSession>  m_sync_session
-  │                                        (an aliasing ptr whose control block is the ExternalReference)
-  └── Realm::Config ══► shared_ptr<SyncConfig>
-
-static map<path, weak_ptr<RealmCoordinator>>  s_coordinators_per_path
+Realm ══► RealmCoordinator ══► DBRef, ══► shared_ptr<SyncSession> (external ref, aliasing)
+static map<path, weak_ptr<RealmCoordinator>>
 ```
 
-### The two kinds of `shared_ptr<SyncSession>`
+### Internal and external references (same as before)
 
-The most important detail in this design is that there are **two separate reference counts** for one `SyncSession`:
+There is still one real control block, held by `SyncManager::m_sessions`, by each
+`ExternalReference` and by temporary `shared_from_this()` copies. Callers outside sync
+(`RealmCoordinator`, the SDK, and `get_session` / `get_existing_session` / `get_all_sessions*`)
+get an **aliasing** `shared_ptr` whose count belongs to the `ExternalReference`.
+When the last external reference goes away, `did_drop_external_reference()` → `close()` runs
+according to the stop policy. The internal count decides when the object is freed: after
+`SyncManager::unregister_session` removes it from the map.
 
-1. **Internal**: the real control block, created by `new SyncSession` in
-   `SyncManager::get_session`. It is held by `SyncManager::m_sessions`, by every
-   `ExternalReference`, and briefly by `shared_from_this()` locks in callbacks.
-2. **External**: `SyncSession::external_reference()` returns
-   `shared_ptr<SyncSession>(external_reference, this)`. This is an *aliasing* pointer.
-   Its refcount is that of the `ExternalReference` object, not that of the session.
-   Every public API that returns a session to a binding (`get_session`,
-   `get_existing_session`, `get_existing_active_session`) returns this kind.
-   `RealmCoordinator::m_sync_session` also holds this kind.
+`unregister_session` leaves a session in the map if it still has an external reference.
+This happens, for example, when a user is logged out while a Realm is still open.
 
-When the external count drops to zero, `~ExternalReference` calls
-`did_drop_external_reference()`, which calls `State::close()`. The **stop policy** then decides what happens.
-The internal count decides when the C++ object is actually freed. That happens when the
-session reaches `Inactive` and `SyncManager::unregister_session` erases it from `m_sessions`.
+### Who keeps the file open
 
-Consequences:
-- If a binding holds a `shared_ptr<SyncSession>` it got from the public API, the session stays
-  "wanted", even with no `Realm` open.
-- `shared_from_this()` inside `SyncSession` returns an **internal** pointer. Do not hand it to
-  bindings as a substitute for an external one. The error handler and the bind handler do
-  receive internal pointers.
-- `SyncUser`'s weak pointers are taken from the internal pointer in `register_session`.
-  They track whether the object exists, not whether anyone wants it. The exception is
-  management/permission sessions, which are weak pointers to an *external* reference
-  (`get_existing_session`).
+The `DB` is now shared by three owners, and the file closes only when the last one lets go:
+`RealmCoordinator` (while any `Realm` is open), `SyncSession::m_db` (while the session object
+exists), and `SessionWrapper::m_db` (until `finalize()` on the event loop).
+`DB::claim_sync_agent()` / `release_sync_agent()` in `actualize` and `finalize` ensure that
+only one sync session per file is active, across processes too. Use
+`SyncSession::shutdown_and_wait()` or `SyncManager::wait_for_sessions_to_terminate()` when
+you need the file to be closed, for example before deleting it.
 
-### Who keeps whom alive
+### Ownership cycle
 
-- `SyncManager` → `SyncUser`: **for the whole process.** Users are never erased from the maps.
-  The only exception is `reset_for_testing`. A logged-out user stays in the map in state `LoggedOut`.
-- `SyncSession` → `SyncUser`: strong, through `m_config.user`. A session in `Error` resets
-  `m_config` and drops its user.
-- `SyncUser` → `SyncSession`: weak only. A user never keeps a session alive.
-- `SyncSession` → `sync::Session`: unique. It is destroyed when the session enters `Inactive` or `Error`,
-  and recreated in `create_sync_session()` when the session is revived.
-- `SyncManager` → `SyncClient` → `sync::Client`: lives until process exit. In practice it is
-  never destroyed (singleton leak), except in `reset_for_testing`. That function stops the client, clears
-  `m_sessions`, and only then frees the client, because a `sync::Session` must not outlive its `sync::Client`.
+`SyncManager ══► SyncSession ══► SyncConfig ══► User ══► App ══► SyncManager` is a **strong
+cycle** while a session is registered. It is broken in three ways: the session is unregistered (it
+goes Inactive or Paused and has no external reference), the user is detached (`Removed` →
+`User::m_app = nullptr`), or a test calls `tear_down_for_testing`. One consequence is that `~App` / `~SyncManager`
+cannot run while a `LiveIndefinitely` session, or one that is still `Dying`, exists for a user of that App.
 
 ---
 
 ## 3. Creation order
 
-### 3.1 Process setup (binding, once)
+### 3.1 App setup
 
-1. `SyncManager::shared()`: constructed on first use.
-2. **Before the first session exists**, the binding configures the client:
-   `set_logger_factory`, `set_log_level`, `set_client_should_reconnect_immediately`.
-   These values are read **only** when `create_sync_client()` runs, at the first `get_session`.
-   Changes made after that do not reach the running client.
-3. `SyncUser::set_binding_context_factory(...)`, if used. It must come before any user is created,
-   and step 4 creates users.
-4. `SyncManager::configure_file_system(base_path, mode, key, reset_on_error)`:
-   1. Creates `SyncFileManager(base_path)`.
-   2. Creates `SyncMetadataManager`, which opens or creates the metadata Realm. If that fails and
-      `reset_metadata_on_error` is set, it deletes the metadata Realm and tries again.
-   3. **Runs all pending `FileActionMetadata`**, which are client-reset deletes and backups left over from the last run.
-      It can do this safely only now, because no synced Realm is open yet.
-   4. Reads the users that are not marked for removal.
-   5. Deletes the directories of users marked for removal, together with their metadata rows.
-   6. *After it releases `m_file_system_mutex`*, constructs `SyncUser`s for the persisted users and
-      puts them in `m_users`. The mutex must be released first because the `SyncUser` constructor calls
-      `perform_metadata_update`, which takes that mutex again.
+1. The SDK calls `App::get_app(CacheMode, AppConfig)`, which hits the cache or calls `make_app`. The `App` constructor
+   then does the following, in member order:
+   1. `SyncFileManager(config)`
+   2. `create_metadata_store(config, fm)` opens the metadata Realm, **runs pending file actions**, and
+      deletes Realms that belong to `Removed` users.
+   3. `SyncManager::create(config.sync_client_config)` creates the logger only. **No client and no thread yet.**
+   4. `configure_route(...)` and `m_sync_manager->set_sync_route(generated, verified=false)`.
+2. Client knobs on `SyncManager` and what happens to them after the client exists (it is created at the first `get_session`):
+   - `set_logger_factory` and `set_session_multiplexing` **throw**.
+   - `set_log_level` still takes effect on the existing logger.
+   - `set_user_agent` and `set_timeouts` only update `m_config`. The running client never sees the change.
 
-   With `MetadataMode::NoMetadata`, nothing is persisted, and a user's `local_identity` is its `identity`.
+### 3.2 Users
 
-### 3.2 Login
-
-5. The binding authenticates against the auth server and gets a refresh token.
-6. `SyncManager::get_user({identity, auth_url}, refresh_token)`:
-   - A new user → `make_shared<SyncUser>`. The constructor creates or updates the `UserMetadata` row, which
-     also sets `local_identity` to a persisted UUID.
-   - An existing user → `update_refresh_token()`. If the user was `LoggedOut`, this switches it to `Active`
-     and **revives every session parked in `m_waiting_sessions`** (§5).
-   - A user in `Error` → `nullptr`.
-   Admin-token users are created with `get_admin_token_user*`. They are not persisted and never log out.
+3. Login (`App::log_in_with_credentials`): HTTP through the transport → `MetadataStore::create_user` →
+   `get_user_for_id` → `User::make(shared_from_this(), id)`. The constructor registers the raw pointer in
+   `App::m_users`. The location request also updates the sync route on `SyncManager` and marks it verified.
+   Users restored from metadata are only created as objects when the SDK asks for them (`current_user`,
+   `all_users`, …).
 
 ### 3.3 Opening a synced Realm
 
-7. The binding builds a `Realm::Config` with `path = SyncManager::path_for_realm(user, url)`
-   and `sync_config = make_shared<SyncConfig>{user, url, stop_policy, bind_handler, error_handler, ...}`.
-8. `Realm::get_shared_realm(config)`
-   → `RealmCoordinator::get_coordinator(path)` (finds or creates it in the static weak map)
-   → `RealmCoordinator::get_realm(config)` → `set_config(config)`
-   → `RealmCoordinator::create_sync_session()` (no-op if `m_sync_session` is already set). This
-     checks that the encryption keys in `Realm::Config` and `SyncConfig` agree, then:
-9. `SyncManager::get_session(path, sync_config)`:
-   1. `get_sync_client()` → **lazily creates `_impl::SyncClient`**: logger → `sync::Client` →
-      **starts the sync thread** → starts the reachability observer.
-   2. Under `m_session_mutex`: if a session already exists for the path, it calls `user->register_session()` and
-      returns a new or existing external reference. This is how a `Dying` session is revived.
-   3. Otherwise: `new SyncSession(client, path, config)`. Its state is **`Inactive`** and it has no `sync::Session` yet.
-      → stored in `m_sessions`
-      → `external_reference()` is created *before* registration. If registration throws, dropping the
-        external reference closes the session again.
-      → `user->register_session(session)`.
-10. `SyncUser::register_session`:
-    - User `Active` → adds it to `m_sessions[path]`, then `session->revive_if_needed()`. Admin users
-      call `bind_with_admin_token()` instead, which binds at once without the binding.
-    - User `LoggedOut` → parks it in `m_waiting_sessions[path]`. The session stays `Inactive`.
-    - User `Error` → ignored.
-11. `SyncSession::revive_if_needed()` in state `Inactive`:
-    → `create_sync_session()`: creates `sync::Session(client, path, cfg)` and installs the error, transact and
-      progress callbacks. Each callback captures `this` plus a `weak_ptr`, and does nothing if the weak pointer has expired.
-    → `advance_state(WaitingForAccessToken)`
-    → **calls `bind_session_handler(path, config, session)` on the caller's thread**. This happens while
-      `SyncManager::m_session_mutex` is still held (see §7).
-12. Back in `RealmCoordinator::create_sync_session`: it installs its own sync-transact callback (→
-    `m_transaction_callback` + `ExternalCommitHelper::notify_others`) and the config's
-    `error_handler` on the session.
-13. Only now does `Realm::make_shared_realm` open the file locally, with `sync::make_client_history(path)`.
-    So the `sync::Session` exists *before* the first `Realm` instance has opened the file.
-14. Later, on any thread: the binding has an access token and calls
-    `session->refresh_access_token(token, server_url)`. In `WaitingForAccessToken` this does the following:
-    the first time, it calls `sync::Session::bind(server_url, token)`; on later calls it calls `refresh()`.
-    It then flushes queued `wait_for_*_completion` callbacks and any deferred commit notification, and moves to
-    **`Active`**. If `close()` was requested while it waited (`m_deferred_close`), it now applies that close.
+4. `Realm::get_shared_realm(config)` → `RealmCoordinator::get_coordinator(path)` → `get_realm` → `open_db()`:
+   1. If `sync_config` is set: `user->sync_manager()->get_existing_session(path)`. If a session
+      **outlived its previous coordinator** (it is `Dying`, or the SDK still holds it), take an external
+      reference and **reuse its `DB`**, then go to step 5.
+   2. Otherwise: `DB::create(path, ClientReplication history)`.
+   3. `init_external_helpers()`: this throws if the user is `Removed`. It calls
+      `SyncManager::get_session(db, config)`:
+      - `get_sync_client()` → **lazily creates `_impl::SyncClient`**: socket provider (the default
+        one **starts the event loop thread**) → `sync::Client` / `ClientImpl` → reachability observer.
+      - Under `m_session_mutex`: if a session exists for the path, return an external reference to it. Otherwise
+        call `SyncSession::create(client, db, config, this)`. The new session is **`Inactive`** and has **no
+        `sync::Session`**. Its constructor creates the `MigrationStore`, plus the `SubscriptionStore` for FLX. The session goes into
+        `m_sessions` and an external reference is returned.
+      - **`get_session` does not start syncing.**
+   4. `ExternalCommitHelper`, and the coordinator registers itself as a `DB` commit listener.
+5. `Realm::make_shared_realm(...)`, then:
+   `if (m_sync_session && user->is_logged_in()) m_sync_session->revive_if_needed();`
+6. `SyncSession::do_revive()` (from `Inactive` or `Dying`):
+   - If the access token is still good → `become_active()` → `create_sync_session()`.
+   - Otherwise → `WaitingForAccessToken`. The state lock is released, then
+     `user->request_access_token(handle_refresh(...))` runs: an HTTP refresh through `App`. Its completion
+     (on the transport's thread) calls `update_access_token()` → `become_active()`.
+     A non-fatal refresh error also moves the session to `Active` with the old token. A 401, a client error or a permanent
+     redirect leads to `handle_bad_auth` → `user->request_log_out()` + the error handler.
+7. `SyncSession::create_sync_session()` builds `sync::Session::Config` from the user (access token, user
+   id), the `SyncManager` sync route (decomposed into protocol, host, port and path) and the `SyncConfig`
+   (SSL, proxy, headers, client reset config). It installs **progress** and **connection-state/error**
+   callbacks, each capturing `weak_self`. Then:
+   `m_client.make_session(db, sub_store, migration_store, cfg)` → `sync::Session` → `new SessionWrapper`
+   (starts at +1 retain, held through the raw pointer) → `ClientImpl::register_unactualized_session_wrapper`
+   → triggers the event loop.
+8. On the **event loop**, `actualize_and_finalize_session_wrappers()` handles abandoned wrappers first,
+   then `SessionWrapper::actualize()`:
+   `DB::claim_sync_agent()` → add the commit listener → `ClientImpl::get_connection(ServerEndpoint)`.
+   With multiplexing, this **reuses** an existing connection for the same endpoint
+   (protocol, host, port, **user id**, PBS/FLX mode, verified), except when a proxy is configured.
+   Without multiplexing it creates a new connection per session. Then: create a `SessionImpl` owned by the
+   `Connection` → `conn.activate()` if the connection is new (opens the WebSocket through the provider).
 
 ### 3.4 Steady state
 
-- Local write → `RealmCoordinator::commit_write` → `SyncSession::nonsync_transact_notify(version)`
-  → `sync::Session::nonsync_transact_notify` (`Active`). In `WaitingForAccessToken` the
-  notification is deferred.
-- Downloaded changesets are integrated by `sync::Session` on the sync thread → transact callback →
-  `RealmCoordinator` → `m_transaction_callback` + cross-process notify → `Realm` instances refresh.
-- `ProtocolError::token_expired` → `Active::access_token_expired` → state becomes
-  `WaitingForAccessToken`, and the bind handler is called again.
+- **Local commits**: `DB` commit listener → `SessionWrapper::on_commit` → upload is scheduled on the loop.
+  `RealmCoordinator::commit_write` also calls `SyncSession::nonsync_transact_notify` (progress
+  bookkeeping, then `sync::Session::nonsync_transact_notify` in `Active` / `WaitingForAccessToken`).
+- **Downloads** are integrated on the event loop into the shared `DB`. `RealmCoordinator`, as a
+  commit listener, wakes the notifier thread, and the `Realm`s refresh.
+- **Token refresh**: either the user's data changes (`User::update_backing_data` →
+  `SyncManager::update_sessions_for` → `update_access_token` → `sync::Session::refresh`), or the
+  engine reports an auth error, which leads to a refresh through `request_access_token`.
+- **Location / redirect**: `restart_session()` drops the `sync::Session` and creates a new one with
+  the new sync route. Completion waiters are kept.
 
 ---
 
-## 4. Session state machine
+## 4. `SyncSession` state machine
 
 ```
-                 register_session / revive_if_needed
-      (initial) ─────────────────────────────────────┐
-         │                                            ▼
-         ▼              revive (creates sync::Session, calls bind handler)
-     INACTIVE ─────────────────────────────────► WAITING_FOR_ACCESS_TOKEN
-      ▲  ▲  ▲                                         │   ▲
-      │  │  │ log_out / close(Immediately)            │   │ token_expired
-      │  │  └─────────────────────────────────────────┤   │ (calls bind handler)
-      │  │                         refresh_access_token│   │
-      │  │                                            ▼   │
-      │  │  log_out / close(Immediately)          ACTIVE ─┘
-      │  └─────────────────────────────────────────  │  ▲
-      │                                close(AfterChangesUploaded)   revive_if_needed
-      │  upload complete / log_out / fatal err      ▼  │
-      └──────────────────────────────────────────  DYING
-
-  any state ── fatal error / bad_authentication ──► ERROR   (terminal)
+                         revive_if_needed / resume / update_access_token
+   (initial) INACTIVE ────────────────────────────────────────────┐
+       ▲  ▲                                   token ok?            │
+       │  │                       ┌──── yes ───────────────────────┤
+       │  │                       ▼                                ▼ no
+       │  │                    ACTIVE ◄── token refreshed ── WAITING_FOR_ACCESS_TOKEN
+       │  │   close(Immediately) │  ▲                              │
+       │  ├──────────────────────┤  │ revive                       │ close / force_close
+       │  │  close(AfterChanges  ▼  │                              │
+       │  │       Uploaded)     DYING ─────────────────────────────┤
+       │  └── upload complete ───┘  (no sync::Session → straight to INACTIVE)
+       │
+       └── force_close (logout / user removed) from ACTIVE, DYING, WAITING
+  pause() from any state → PAUSED ── resume() ──► (revive path)
 ```
 
-What each state does on entry:
-- **Inactive**: cancels queued completion callbacks with `operation_aborted`, **destroys
-  `sync::Session`**, and calls `unregister()` → `SyncManager::unregister_session(path)`. That call erases the
-  manager's internal reference *unless an external reference still exists*.
-- **Dying**: `async_wait_for_upload_completion` with a weak pointer plus `m_death_count`. When the upload finishes, the session
-  moves to `Inactive`, but only if it is still in that same Dying episode. Non-fatal errors are swallowed.
-- **Error**: cancels waiters, destroys `sync::Session`, **resets `m_config` (dropping the
-  user)**. It does *not* unregister from `SyncManager` (see §8).
+There is no `Error` state any more. Fatal errors move the session to `Inactive`, and possibly
+schedule a file action. Client resets are handled inside the session, by downloading a fresh copy and
+then `do_restart_session`.
 
-`LiveIndefinitely`: `close()` in `Active` does nothing, so the session stays in `m_sessions`
-until the process exits.
+What happens on entering each state:
+- **Active** (`become_active`): `create_sync_session()` (a no-op if the `sync::Session` still exists,
+  as it does when coming from `Dying`), then re-register queued completion callbacks.
+- **Dying** (`become_dying`): if there is no `sync::Session`, go straight to Inactive. Otherwise
+  `async_wait_for_upload_completion`, guarded by `weak_from_this()` + `m_death_count`.
+- **Inactive / Paused** (`do_become_inactive`): set the connection state to Disconnected, take the
+  completion callbacks, **`m_session = nullptr`** (→ `sync::Session::abandon`), and
+  **`m_sync_manager->unregister_session(path)` while still holding `m_state_mutex`**. Then
+  unlock, fire the connection callbacks, cancel FLX subscription waiters, and fail the completion callbacks
+  with `OperationAborted`.
+- `close()` in `Inactive` / `Paused` also unregisters, so the `DBRef` is not held by a
+  session nobody wants.
 
 ---
 
 ## 5. Teardown and lifetime
 
-### Closing Realms (the normal path)
+### Closing Realms
 
-1. Every `Realm` for the path is closed or destroyed → the last `shared_ptr<RealmCoordinator>` is released.
-2. `~RealmCoordinator` → `m_sync_session` (external ref) is released. If the binding holds no other
-   external ref → `~ExternalReference` → `did_drop_external_reference()` → `State::close()`:
-   - `Immediately` → `Inactive` → `sync::Session` destroyed → unregistered → `SyncSession`
-     freed as soon as the `ExternalReference` destructor finishes. `ExternalReference` keeps the
-     internal pointer alive during the call, so `this` stays valid.
-   - `AfterChangesUploaded` → `Dying`. The `SyncSession` stays in `m_sessions` while the upload completes,
-     then goes `Inactive` and is freed. Opening the Realm again during this time revives the same object
-     (`get_session` → `register_session` → `Dying::revive_if_needed` → `Active`).
-   - `LiveIndefinitely` → keeps running for the rest of the process.
-   - In `WaitingForAccessToken` with a non-Immediate policy → `m_deferred_close`. The close happens after the
-     token arrives. If no token ever arrives, the session waits forever.
+1. The last `Realm` goes away → the `RealmCoordinator` is destroyed → it drops its external reference (and its
+   `DBRef`).
+2. `~ExternalReference` → `did_drop_external_reference()` → `close()`:
+   - `AfterChangesUploaded` (**default**) → `Dying`. The session, its `DB` and its `sync::Session`
+     stay alive until the upload completes, then the session becomes `Inactive`. Opening the Realm again
+     during that time reuses the same session and `DB` (§3.3 step 4.1), and `revive_if_needed` moves it back to `Active`.
+   - `Immediately` → `Inactive`.
+   - `LiveIndefinitely` → keeps running.
+   - `WaitingForAccessToken` → always `Inactive` right away.
+3. `Inactive` → unregistered → `SyncManager` erases its internal reference outside its lock →
+   `~SyncSession` drops its `DBRef`, the stores, and the config (and with it the user, App and so on).
+4. Meanwhile `~sync::Session` → `abandon()` → `ClientImpl::register_abandoned_session_wrapper`:
+   - If the wrapper was not yet actualized → `finalize_before_actualization()` right away.
+   - Otherwise it is queued. On the loop, `finalize()` → `force_close()`
+     (`Connection::initiate_session_deactivation`, the commit listener is removed, pending waits are
+     aborted) → `release_sync_agent()` → **drop `DBRef`**. The `SessionImpl` goes through
+     `Deactivating → Deactivated` and is removed from the `Connection`. The wrapper is freed when the
+     last `bind_ptr` is released.
+5. A `Connection` with no sessions becomes idle. After `connection_linger_time` it disconnects voluntarily and
+   is removed from its `ServerSlot`. The slot keeps the `ReconnectInfo` (backoff state). With one connection
+   per session, the linger time is 0.
 
-### Logout
+So **the file closes asynchronously**. Destroying the last `Realm` does not mean the file is closed.
 
-`SyncUser::log_out()` → state `LoggedOut` → for every live session: `session->log_out()`
-(→ `Inactive`, `sync::Session` destroyed, unregistered) and move the weak pointer to
-`m_waiting_sessions`. It also logs out the management and permission sessions, and marks the user
-`marked_for_removal` in metadata. **The user's files are deleted at the next `configure_file_system`**,
-which is normally the next app launch.
+### Logout / login / removal
 
-- If nothing holds an external reference, unregistering frees the `SyncSession`, and the weak pointer in
-  `m_waiting_sessions` expires.
-- If a `Realm` is still open (so an external reference exists), the session stays in `SyncManager` in
-  `Inactive`. When the user logs in again (`get_user` → `update_refresh_token`), the session moves back to
-  `m_sessions` and goes through `revive_if_needed` → `WaitingForAccessToken` → bind handler.
+- **Logout**: `App::log_out` → `MetadataStore::log_out` → `User::update_backing_data` →
+  `SyncManager::update_sessions_for(LoggedIn → LoggedOut)` → `force_close()` on the user's sessions
+  → `Inactive` with `sync::Session` destroyed. Sessions that still have an external reference stay in
+  `SyncManager`.
+- **Login again**: `update_sessions_for(... → LoggedIn)` with a new token →
+  `update_access_token()` → `do_revive` from `Inactive`. Without a token, it calls `revive_if_needed()`.
+- **Removed** (`remove_user`, `delete_user`, or logout of an anonymous user): `User::detach_and_tear_down()` clears
+  the tokens, **sets `m_app = nullptr`**, force-closes the sessions and unregisters from `App`. The `MetadataStore`
+  schedules deletion of the user's files (on the next launch, or immediately for `delete_user`). Opening a Realm for a
+  removed user throws `ClientUserNotFound`.
+- **Server requests logout** (bad auth): `SyncSession::handle_bad_auth` → `user->request_log_out()`.
 
-### Client reset and permission errors
+### App / SyncManager teardown
 
-`SyncSession::handle_error` → `update_error_and_mark_file_for_deletion` writes a
-`FileActionMetadata` row (`DeleteRealm`, or `BackUpThenDeleteRealm` to the recovery dir), then calls the
-binding's error handler. `user_info` carries the original path and the recovery path. The file action
-runs either:
-- right away, when the binding calls `SyncManager::immediately_run_file_actions(path)` *after closing
-  every Realm instance for that path*, or
-- at the next `configure_file_system`.
+`~App` → `~SyncManager`: swap out `m_sessions`, call `detach_from_sync_manager()` on each session
+(`shutdown_and_wait()` + `m_sync_manager = nullptr`), then `SyncClient::stop()` (`Client::shutdown`).
+`~SyncClient` destroys its members in reverse order: the reachability observer, then `sync::Client` →
+`~ClientImpl::shutdown_and_wait()` (drains connections on the loop and **asserts there are no wrappers left
+unactualized or abandoned**), then the socket provider → `~DefaultSocketProvider` stops and joins the
+event loop thread. See §2 for why this rarely happens while sessions are still live.
+Tests use `SyncManager::tear_down_for_testing()`, which closes all sessions, waits up to 5 s, asserts that none are left, and
+then destroys the client.
 
 ---
 
 ## 6. Threads
 
-| Thread | Who runs there |
+| Thread | What runs there |
 |---|---|
-| Binding / app threads | `get_user`, `get_session`, `Realm` open/commit, `refresh_access_token`, `log_out`, external-ref drops (→ `close()`), and **the first call to `bind_session_handler`** (from `register_session` / `revive_if_needed`). |
-| Sync client thread (owned by `SyncClient::m_thread`) | Every `sync::Session` callback: `handle_error` → binding `error_handler`; `handle_progress_update` → progress notifiers; sync-transact → `RealmCoordinator`; `wait_for_*_completion` callbacks; `Dying` → `Inactive`. It can also call `bind_session_handler`, when the token expires. Bindings should hand callbacks off to another thread instead of blocking this one. `g_binding_callback_thread_observer` is told when this thread is created and destroyed. |
-| Reachability (Apple, run-loop) | `SyncManager::reconnect()` → `handle_reconnect()` on every session → in `WaitingForAccessToken`, calls the bind handler again. |
+| SDK threads | `App` calls, `Realm` open, commit and close, `get_session`, `revive_if_needed` / `close` / `pause` / `resume`, external-reference drops → stop policy, logout → `update_sessions_for`. |
+| **Event loop** (`DefaultSocketProvider::m_thread`, or the SDK's own provider) | All work in `ClientImpl`, `Connection`, `SessionImpl` and `SessionWrapper`: actualize and finalize, WebSocket I/O, integration of downloads, uploads. Every engine callback runs here: progress (`handle_progress_update`), connection state and errors (`update_connection_state`, `handle_error` → SDK error handler, client reset), completion waits, the `Dying → Inactive` step, FLX subscription state changes. |
+| HTTP transport callbacks (SDK's `GenericNetworkTransport`) | Login, the completion of an access token refresh (`handle_refresh` → `update_access_token` / `become_active` → `create_sync_session`), location updates. |
+| `RealmCoordinator` notifier thread | Not specific to sync. It is woken by commits, including integrated downloads. |
+| Reachability (Apple) | `SyncManager::reconnect()` → `handle_reconnect()` → `cancel_reconnect_delay()`. |
 
 ---
 
 ## 7. Locks
 
-`SyncManager`:
-- `m_mutex`: the client pointer, log level, logger factory and reconnect mode.
-- `m_user_mutex`: `m_users`, `m_admin_token_users`.
-- `m_file_system_mutex`: the file and metadata managers. `perform_metadata_update` runs the
-  callback **while holding it**.
-- `m_session_mutex`: `m_sessions`.
+The code uses `util::CheckedMutex` with Clang thread-safety annotations (`REQUIRES`, `GUARDED_BY`).
 
-`SyncSession`: `m_state_mutex` (state and everything the state touches) and
-`m_progress_notifier_mutex`. `SyncUser`: `m_mutex`.
+- `SyncManager`: `m_mutex` (client, config, logger, sync route) and `m_session_mutex` (`m_sessions`).
+- `SyncSession`: `m_state_mutex` (state, `m_session`, waiters, stores, `m_sync_manager`),
+  `m_config_mutex` (config, server URL), `m_connection_state_mutex`, `m_external_reference_mutex`.
+- `ClientImpl`: `m_mutex` (the wrapper stacks and the stopped flag) and `m_drain_mutex`.
 
-Lock order in practice:
-`SyncManager::m_session_mutex` → `SyncUser::m_mutex` → `SyncSession::m_state_mutex`.
-`SyncSession::unregister()` **releases** `m_state_mutex` before it calls
-`SyncManager::unregister_session`. That function takes `m_session_mutex` and then `m_state_mutex` again
-(through `existing_external_reference`), so the order holds. The state code generally releases the state
-lock before calling the binding (bind handler, error handler).
-
-**Re-entrancy hazard:** `SyncManager::get_session` and `SyncManager::reconnect` call
-`register_session` / `handle_reconnect` while **holding `m_session_mutex`**. Both can end up calling the
-binding's `bind_session_handler` synchronously. If the bind handler calls back into
-`SyncManager::get_session / get_existing_session / reconnect`, or drops the last external reference
-(→ `unregister_session`), on the same thread, it deadlocks on the non-recursive mutex. Bindings
-avoid this by doing the token fetch asynchronously.
+The orders that can be observed in the code:
+- `did_drop_external_reference`: `m_state_mutex` → `m_external_reference_mutex`.
+- `do_become_inactive` / `close()` in Inactive or Paused: **`m_state_mutex` → `SyncManager::m_session_mutex`**
+  (through `unregister_session`) → `m_external_reference_mutex`.
+- `SyncManager::reconnect`: **`m_session_mutex` → `m_state_mutex`** (`handle_reconnect`). This is the
+  reverse of the previous order. See §8.
+- `SyncManager::update_sessions_for` / `close_all_sessions` / `~SyncManager` copy or swap the
+  session list before they call into sessions, so they avoid holding `m_session_mutex` at that point.
 
 ---
 
 ## 8. Observations (from reading the code)
 
-These are not fixed. They matter if you change this code:
-
-1. **A session in `Error` is never removed from `SyncManager::m_sessions`.** `Error::enter_state` does not
-   call `unregister()`. A later `get_session` for the same path returns the same dead
-   session: `register_session` → `revive_if_needed` does nothing in `Error`. So the path cannot sync until
-   the process restarts, which contradicts the comment "The binding must create a new session with a different
-   configuration".
-2. **Use after move in `Permissions::management_realm` / `permission_realm`**
-   (`sync_permission.cpp`): `Realm::get_shared_realm(std::move(config))` takes `Config` by value,
-   and then `user->register_management_session(config.path)` reads the moved-from (empty) path.
-   As a result, the management and permission sessions are probably never registered on the user, so they are not
-   logged out or revived with the user.
-3. **The error and transact handlers are set without synchronization.** `RealmCoordinator::create_sync_session`
-   sets `m_error_handler` / `m_sync_transact_callback` *after* `get_session` may already have
-   bound the session. Meanwhile the sync thread reads them in `handle_error` / the transact callback without a
-   lock. The window is small, but it is a data race. An early error can also be missed.
-4. **Client configuration is frozen at the first `get_session`.** Later calls to `set_log_level` and similar functions
-   do nothing to the running client.
-5. **`SyncUser`s are never released.** The manager maps keep every user for the whole process, including
-   logged-out ones.
-6. **The bind handler can run under `SyncManager::m_session_mutex`** (§7).
-7. A deferred close in `WaitingForAccessToken` waits for a token. If the binding never provides one,
-   the session and its `sync::Session` stay in memory forever.
+1. **Lock-order inversion between `SyncManager::reconnect()` and session teardown.** `reconnect()`
+   holds `m_session_mutex` while it takes each session's `m_state_mutex`. `do_become_inactive()`, and
+   `close()` in Inactive or Paused, hold `m_state_mutex` while `unregister_session()` takes
+   `m_session_mutex`. A reachability event (Apple) or an SDK `reconnect()` call that coincides with a
+   session going inactive on another thread can therefore deadlock. Fix: copy the sessions under the lock
+   and call `handle_reconnect()` after releasing it, as `update_sessions_for` does.
+2. **Logout and token updates miss sessions that have no external reference.**
+   `update_sessions_for` uses `get_all_sessions_for(user)`, which only returns sessions with an
+   external reference. A session that is `Dying` (no Realm open, still uploading) or `LiveIndefinitely` without an
+   external reference is not force-closed on logout or removal, and does not receive new tokens.
+3. **Ownership cycle** `SyncManager → SyncSession → SyncConfig → User → App → SyncManager` (§2).
+   Sessions that stay registered (`LiveIndefinitely`, a long `Dying`, or an `Inactive` session the SDK still holds)
+   keep the whole `App` alive. `~SyncManager`'s detach logic only runs once the cycle has been broken.
+4. **Client settings changed after the client exists are silently ignored**: `set_user_agent` and `set_timeouts`.
+   The logger factory and multiplexing settings at least throw.
+5. **A file is not closed when the `Realm` closes.** It closes after the session is unregistered *and* the
+   wrapper has been finalized on the event loop (§5). Code that deletes or compacts a file must wait for this
+   (`shutdown_and_wait`, `wait_for_sessions_to_terminate`, `immediately_run_file_actions`).
+6. With multiplexing (the default), the `ServerEndpoint` includes the user id and the sync mode. So sessions only share a
+   WebSocket when they have the same user, the same mode (PBS or FLX) and the same server. Sessions that use a proxy never share.
