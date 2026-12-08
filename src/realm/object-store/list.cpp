@@ -73,7 +73,6 @@ Mixed List::get(size_t row_ndx) const
 {
     verify_attached();
     auto value = as<Mixed>().get(row_ndx);
-    record_audit_read(value);
     return value;
 }
 
@@ -83,7 +82,6 @@ Obj List::get(size_t row_ndx) const
     verify_attached();
     auto& list = as<Obj>();
     auto obj = list.get_target_table()->get_object(list.get(row_ndx));
-    record_audit_read(obj);
     return obj;
 }
 
@@ -187,7 +185,6 @@ Mixed List::get_any(size_t row_ndx) const
 {
     verify_attached();
     auto value = list_base().get_any(row_ndx);
-    record_audit_read(value);
     return value;
 }
 

@@ -648,7 +648,6 @@ records:
 opaqueTypes:
   - Schema
   - Group
-  - AuditInterface
 
 classes:
   #SchemaChange: {}
@@ -903,8 +902,6 @@ classes:
       scheduler: SharedScheduler
 
       is_closed: bool
-
-      audit_context: Nullable<AuditInterface*>
 
       sync_session: Nullable<SharedSyncSession>
       get_latest_subscription_set: SyncSubscriptionSet

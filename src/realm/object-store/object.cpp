@@ -22,7 +22,6 @@
 #include <realm/object-store/impl/realm_coordinator.hpp>
 #include <realm/object-store/object_schema.hpp>
 #include <realm/object-store/object_store.hpp>
-#include <realm/object-store/audit.hpp>
 
 #include <realm/table.hpp>
 
@@ -111,19 +110,15 @@ static const ObjectSchema* find_object_schema(Realm& realm, Obj const& o)
     return &*object_schema;
 }
 
-Object::Object(std::shared_ptr<Realm> r, const ObjectSchema* s, Obj const& o, Obj const& parent,
-               ColKey incoming_column)
+Object::Object(std::shared_ptr<Realm> r, const ObjectSchema* s, Obj const& o)
     : m_realm(std::move(r))
     , m_obj(o)
     , m_object_schema(s)
 {
-    if (auto audit = m_realm->audit_context())
-        audit->record_read(m_realm->read_transaction_version(), m_obj, parent, incoming_column);
 }
 
-Object::Object(const std::shared_ptr<Realm>& r, ObjectSchema const& s, Obj const& o, Obj const& parent,
-               ColKey incoming_column)
-    : Object(r, &s, o, parent, incoming_column)
+Object::Object(const std::shared_ptr<Realm>& r, ObjectSchema const& s, Obj const& o)
+    : Object(r, &s, o)
 {
 }
 

@@ -36,8 +36,6 @@ set(SOURCES
     util/uv/scheduler.hpp)
 
 set(HEADERS
-    audit.hpp
-    audit_serializer.hpp
     binding_context.hpp
     collection.hpp
     collection_notifications.hpp
@@ -135,7 +133,6 @@ if(REALM_ENABLE_SYNC)
             sync/impl/apple/system_configuration.hpp)
 
         list(APPEND SOURCES
-            audit.mm
             sync/impl/apple/network_reachability_observer.cpp
             sync/impl/apple/system_configuration.cpp)
     endif()

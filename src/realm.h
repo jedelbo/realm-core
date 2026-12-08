@@ -870,11 +870,6 @@ RLM_API bool realm_config_get_force_sync_history(const realm_config_t*);
 RLM_API void realm_config_set_force_sync_history(realm_config_t*, bool);
 
 /**
- * Set the audit interface for the realm (unimplemented).
- */
-RLM_API bool realm_config_set_audit_factory(realm_config_t*, void*);
-
-/**
  * Get maximum number of active versions in the realm file allowed before an
  * exception is thrown.
  *

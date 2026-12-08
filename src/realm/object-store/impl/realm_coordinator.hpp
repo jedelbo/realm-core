@@ -223,11 +223,6 @@ public:
 
     void async_request_write_mutex(Realm& realm);
 
-    AuditInterface* audit_context() const noexcept
-    {
-        return m_audit_context.get();
-    }
-
     bool try_claim_sync_agent()
     {
         return m_db->try_claim_sync_agent();
@@ -265,8 +260,6 @@ private:
 #if REALM_ENABLE_SYNC
     std::shared_ptr<SyncSession> m_sync_session;
 #endif
-
-    std::shared_ptr<AuditInterface> m_audit_context;
 
     // returns true the first time the database is opened, false otherwise.
     bool open_db() REQUIRES(m_realm_mutex);

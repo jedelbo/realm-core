@@ -160,7 +160,6 @@ Mixed Set::get_any(size_t ndx) const
 {
     verify_attached();
     auto value = set_base().get_any(ndx);
-    record_audit_read(value);
     return value;
 }
 
@@ -203,7 +202,6 @@ Mixed Set::get<Mixed>(size_t row_ndx) const
     verify_attached();
     auto& set = as<Mixed>();
     auto value = set.get(row_ndx);
-    record_audit_read(value);
     return value;
 }
 
@@ -213,7 +211,6 @@ Obj Set::get<Obj>(size_t row_ndx) const
     verify_attached();
     auto& set = as<Obj>();
     auto obj = set.get_object(row_ndx);
-    record_audit_read(obj);
     return obj;
 }
 

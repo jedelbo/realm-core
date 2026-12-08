@@ -360,7 +360,6 @@ SyncSession::SyncSession(Private, SyncClient& client, std::shared_ptr<DB> db, co
     REALM_ASSERT(m_config.sync_config);
     // we don't want the following configs enabled during a client reset
     m_config.scheduler = nullptr;
-    m_config.audit_config = nullptr;
 
     // If using FLX, set up m_flx_subscription_store and the history_write_validator
     if (m_config.sync_config->flx_sync_requested) {

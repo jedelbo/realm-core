@@ -32,7 +32,6 @@
 #include <deque>
 
 namespace realm {
-class AuditInterface;
 class AsyncOpenTask;
 class BindingContext;
 class DB;
@@ -45,7 +44,6 @@ class Table;
 class ThreadSafeReference;
 class Transaction;
 class SyncSession;
-struct AuditConfig;
 struct SyncConfig;
 typedef std::shared_ptr<Realm> SharedRealm;
 typedef std::weak_ptr<Realm> WeakRealm;
@@ -161,9 +159,6 @@ struct RealmConfig {
     // Open the Realm using the sync history mode even if a sync
     // configuration is not supplied.
     bool force_sync_history = false;
-
-    // A factory function which produces an audit implementation.
-    std::shared_ptr<AuditConfig> audit_config;
 
     // Maximum number of active versions in the Realm file allowed before an exception
     // is thrown.
@@ -451,8 +446,6 @@ public:
     Realm(Realm&&) = delete;
     Realm& operator=(Realm&&) = delete;
     ~Realm();
-
-    AuditInterface* audit_context() const noexcept;
 
     template <typename... Args>
     auto import_copy_of(Args&&... args)

@@ -75,9 +75,6 @@ if(REALM_ENABLE_SYNC)
         )
     endif()
 
-    if(APPLE)
-        list(APPEND SOURCES audit.cpp)
-    endif()
 endif()
 
 set_property(DIRECTORY PROPERTY TEST_RESOURCES "${RESOURCES}")

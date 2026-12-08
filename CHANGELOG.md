@@ -35,6 +35,7 @@
 * Removed the BaaS integration tests (`REALM_ENABLE_AUTH_TESTS`, the `[baas]` tests, `baas_admin_api` and the FLX test harness), which needed Atlas App Services and were never built here.
 * Removed the client side of the migration between partition-based and flexible sync (`MigrationStore`, the `MigrateToFLX`/`RevertToPBS` actions and their C API error actions), which the sync server never requests.
 * `App` keeps its files in `<base_file_path>/realm-sync/<app id>/` instead of `mongodb-realm/<app id>/`, and no longer looks for Realm files in older layouts (the Realm Object Server's, or named by a hash of the partition value).
+* Removed the audit feature (`AuditConfig`, `RealmConfig::audit_config`, `Realm::audit_context()`), which needed partition-based sync and was only built on Apple platforms. The `Object` constructors no longer take a parent object and column, and the unimplemented `realm_config_set_audit_factory()` is removed from the C API.
 
 ----------------------------------------------
 
