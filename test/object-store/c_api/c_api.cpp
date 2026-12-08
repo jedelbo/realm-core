@@ -5850,7 +5850,7 @@ static void sync_error_handler(void* p, realm_sync_session_t*, const realm_sync_
 
 TEST_CASE("C API - async_open", "[sync][pbs][c_api]") {
     TestSyncManager init_sync_manager;
-    SyncTestFile test_config(init_sync_manager, "default");
+    SyncTestFile test_config(init_sync_manager);
     ObjectSchema object_schema = {"object",
                                   {
                                       {"_id", PropertyType::Int, Property::IsPrimary{true}},
@@ -5862,7 +5862,7 @@ TEST_CASE("C API - async_open", "[sync][pbs][c_api]") {
         realm_config_t* config = realm_config_new();
         config->schema = Schema{object_schema};
         realm_user user(init_sync_manager.fake_user());
-        realm_sync_config_t* sync_config = realm_sync_config_new(&user, "default");
+        realm_sync_config_t* sync_config = realm_sync_config_new(&user);
         realm_sync_config_set_initial_subscription_handler(sync_config, task_init_subscription, false, nullptr,
                                                            nullptr);
         realm_config_set_path(config, test_config.path.c_str());
@@ -5912,7 +5912,7 @@ TEST_CASE("C API - async_open", "[sync][pbs][c_api]") {
         realm_config_t* config = realm_config_new();
         config->schema = Schema{object_schema};
         realm_user c_user(user);
-        realm_sync_config_t* sync_config = realm_sync_config_new(&c_user, "realm");
+        realm_sync_config_t* sync_config = realm_sync_config_new(&c_user);
         realm_sync_config_set_initial_subscription_handler(sync_config, task_init_subscription, false, nullptr,
                                                            nullptr);
 

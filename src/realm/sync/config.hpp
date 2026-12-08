@@ -36,10 +36,6 @@ class SyncSession;
 class Realm;
 class ThreadSafeReference;
 
-namespace bson {
-class Bson;
-}
-
 namespace sync {
 using port_type = std::uint_fast16_t;
 enum class ProtocolError;
@@ -190,8 +186,9 @@ struct SyncConfig {
     using SSLVerifyCallback = bool(const std::string& server_address, ProxyConfig::port_type server_port,
                                    const char* pem_data, size_t pem_size, int preverify_ok, int depth);
 
+    // The user's App identifies the Realm on the sync server: it is the Realm of the app id, at the path
+    // given by the "path" claim of the user's access token (or "/<app id>" if the token has none).
     std::shared_ptr<SyncUser> user;
-    std::string partition_value;
     SyncSessionStopPolicy stop_policy = SyncSessionStopPolicy::AfterChangesUploaded;
     std::function<SyncSessionErrorHandler> error_handler;
     bool flx_sync_requested = false;
@@ -248,9 +245,7 @@ struct SyncConfig {
     bool rerun_init_subscription_on_open{false};
 
     SyncConfig() = default;
-    explicit SyncConfig(std::shared_ptr<SyncUser> user, bson::Bson partition);
-    explicit SyncConfig(std::shared_ptr<SyncUser> user, std::string partition);
-    explicit SyncConfig(std::shared_ptr<SyncUser> user, const char* partition);
+    explicit SyncConfig(std::shared_ptr<SyncUser> user);
     explicit SyncConfig(std::shared_ptr<SyncUser> user, FLXSyncEnabled);
 };
 

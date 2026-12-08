@@ -127,10 +127,6 @@ void RealmCoordinator::set_config(const Realm::Config& config)
 
 #if REALM_ENABLE_SYNC
     if (config.sync_config) {
-        if (config.sync_config->flx_sync_requested && !config.sync_config->partition_value.empty()) {
-            throw InvalidArgument(ErrorCodes::IllegalCombination,
-                                  "Cannot specify a partition value when flexible sync is enabled");
-        }
         if (!config.sync_config->user) {
             throw InvalidArgument(ErrorCodes::IllegalCombination,
                                   "A user must be provided to open a synchronized Realm.");
@@ -189,11 +185,6 @@ void RealmCoordinator::set_config(const Realm::Config& config)
                 throw LogicError(
                     ErrorCodes::MismatchedConfig,
                     util::format("Realm at path '%1' already opened with different sync user.", config.path));
-            }
-            if (m_config.sync_config->partition_value != config.sync_config->partition_value) {
-                throw LogicError(
-                    ErrorCodes::MismatchedConfig,
-                    util::format("Realm at path '%1' already opened with different partition value.", config.path));
             }
             if (m_config.sync_config->flx_sync_requested != config.sync_config->flx_sync_requested) {
                 throw LogicError(ErrorCodes::MismatchedConfig,

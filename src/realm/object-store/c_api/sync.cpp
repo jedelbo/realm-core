@@ -227,9 +227,9 @@ RLM_API void realm_config_set_sync_config(realm_config_t* config, realm_sync_con
     config->sync_config = std::make_shared<SyncConfig>(*sync_config);
 }
 
-RLM_API realm_sync_config_t* realm_sync_config_new(const realm_user_t* user, const char* partition_value) noexcept
+RLM_API realm_sync_config_t* realm_sync_config_new(const realm_user_t* user) noexcept
 {
-    return new realm_sync_config_t(*user, partition_value);
+    return new realm_sync_config_t(*user);
 }
 
 RLM_API realm_sync_config_t* realm_flx_sync_config_new(const realm_user_t* user) noexcept
@@ -733,11 +733,6 @@ realm_sync_session_get_connection_state(const realm_sync_session_t* session) noe
 RLM_API realm_user_t* realm_sync_session_get_user(const realm_sync_session_t* session) noexcept
 {
     return new realm_user_t((*session)->user());
-}
-
-RLM_API const char* realm_sync_session_get_partition_value(const realm_sync_session_t* session) noexcept
-{
-    return (*session)->config().partition_value.c_str();
 }
 
 RLM_API const char* realm_sync_session_get_file_path(const realm_sync_session_t* session) noexcept

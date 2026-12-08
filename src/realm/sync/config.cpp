@@ -20,7 +20,6 @@
 #include <realm/sync/client.hpp>
 #include <realm/sync/protocol.hpp>
 #include <realm/sync/network/network.hpp>
-#include <realm/util/bson/bson.hpp>
 
 #include <ostream>
 
@@ -68,25 +67,13 @@ bool SyncError::is_client_reset_requested() const
     return false;
 }
 
-SyncConfig::SyncConfig(std::shared_ptr<SyncUser> user, bson::Bson partition)
+SyncConfig::SyncConfig(std::shared_ptr<SyncUser> user)
     : user(std::move(user))
-    , partition_value(partition.to_string())
-{
-}
-SyncConfig::SyncConfig(std::shared_ptr<SyncUser> user, std::string partition)
-    : user(std::move(user))
-    , partition_value(std::move(partition))
-{
-}
-SyncConfig::SyncConfig(std::shared_ptr<SyncUser> user, const char* partition)
-    : user(std::move(user))
-    , partition_value(partition)
 {
 }
 
 SyncConfig::SyncConfig(std::shared_ptr<SyncUser> user, FLXSyncEnabled)
     : user(std::move(user))
-    , partition_value()
     , flx_sync_requested(true)
 {
 }

@@ -24,6 +24,7 @@
 #include <realm/object-store/sync/impl/sync_client.hpp>
 #include <realm/object-store/sync/impl/sync_file.hpp>
 #include <realm/object-store/sync/impl/app_metadata.hpp>
+#include <realm/object-store/sync/jwt.hpp>
 #include <realm/object-store/sync/sync_manager.hpp>
 #include <realm/object-store/sync/sync_user.hpp>
 #include <realm/object-store/util/scheduler.hpp>
@@ -799,6 +800,22 @@ make_client_reset_config(const RealmConfig& base_config, const std::shared_ptr<S
     return config;
 }
 
+// The Realm of the user's App on the sync server. The token issuer gives its path in the "path" claim of the
+// access token; without one it is "/<app id>".
+static std::string server_realm_path(const SyncUser& user)
+{
+    if (auto token = user.access_token(); !token.empty()) {
+        try {
+            if (auto path = RealmJWT(token).path)
+                return *std::move(path);
+        }
+        catch (const std::exception&) {
+            // Not a token with claims we can read; the server will judge it
+        }
+    }
+    return "/" + user.app_id();
+}
+
 void SyncSession::create_sync_session()
 {
     if (m_session)
@@ -815,7 +832,7 @@ void SyncSession::create_sync_session()
     sync::Session::Config session_config;
     session_config.signed_user_token = sync_config.user->access_token();
     session_config.user_id = sync_config.user->user_id();
-    session_config.realm_identifier = sync_config.partition_value;
+    session_config.realm_identifier = server_realm_path(*sync_config.user);
     session_config.verify_servers_ssl_certificate = sync_config.client_validate_ssl;
     session_config.ssl_trust_certificate_path = sync_config.ssl_trust_certificate_path;
     session_config.ssl_verify_callback = sync_config.ssl_verify_callback;

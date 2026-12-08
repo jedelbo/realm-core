@@ -3470,7 +3470,13 @@ RLM_API void realm_sync_client_config_set_default_binding_thread_observer(
     realm_on_object_store_thread_callback_t on_thread_destroy, realm_on_object_store_error_callback_t on_error,
     realm_userdata_t user_data, realm_free_userdata_func_t free_userdata);
 
-RLM_API realm_sync_config_t* realm_sync_config_new(const realm_user_t*, const char* partition_value) RLM_API_NOEXCEPT;
+/**
+ * Create a sync config for the Realm of the user's App.
+ *
+ * The sync server holds one Realm per App. The token issuer names its path in the user's access token;
+ * by default it is "/<app id>".
+ */
+RLM_API realm_sync_config_t* realm_sync_config_new(const realm_user_t*) RLM_API_NOEXCEPT;
 RLM_API realm_sync_config_t* realm_flx_sync_config_new(const realm_user_t*) RLM_API_NOEXCEPT;
 RLM_API void realm_sync_config_set_session_stop_policy(realm_sync_config_t*,
                                                        realm_sync_session_stop_policy_e) RLM_API_NOEXCEPT;
@@ -3750,13 +3756,6 @@ RLM_API realm_sync_connection_state_e realm_sync_session_get_connection_state(co
  * @return ptr to realm_user_t
  */
 RLM_API realm_user_t* realm_sync_session_get_user(const realm_sync_session_t* session) RLM_API_NOEXCEPT;
-
-/**
- * Fetch partition value for the session passed as parameter
- * @param session ptr to the sync session to retrieve the partition value for
- * @return a string containing the partition value
- */
-RLM_API const char* realm_sync_session_get_partition_value(const realm_sync_session_t* session) RLM_API_NOEXCEPT;
 
 /**
  * Get the filesystem path of the realm file backing this session.

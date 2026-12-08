@@ -816,7 +816,7 @@ TEMPLATE_TEST_CASE("primitive list", "[primitives]", cf::MixedVal, cf::Int, cf::
 
         TestSyncManager init_sync_manager({}, {false});
         auto& server = init_sync_manager.sync_server();
-        SyncTestFile sync_config(init_sync_manager, "shared");
+        SyncTestFile sync_config(init_sync_manager);
         sync_config.schema = Schema{
             {"object",
              {{"value", PropertyType::Array | TestType::property_type},

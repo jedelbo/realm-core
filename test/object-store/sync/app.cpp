@@ -722,6 +722,12 @@ TEST_CASE("app: credentials", "[sync][app][user]") {
     CHECK(credentials.password() == "pass");
 }
 
+TEST_CASE("app: the access token names the Realm of the app", "[sync][app][token]") {
+    CHECK_FALSE(RealmJWT(encode_fake_jwt("token")).path);
+    CHECK(RealmJWT(encode_fake_jwt("token", {}, {}, std::string("/shared/notes"))).path ==
+          std::optional<std::string>("/shared/notes"));
+}
+
 TEST_CASE("app: refresh access token unit tests", "[sync][app][user][token]") {
     SECTION("refresh custom data happy path") {
         static bool session_route_hit = false;
@@ -975,7 +981,7 @@ TEST_CASE("app: app released during async operation", "[app][user]") {
                 auto app = App::get_app(App::CacheMode::Disabled, app_config);
                 create_user_and_log_in(app);
                 auto user = app->current_user();
-                SyncTestFile config(user, bson::Bson("test"));
+                SyncTestFile config(user);
                 // give the user an expired access token so that the first use will try to refresh it
                 user->update_data_for_testing([](auto& data) {
                     data.access_token = RealmJWT(encode_fake_jwt("token", 123, 456));

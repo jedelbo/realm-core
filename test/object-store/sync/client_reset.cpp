@@ -121,7 +121,7 @@ TEMPLATE_TEST_CASE("client reset types", "[sync][pbs][client reset]", cf::MixedV
         return;
 
     OfflineAppSession oas;
-    SyncTestFile config(oas, "default");
+    SyncTestFile config(oas);
     config.automatic_change_notifications = false;
     ClientResyncMode test_mode = GENERATE(ClientResyncMode::DiscardLocal, ClientResyncMode::Recover);
     CAPTURE(test_mode);
@@ -140,7 +140,7 @@ TEMPLATE_TEST_CASE("client reset types", "[sync][pbs][client reset]", cf::MixedV
           {"set", PropertyType::Set | TestType::property_type}}},
     };
 
-    SyncTestFile config2(oas.app()->current_user(), "default");
+    SyncTestFile config2(oas.app()->current_user());
     config2.schema = config.schema;
 
     Results results;
@@ -797,14 +797,14 @@ TEMPLATE_TEST_CASE("client reset collections of links", "[sync][pbs][client rese
     };
 
     OfflineAppSession oas;
-    SyncTestFile config(oas, "default");
+    SyncTestFile config(oas);
     config.automatic_change_notifications = false;
     config.schema = schema;
     ClientResyncMode test_mode = GENERATE(ClientResyncMode::DiscardLocal, ClientResyncMode::Recover);
     CAPTURE(test_mode);
     config.sync_config->client_resync_mode = test_mode;
 
-    SyncTestFile config2(oas.app()->current_user(), "default");
+    SyncTestFile config2(oas.app()->current_user());
     config2.schema = schema;
 
     std::unique_ptr<reset_utils::TestClientReset> test_reset =
@@ -1313,7 +1313,7 @@ TEST_CASE("client reset with embedded object", "[sync][pbs][client reset][embedd
         return;
 
     OfflineAppSession oas;
-    SyncTestFile config(oas, "default");
+    SyncTestFile config(oas);
     config.automatic_change_notifications = false;
     ClientResyncMode test_mode = GENERATE(ClientResyncMode::DiscardLocal, ClientResyncMode::Recover);
     CAPTURE(test_mode);
@@ -1660,7 +1660,7 @@ TEST_CASE("client reset with embedded object", "[sync][pbs][client reset][embedd
         }
     };
 
-    SyncTestFile config2(oas.app()->current_user(), "default");
+    SyncTestFile config2(oas.app()->current_user());
     config2.schema = config.schema;
 
     std::unique_ptr<reset_utils::TestClientReset> test_reset =
@@ -2453,7 +2453,7 @@ TEST_CASE("client reset with embedded object", "[sync][pbs][client reset][embedd
         reset_embedded_object({local}, {remote}, expected_recovered);
     }
     SECTION("server adds embedded object classes") {
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         config.schema = Schema{shared_class};
         test_reset = reset_utils::make_fake_local_client_reset(config, config2);
@@ -2478,7 +2478,7 @@ TEST_CASE("client reset with embedded object", "[sync][pbs][client reset][embedd
             ->run();
     }
     SECTION("client adds embedded object classes") {
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = Schema{shared_class};
         test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         TopLevelContent local_content;
@@ -2512,7 +2512,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
         return;
 
     OfflineAppSession oas;
-    SyncTestFile config(oas, "default");
+    SyncTestFile config(oas);
     config.cache = false;
     config.automatic_change_notifications = false;
     ClientResyncMode test_mode = GENERATE(ClientResyncMode::DiscardLocal, ClientResyncMode::Recover);
@@ -2537,7 +2537,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
 
     SECTION("add nested collection locally") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = Schema{shared_class};
 
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
@@ -2578,7 +2578,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("server adds nested collection. List of nested collections") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         config.schema = Schema{shared_class};
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
@@ -2630,7 +2630,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("server adds nested collection. Dictionary of nested collections") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         config.schema = Schema{shared_class};
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
@@ -2681,7 +2681,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("add nested collection both locally and remotely List vs Dictionary") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -2730,7 +2730,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("add nested collection both locally and remotely. Nesting levels mismatch List vs Dictionary") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -2791,7 +2791,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     SECTION("add nested collection both locally and remotely. Collections matched. Merge collections if not discard "
             "local") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -2860,7 +2860,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("add nested collection both locally and remotely. Collections matched. Mix collections with values") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -2936,7 +2936,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("add nested collection both locally and remotely. Collections do not match") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -2987,7 +2987,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("delete collection remotely and add locally. Collections do not match") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3058,7 +3058,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("delete collection remotely and add locally same index.") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3119,7 +3119,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("shift collection remotely and locally") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3193,7 +3193,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("delete collection locally (list). Local should win") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3251,7 +3251,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("move collection locally (list). Local should win") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3322,7 +3322,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("delete collection locally (dictionary). Local should win") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3381,7 +3381,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     // testing copying logic for nested collections
     SECTION("Verify copy logic for collections in mixed.") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3484,7 +3484,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     SECTION("Verify prefix/suffix copy logic for list in mixed.") {
         // dictionaries go key by key so they have a different logic.
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3574,7 +3574,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Verify copy logic for collections in mixed. Mismatch at index i") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3633,7 +3633,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Verify copy logic for List<Mixed>") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3717,7 +3717,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Verify copy logic for Dictionary<Mixed>") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3803,7 +3803,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
         NotificationToken list_token, nlist_setup_token, nlist_local_token;
 
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -3949,7 +3949,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
         NotificationToken dictionary_token, nlist_setup_token, nlist_local_token;
 
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -4094,7 +4094,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
         NotificationToken list_token, ndictionary_setup_token, ndictionary_local_token;
 
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -4242,7 +4242,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
         NotificationToken dictionary_token, ndictionary_setup_token, ndictionary_local_token;
 
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -4385,7 +4385,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
         NotificationToken dictionary_token, ndictionary_setup_token, ndictionary_local_token;
 
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
 
         config.schema = Schema{shared_class,
                                {"TopLevel",
@@ -4552,7 +4552,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
         NotificationToken dictionary_token, ndictionary_setup_token, ndictionary_local_token;
 
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
 
         config.schema = Schema{
             shared_class,
@@ -4722,7 +4722,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
         NotificationToken dictionary_token, ndictionary_setup_token, ndictionary_local_token;
 
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
 
         config.schema = Schema{
             shared_class,
@@ -4897,7 +4897,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Append to list that was reduced in size remotely") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -4970,7 +4970,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Operating on local list does not trigger a copy") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5054,7 +5054,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
 
     SECTION("List changed into Dictionary remotely") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5108,7 +5108,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Dictionary changed into List remotely") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5162,7 +5162,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("List changed into string remotely") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5212,7 +5212,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Key in intermediate dictionary does not exist") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5267,7 +5267,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Intermediate dictionary changed into string remotely") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5320,7 +5320,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Accessing ambiguous index triggers list copy") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5395,7 +5395,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("List copy for list three levels deep") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5449,7 +5449,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("List marked to be copied but path to it does not exist anymore") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5519,7 +5519,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("List marked to be copied but it was changed to string locally") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5568,7 +5568,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Nested list marked to be copied but it was changed to int locally") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5632,7 +5632,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
 
     SECTION("Clear dictionary changed into primitive remotely") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5690,7 +5690,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Clear list changed into primitive remotely") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5748,7 +5748,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Clear list within dictionary") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5802,7 +5802,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Clear list within dictionary: list removed remotely") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5866,7 +5866,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Clear list within list triggers list copy") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset
@@ -5935,7 +5935,7 @@ TEST_CASE("client reset with nested collection", "[client reset][local][nested c
     }
     SECTION("Clear nested list added locally") {
         ObjectId pk_val = ObjectId::gen();
-        SyncTestFile config2(oas.app()->current_user(), "default");
+        SyncTestFile config2(oas.app()->current_user());
         config2.schema = config.schema;
         auto test_reset = reset_utils::make_fake_local_client_reset(config, config2);
         test_reset

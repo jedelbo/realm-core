@@ -129,22 +129,22 @@ static const std::string fake_refresh_token = ENCODE_FAKE_JWT("not_a_real_token"
 static const std::string fake_access_token = ENCODE_FAKE_JWT("also_not_real");
 static const std::string fake_device_id = "123400000000000000000000";
 
-SyncTestFile::SyncTestFile(TestSyncManager& tsm, std::string name, std::string user_name)
-    : SyncTestFile(tsm.fake_user(user_name), bson::Bson(name))
+SyncTestFile::SyncTestFile(TestSyncManager& tsm)
+    : SyncTestFile(tsm.fake_user("test"))
 {
 }
 
 #if REALM_APP_SERVICES
-SyncTestFile::SyncTestFile(OfflineAppSession& oas, std::string name)
-    : SyncTestFile(oas.make_user(), bson::Bson(name))
+SyncTestFile::SyncTestFile(OfflineAppSession& oas)
+    : SyncTestFile(oas.make_user())
 {
 }
 #endif // REALM_APP_SERVICES
 
-SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, bson::Bson partition, util::Optional<Schema> schema)
+SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, util::Optional<Schema> schema)
 {
     REALM_ASSERT(user);
-    sync_config = std::make_shared<realm::SyncConfig>(user, partition);
+    sync_config = std::make_shared<realm::SyncConfig>(user);
     sync_config->stop_policy = SyncSessionStopPolicy::Immediately;
     sync_config->error_handler = [](std::shared_ptr<SyncSession>, SyncError error) {
         util::format(std::cerr, "An unexpected sync error was caught by the default SyncTestFile handler: '%1'\n",
@@ -156,12 +156,11 @@ SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, bson::Bson partition,
     schema_mode = SchemaMode::AdditiveExplicit;
 }
 
-SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, bson::Bson partition,
-                           realm::util::Optional<realm::Schema> schema,
+SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, realm::util::Optional<realm::Schema> schema,
                            std::function<SyncSessionErrorHandler>&& error_handler)
 {
     REALM_ASSERT(user);
-    sync_config = std::make_shared<realm::SyncConfig>(user, partition);
+    sync_config = std::make_shared<realm::SyncConfig>(user);
     sync_config->stop_policy = SyncSessionStopPolicy::Immediately;
     sync_config->error_handler = std::move(error_handler);
     schema_version = 1;
@@ -185,8 +184,8 @@ SyncTestFile::SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::Schema 
     schema_mode = SchemaMode::AdditiveExplicit;
 }
 
-SyncTestFile::SyncTestFile(TestSyncManager& tsm, bson::Bson partition, Schema schema)
-    : SyncTestFile(tsm.fake_user("test"), std::move(partition), std::move(schema))
+SyncTestFile::SyncTestFile(TestSyncManager& tsm, Schema schema)
+    : SyncTestFile(tsm.fake_user("test"), std::move(schema))
 {
 }
 

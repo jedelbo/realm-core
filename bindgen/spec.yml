@@ -445,9 +445,6 @@ records:
   SyncConfig:
     fields:
       user: SharedSyncUser
-      partition_value:
-        type: std::string
-        default: ""
       stop_policy:
         type: SyncSessionStopPolicy
         default: AfterChangesUploaded
@@ -1152,7 +1149,7 @@ classes:
       request_refresh_location: '(cb: AsyncCallback<(err: std::optional<AppError>)>&&)'
       request_access_token: '(cb: AsyncCallback<(err: std::optional<AppError>)>&&)'
       track_realm: '(path: std::string_view)'
-      create_file_action: '(action: SyncFileAction, original_path: std::string_view, requested_recovery_dir: std::optional<std::string>, partition_value: std::string_view) -> std::string'
+      create_file_action: '(action: SyncFileAction, original_path: std::string_view, requested_recovery_dir: std::optional<std::string>) -> std::string'
 
   AppSubscriptionToken:
     cppName: app::App::Token

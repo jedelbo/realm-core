@@ -199,8 +199,9 @@ std::vector<char> make_test_encryption_key(const char start = 0);
 void catch2_ensure_section_run_workaround(bool did_run_a_section, std::string section_name,
                                           util::FunctionRef<void()> func);
 
-std::string encode_fake_jwt(const std::string& in, util::Optional<int64_t> exp = {},
-                            util::Optional<int64_t> iat = {});
+// `path` is the token issuer's claim of the Realm the token is for.
+std::string encode_fake_jwt(const std::string& in, util::Optional<int64_t> exp = {}, util::Optional<int64_t> iat = {},
+                            util::Optional<std::string> path = {});
 
 std::string random_string(std::string::size_type length);
 int64_t random_int();

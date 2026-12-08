@@ -446,47 +446,13 @@ std::string SyncFileManager::get_user_directory_path(const std::string& user_id)
                                             util::FilePathType::Directory);
 }
 
-static std::string string_from_partition(std::string_view partition)
-{
-    bson::Bson partition_value = bson::parse(partition);
-    switch (partition_value.type()) {
-        case bson::Bson::Type::Int32:
-            return util::format("i_%1", static_cast<int32_t>(partition_value));
-        case bson::Bson::Type::Int64:
-            return util::format("l_%1", static_cast<int64_t>(partition_value));
-        case bson::Bson::Type::String:
-            return util::format("s_%1", static_cast<std::string>(partition_value));
-        case bson::Bson::Type::ObjectId:
-            return util::format("o_%1", static_cast<ObjectId>(partition_value).to_string());
-        case bson::Bson::Type::Uuid:
-            return util::format("u_%1", static_cast<UUID>(partition_value).to_string());
-        case bson::Bson::Type::Null:
-            return "null";
-        default:
-            throw InvalidArgument(util::format("Unsupported partition key value: '%1'. Only int, string "
-                                               "UUID and ObjectId types are currently supported.",
-                                               partition_value.to_string()));
-    }
-}
-
 std::string SyncFileManager::path_for_realm(const SyncConfig& config,
                                             std::optional<std::string> custom_file_name) const
 {
     auto user = config.user;
     REALM_ASSERT(user);
-    // Attempt to make a nicer filename which will ease debugging when
-    // locating files in the filesystem.
-    auto file_name = [&]() -> std::string {
-        if (custom_file_name) {
-            return *custom_file_name;
-        }
-        if (config.flx_sync_requested) {
-            REALM_ASSERT_DEBUG(config.partition_value.empty());
-            return "flx_sync_default";
-        }
-        return string_from_partition(config.partition_value);
-    }();
-    auto path = realm_file_path(user->user_id(), file_name);
+    // A user has one Realm per App, so the App's directory and the user's id are enough to name it.
+    auto path = realm_file_path(user->user_id(), custom_file_name.value_or("default"));
     user->track_realm(path);
     return path;
 }

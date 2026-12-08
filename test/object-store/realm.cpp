@@ -927,14 +927,14 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
         return;
 
     TestSyncManager tsm;
-    SyncTestFile config(tsm, "default");
+    SyncTestFile config(tsm);
     ObjectSchema object_schema = {"object",
                                   {
                                       {"_id", PropertyType::Int, Property::IsPrimary{true}},
                                       {"value", PropertyType::Int},
                                   }};
     config.schema = Schema{object_schema};
-    SyncTestFile config2(tsm, "default");
+    SyncTestFile config2(tsm);
     config2.schema = config.schema;
 
     std::mutex mutex;
@@ -946,7 +946,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
 
     SECTION("can write a realm file without client file id") {
         ThreadSafeReference realm_ref;
-        SyncTestFile config3(tsm, "default");
+        SyncTestFile config3(tsm);
         config3.schema = config.schema;
         uint64_t client_file_id;
 
@@ -1090,10 +1090,10 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
     }
 
     SECTION("can download multiple Realms at a time") {
-        SyncTestFile config1(tsm, "realm1");
-        SyncTestFile config2(tsm, "realm2");
-        SyncTestFile config3(tsm, "realm3");
-        SyncTestFile config4(tsm, "realm4");
+        SyncTestFile config1(tsm);
+        SyncTestFile config2(tsm);
+        SyncTestFile config3(tsm);
+        SyncTestFile config4(tsm);
 
         std::vector<std::shared_ptr<AsyncOpenTask>> tasks = {
             Realm::get_synchronized_realm(config1),
@@ -1129,7 +1129,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
             }
         };
         auto user = std::make_shared<User>("realm", tsm.sync_manager());
-        SyncTestFile config(user, "realm");
+        SyncTestFile config(user);
         auto valid_token = user->access_token();
         user->m_access_token = expired_token;
 
@@ -1169,7 +1169,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
         auto user = std::make_shared<User>("realm", tsm.sync_manager());
         user->m_access_token = expired_token;
         user->m_refresh_token = expired_token;
-        SyncTestFile config(user, "realm");
+        SyncTestFile config(user);
 
         bool got_error = false;
         config.sync_config->error_handler = [&](std::shared_ptr<SyncSession>, SyncError) {
@@ -1306,7 +1306,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
         };
 
         app = app::App::get_app(app::App::CacheMode::Disabled, app_config);
-        SyncTestFile config(app->current_user(), "realm");
+        SyncTestFile config(app->current_user());
         config.sync_config->cancel_waits_on_nonfatal_error = true;
         config.sync_config->error_handler = err_handler;
 
@@ -1456,7 +1456,7 @@ TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
                                   }};
     Schema schema{object_schema};
 
-    SyncTestFile sync_config1(tsm, "default");
+    SyncTestFile sync_config1(tsm);
     sync_config1.schema = schema;
     TestFile local_config1;
     local_config1.schema = schema;
@@ -1471,7 +1471,7 @@ TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
         wait_for_download(*sync_realm1);
 
         // Copy to a new sync config
-        SyncTestFile sync_config2(tsm, "default");
+        SyncTestFile sync_config2(tsm);
         sync_config2.schema = schema;
 
         sync_realm1->convert(sync_config2);
@@ -1549,7 +1549,7 @@ TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
         realm->read_group().get_table("class_object")->create_object_with_primary_key(0);
         realm->commit_transaction();
 
-        SyncTestFile sync_config2(tsm, "default");
+        SyncTestFile sync_config2(tsm);
         sync_config2.schema = schema;
         REQUIRE_EXCEPTION(realm->convert(sync_config2), IllegalOperation,
                           "All client changes must be integrated in server before writing copy");
@@ -1566,7 +1566,7 @@ TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
         realm->read_group().get_table("class_object")->create_object_with_primary_key(0);
         realm->commit_transaction();
 
-        SyncTestFile sync_config2(tsm, "default");
+        SyncTestFile sync_config2(tsm);
         sync_config2.schema = schema;
         auto pf = util::make_promise_future();
         realm->sync_session()->wait_for_upload_completion([&](Status) {
@@ -1595,7 +1595,7 @@ TEST_CASE("SharedRealm: convert - embedded objects", "[sync][pbs][convert][embed
                                     }};
     Schema schema{object_schema, embedded_schema};
 
-    SyncTestFile sync_config1(tsm, "default");
+    SyncTestFile sync_config1(tsm);
     sync_config1.schema = schema;
     TestFile local_config1;
     local_config1.schema = schema;
@@ -1620,7 +1620,7 @@ TEST_CASE("SharedRealm: convert - embedded objects", "[sync][pbs][convert][embed
         wait_for_download(*sync_realm1);
 
         // Copy to a new sync config
-        SyncTestFile sync_config2(tsm, "default");
+        SyncTestFile sync_config2(tsm);
         sync_config2.schema = schema;
 
         sync_realm1->convert(sync_config2);

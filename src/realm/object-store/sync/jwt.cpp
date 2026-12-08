@@ -69,6 +69,9 @@ RealmJWT::RealmJWT(std::string_view token)
     if (auto user_data = json.find("user_data")) {
         this->user_data = static_cast<bson::BsonDocument>(*user_data);
     }
+    if (auto path = json.find("path"); path && path->type() == bson::Bson::Type::String) {
+        this->path = static_cast<const std::string&>(*path);
+    }
 }
 
 bool RealmJWT::validate(std::string_view token)

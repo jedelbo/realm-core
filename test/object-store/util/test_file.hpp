@@ -183,7 +183,7 @@ struct TestUser : realm::SyncUser {
     }
     std::string app_id() const noexcept override
     {
-        return "app id";
+        return "app_id";
     }
 
     std::string access_token() const override
@@ -230,16 +230,17 @@ struct SyncTestFile : TestFile {
         schema_mode = realm::SchemaMode::AdditiveExplicit;
     }
 
-    SyncTestFile(TestSyncManager&, std::string name = "", std::string user_name = "test");
+    // Each of these syncs the Realm of the user's App (all users of a TestSyncManager have the same app id), so
+    // files of one test share the Realm on the server.
+    explicit SyncTestFile(TestSyncManager&);
 #if REALM_APP_SERVICES
-    SyncTestFile(OfflineAppSession&, std::string name = "");
+    explicit SyncTestFile(OfflineAppSession&);
 #endif
-    SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::bson::Bson partition,
-                 realm::util::Optional<realm::Schema> schema = realm::util::none);
-    SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::bson::Bson partition,
-                 realm::util::Optional<realm::Schema> schema,
+    explicit SyncTestFile(std::shared_ptr<realm::SyncUser> user,
+                          realm::util::Optional<realm::Schema> schema = realm::util::none);
+    SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::util::Optional<realm::Schema> schema,
                  std::function<realm::SyncSessionErrorHandler>&& error_handler);
-    SyncTestFile(TestSyncManager&, realm::bson::Bson partition, realm::Schema schema);
+    SyncTestFile(TestSyncManager&, realm::Schema schema);
     SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::Schema schema, realm::SyncConfig::FLXSyncEnabled);
 };
 
