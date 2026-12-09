@@ -45,7 +45,12 @@ namespace realm::app {
 ///
 /// Requests run on a worker thread owned by the transport, and completion
 /// handlers are called on that thread. A handler may start new requests, and
-/// may drop the last reference to the transport. Failures to reach the server
+/// may drop the last reference to the transport: the worker thread is then
+/// detached instead of joined, and finishes on its own. App's handlers hold the
+/// App, and so its transport, so that happens when the App's owner lets go of
+/// it before the handler of its last request has. A program that exits soon
+/// after must not let that happen: it should wait until it holds the only
+/// reference to the App, and release it itself. Failures to reach the server
 /// are reported as a Response with `client_error_code` set to
 /// ErrorCodes::HTTPError and a description in `body`. Destroying the transport
 /// fails all outstanding requests that way.

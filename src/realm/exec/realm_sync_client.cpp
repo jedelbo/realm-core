@@ -37,6 +37,7 @@
 #include <realm/table.hpp>
 #include <realm/util/cli_args.hpp>
 #include <realm/util/file.hpp>
+#include <realm/util/scope_exit.hpp>
 
 #include <chrono>
 #include <csignal>
@@ -45,6 +46,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include <uv.h>
 
@@ -160,6 +162,20 @@ std::shared_ptr<app::User> log_in(app::App& app, const std::string& username, co
             throw std::runtime_error("Login failed: the user has not been granted the app");
         throw std::runtime_error(util::format("Login failed: %1", e.what()));
     }
+}
+
+// Destroys the App on this thread. App's completion handlers hold on to the App, and DefaultNetworkTransport
+// runs them on its own thread. If the last of them let go of the App there, the App would be destroyed on that
+// thread, and the transport would detach the thread instead of joining it. main() could then return while the
+// thread is still tearing down the App, racing the destruction of static objects ("pure virtual method called"),
+// or the process could exit without tearing it down at all. So wait for the handlers to let go of the App first;
+// destroyed here, the transport joins its thread. Other references to the App, such as the User's, must be gone.
+void release_app(std::shared_ptr<app::App>& app) noexcept
+{
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (app.use_count() > 1 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    app.reset();
 }
 
 // Revokes the refresh token, which would otherwise stay valid until it
@@ -422,6 +438,10 @@ int run(int argc, const char** argv)
     transport_config.user_agent = "realm-sync-client";
     app_config.transport = std::make_shared<app::DefaultNetworkTransport>(std::move(transport_config));
     auto app = app::App::get_app(app::App::CacheMode::Disabled, app_config);
+    // Runs when the locals declared below, among them the User, which holds the App, are gone
+    auto release = util::make_scope_exit([&]() noexcept {
+        release_app(app);
+    });
 
     auto sync_user = log_in(*app, std::string(user.value()), password);
     password.clear();
