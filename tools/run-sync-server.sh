@@ -5,8 +5,9 @@
 #   tools/run-sync-server.sh [start] [options]     start both services
 #   tools/run-sync-server.sh add-user NAME [--app ID | --all-apps] [--access download,upload]
 #   tools/run-sync-server.sh remove-user NAME
-#   tools/run-sync-server.sh grant NAME (--app ID | --all-apps) [--access download,upload]
-#   tools/run-sync-server.sh revoke NAME (--app ID | --all-apps)
+#   tools/run-sync-server.sh grant NAME (--app ID | --all-apps) [--realm PARTITION]
+#                                  [--access download,upload | --access none]
+#   tools/run-sync-server.sh revoke NAME (--app ID | --all-apps) [--realm PARTITION]
 #   tools/run-sync-server.sh map-app ID --path /NAME
 #   tools/run-sync-server.sh unmap-app ID
 #   tools/run-sync-server.sh list-users
@@ -15,7 +16,9 @@
 # A user logs in to an app (the app id of the client's App) and may do so if
 # the app has been granted to them. The app's Realms on the sync server are
 # below /<app id>, one per partition the clients choose (such as
-# /<app id>/default), unless map-app put them below another path.
+# /<app id>/default), unless map-app put them below another path. Each user
+# granted an app has a private Realm in it, the partition users/<name>, and
+# grant --realm grants a particular Realm of an app.
 #
 # Everything lives in one data directory (default ./sync-server-data):
 #
@@ -54,8 +57,9 @@ usage() {
 Usage: $(basename "$0") [start] [options]
        $(basename "$0") add-user NAME [--app ID | --all-apps] [--access download,upload] [--password-stdin]
        $(basename "$0") remove-user NAME
-       $(basename "$0") grant NAME (--app ID | --all-apps) [--access download,upload]
-       $(basename "$0") revoke NAME (--app ID | --all-apps)
+       $(basename "$0") grant NAME (--app ID | --all-apps) [--realm PARTITION]
+                    [--access download,upload | --access none]
+       $(basename "$0") revoke NAME (--app ID | --all-apps) [--realm PARTITION]
        $(basename "$0") map-app ID --path /NAME
        $(basename "$0") unmap-app ID
        $(basename "$0") list-users
@@ -66,6 +70,13 @@ A user may log in to the apps granted to them. --all-apps grants every app
 grants. An app's Realms are below /<app id> on the sync server, one per
 partition the clients choose (such as /<app id>/default), unless map-app put
 them below another path.
+
+Each user granted an app has a private Realm in it, the partition
+users/<name>, with the access granted in the app; the app's other users may
+not use it. grant --realm grants a Realm of an app, and the Realms below it,
+on its own, taking precedence over the grant of the app; --access none
+refuses it. A user granted only some Realms of an app may log in to it and
+use those.
 
 Options (all commands):
   --data DIR             Data directory (default ./sync-server-data, or \$REALM_SERVER_DATA).
@@ -143,6 +154,7 @@ while [[ $# -gt 0 ]]; do
         # Options of the user and app commands are handed to realm-token-issuer
         --app) only_with "$1" add-user grant revoke; passthrough+=("$1" "$2"); shift 2 ;;
         --all-apps) only_with "$1" add-user grant revoke; passthrough+=("$1"); shift ;;
+        --realm) only_with "$1" grant revoke; passthrough+=("$1" "$2"); shift 2 ;;
         --access) only_with "$1" add-user grant; passthrough+=("$1" "$2"); shift 2 ;;
         --password-stdin) only_with "$1" add-user; passthrough+=("$1"); shift ;;
         --path) only_with "$1" map-app; passthrough+=("$1" "$2"); shift 2 ;;

@@ -3,8 +3,9 @@
 //   realm-token-issuer add-user    --users FILE --user NAME [--app ID | --all-apps]
 //                                  [--access download,upload] [--password-stdin]
 //   realm-token-issuer remove-user --users FILE --user NAME
-//   realm-token-issuer grant       --users FILE --user NAME (--app ID | --all-apps) [--access download,upload]
-//   realm-token-issuer revoke      --users FILE --user NAME (--app ID | --all-apps)
+//   realm-token-issuer grant       --users FILE --user NAME (--app ID | --all-apps) [--realm PARTITION]
+//                                  [--access download,upload | --access none]
+//   realm-token-issuer revoke      --users FILE --user NAME (--app ID | --all-apps) [--realm PARTITION]
 //   realm-token-issuer map-app     --users FILE --app ID --path /NAME
 //   realm-token-issuer unmap-app   --users FILE --app ID
 //   realm-token-issuer list-users  --users FILE
@@ -18,6 +19,13 @@
 // are below "/<app id>" on the sync server, one per partition the clients
 // choose (such as "/<app id>/default"), unless map-app put them below another
 // path.
+//
+// Each user granted an app has a private Realm in it, the partition
+// "users/<name>", with the access granted in the app. The app's other users
+// may not use it, nor any other Realm below "users". `grant --realm` grants a
+// Realm of the app, and the Realms below it, on its own: its access takes
+// precedence over that of the app, and `--access none` refuses the Realm. A
+// user granted only some Realms of an app may log in to it and use those.
 //
 // `serve` rereads the users file when it changes, so the other commands take
 // effect while it runs.
@@ -63,8 +71,9 @@ namespace {
                  "                                 [--access download,upload] [--password-stdin]\n"
                  "  realm-token-issuer remove-user --users FILE --user NAME\n"
                  "  realm-token-issuer grant       --users FILE --user NAME (--app ID | --all-apps)\n"
-                 "                                 [--access download,upload]\n"
+                 "                                 [--realm PARTITION] [--access download,upload | --access none]\n"
                  "  realm-token-issuer revoke      --users FILE --user NAME (--app ID | --all-apps)\n"
+                 "                                 [--realm PARTITION]\n"
                  "  realm-token-issuer map-app     --users FILE --app ID --path /NAME\n"
                  "  realm-token-issuer unmap-app   --users FILE --app ID\n"
                  "  realm-token-issuer list-users  --users FILE\n"
@@ -80,6 +89,12 @@ namespace {
                  "grants. Each app's Realms are below /<app id> on the sync server, one per partition\n"
                  "the clients choose (such as /<app id>/default), unless map-app put them below another\n"
                  "path.\n"
+                 "\n"
+                 "Each user granted an app has a private Realm in it, the partition users/<name>, with\n"
+                 "the access granted in the app; the app's other users may not use it. grant --realm\n"
+                 "grants a Realm of the app, and the Realms below it, on its own, taking precedence over\n"
+                 "the grant of the app; --access none refuses it. A user granted only some Realms of an\n"
+                 "app may log in to it and use those.\n"
                  "\n"
                  "serve options:\n"
                  "  --sync-url URL        Where clients reach the sync server (ws://... or wss://...),\n"
@@ -232,18 +247,27 @@ std::string app_option(const Args& args)
     return app_id;
 }
 
-std::vector<std::string> access_option(const Args& args)
+// The access of --access. "none" is only accepted for a Realm (`for_realm`).
+std::vector<std::string> access_option(const Args& args, bool for_realm = false)
 {
-    auto access = parse_access(option(args, "--access", "download,upload"));
+    std::string value = option(args, "--access", "download,upload");
+    if (value == "none") {
+        if (!for_realm)
+            usage("--access none needs --realm: it refuses a Realm of an app (use revoke to take away an app)");
+        return {};
+    }
+    auto access = parse_access(value);
     if (!is_valid_access(access))
-        usage("--access must be 'download', 'upload', or 'download,upload'");
+        usage(for_realm ? "--access must be 'download', 'upload', 'download,upload' or 'none'"
+                        : "--access must be 'download', 'upload', or 'download,upload'");
     return access;
 }
 
-void warn_if_all_apps(const std::string& app_id)
+void warn_if_all_apps(const std::string& app_id, bool realm = false)
 {
     if (app_id == g_all_apps)
-        std::cerr << "Warning: this user may log in to every app, and use its Realms.\n";
+        std::cerr << (realm ? "Warning: this user may log in to every app, and use this Realm of it.\n"
+                            : "Warning: this user may log in to every app, and use its Realms.\n");
 }
 
 int add_user(int argc, char* argv[])
@@ -261,7 +285,8 @@ int add_user(int argc, char* argv[])
 
     // Validate everything before asking for the password
     if (!is_valid_username(name))
-        usage("Invalid username (use 1-64 characters from A-Z a-z 0-9 . _ -)");
+        usage("Invalid username (use 1-64 characters from A-Z a-z 0-9 . _ -, not starting with '.' and not "
+              "ending with '.realm')");
 
     UserStore store = UserStore::load(file);
     bool existed = store.find(name) != nullptr;
@@ -273,7 +298,7 @@ int add_user(int argc, char* argv[])
     }
     store.save(file);
     std::cerr << (existed ? "Updated user " : "Added user ") << name << "\n";
-    if (store.find(name)->apps.empty())
+    if (store.find(name)->apps.empty() && store.find(name)->realms.empty())
         std::cerr << "The user may not log in to any app yet. Grant one with: realm-token-issuer grant\n";
     return 0;
 }
@@ -294,27 +319,37 @@ int remove_user(int argc, char* argv[])
 
 int grant(int argc, char* argv[])
 {
-    Args args = parse_args(argc, argv, {"--users", "--user", "--app", "--access"}, {"--all-apps"});
+    Args args = parse_args(argc, argv, {"--users", "--user", "--app", "--realm", "--access"}, {"--all-apps"});
     std::string file = require(args, "--users");
     std::string name = require(args, "--user");
     std::string app_id = app_option(args);
-    auto access = access_option(args);
+    std::optional<std::string> realm;
+    if (args.options.count("--realm"))
+        realm = args.options.at("--realm");
+    auto access = access_option(args, bool(realm));
     UserStore store = UserStore::load(file);
-    store.grant(name, app_id, std::move(access));
+    bool refused = access.empty();
+    if (realm)
+        store.grant_realm(name, app_id, *realm, std::move(access));
+    else
+        store.grant(name, app_id, std::move(access));
     store.save(file);
-    warn_if_all_apps(app_id);
-    std::cerr << "Granted\n";
+    if (!refused)
+        warn_if_all_apps(app_id, bool(realm));
+    std::cerr << (refused ? "The Realm is refused to the user\n" : "Granted\n");
     return 0;
 }
 
 int revoke(int argc, char* argv[])
 {
-    Args args = parse_args(argc, argv, {"--users", "--user", "--app"}, {"--all-apps"});
+    Args args = parse_args(argc, argv, {"--users", "--user", "--app", "--realm"}, {"--all-apps"});
     std::string file = require(args, "--users");
     std::string name = require(args, "--user");
     std::string app_id = app_option(args);
     UserStore store = UserStore::load(file);
-    if (!store.revoke(name, app_id)) {
+    bool revoked = args.options.count("--realm") ? store.revoke_realm(name, app_id, args.options.at("--realm"))
+                                                 : store.revoke(name, app_id);
+    if (!revoked) {
         std::cerr << "Error: The user has no such grant\n";
         return 1;
     }
@@ -350,23 +385,37 @@ int unmap_app(int argc, char* argv[])
 
 void print_access(const std::vector<std::string>& access)
 {
+    if (access.empty())
+        std::cout << "none";
     for (std::size_t i = 0; i < access.size(); ++i)
         std::cout << (i ? "," : "") << access[i];
 }
 
+// Lists the users with their grants: an app as "notes=download,upload", a Realm
+// of it as "notes/teams/red=download".
 int list_users(int argc, char* argv[])
 {
     Args args = parse_args(argc, argv, {"--users"}, {});
     UserStore store = UserStore::load(require(args, "--users"));
     for (auto& [name, rec] : store.users()) {
         std::cout << name << "\t";
-        if (rec.apps.empty())
+        if (rec.apps.empty() && rec.realms.empty())
             std::cout << "(no apps)";
         bool first = true;
-        for (auto& [app_id, access] : rec.apps) {
-            std::cout << (first ? "" : " ") << (app_id == g_all_apps ? "(all apps)" : app_id) << "=";
+        auto print_grant = [&](const std::string& app_id, const std::string* partition,
+                               const std::vector<std::string>& access) {
+            std::cout << (first ? "" : " ") << (app_id == g_all_apps ? "(all apps)" : app_id);
+            if (partition)
+                std::cout << "/" << *partition;
+            std::cout << "=";
             print_access(access);
             first = false;
+        };
+        for (auto& [app_id, access] : rec.apps)
+            print_grant(app_id, nullptr, access);
+        for (auto& [app_id, grants] : rec.realms) {
+            for (auto& [partition, access] : grants)
+                print_grant(app_id, &partition, access);
         }
         std::cout << "\n";
     }
@@ -381,6 +430,10 @@ int list_apps(int argc, char* argv[])
     std::set<std::string> apps;
     for (auto& [name, rec] : store.users()) {
         for (auto& [app_id, access] : rec.apps) {
+            if (app_id != g_all_apps)
+                apps.insert(app_id);
+        }
+        for (auto& [app_id, grants] : rec.realms) {
             if (app_id != g_all_apps)
                 apps.insert(app_id);
         }

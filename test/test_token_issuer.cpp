@@ -6,6 +6,7 @@
 #include <external/json/json.hpp>
 
 #include <fstream>
+#include <mutex>
 #include <sstream>
 
 #ifndef _WIN32
@@ -163,6 +164,54 @@ std::optional<AccessToken> verify(const std::string& token)
     return parsed;
 }
 
+// The access token of a successful login.
+std::string access_token_of(unit_test::TestContext& test_context, network::Endpoint::port_type port,
+                            const std::string& user, const std::string& password, const std::string& app_id = "notes")
+{
+    Response r = login(port, user, password, app_id);
+    CHECK_EQUAL(r.status, 200);
+    return r.status == 200 ? nlohmann::json::parse(r.body)["access_token"].get<std::string>() : std::string();
+}
+
+const std::uint_least32_t g_read_write_bits = Privilege::Download | Privilege::Upload;
+const std::uint_least32_t g_read_bits = 0 | Privilege::Download;
+
+// Syncs a new local Realm with the Realm at `path` on a new sync server,
+// using `token`: downloads it, or with `write`, writes to it and uploads.
+// Returns the error the client got, if any.
+std::optional<ErrorCodes::Error> sync_with_server(unit_test::TestContext& test_context, const std::string& token,
+                                                  const std::string& path, bool write)
+{
+    TEST_DIR(server_dir);
+    fixtures::ClientServerFixture fixture(server_dir, test_context);
+    std::mutex mutex;
+    std::optional<ErrorCodes::Error> error;
+    fixture.set_client_side_error_handler([&](Status status, bool) {
+        {
+            std::lock_guard lock(mutex);
+            if (!error)
+                error = status.code();
+        }
+        fixture.get_client().shutdown();
+    });
+    fixture.start();
+
+    SHARED_GROUP_TEST_PATH(db_path);
+    auto db = DB::create(make_client_replication(), db_path);
+    auto session = fixture.make_bound_session(db, path, token);
+    if (write) {
+        WriteTransaction wt(db);
+        wt.get_group().add_table_with_primary_key("class_foo", type_Int, "id");
+        wt.commit();
+        session.wait_for_upload_complete_or_client_stopped();
+    }
+    else {
+        session.wait_for_download_complete_or_client_stopped();
+    }
+    std::lock_guard lock(mutex);
+    return error;
+}
+
 } // unnamed namespace
 
 
@@ -201,6 +250,10 @@ TEST(TokenIssuer_Validation)
     CHECK_NOT(is_valid_username("al ice"));
     CHECK_NOT(is_valid_username("alice\n"));
     CHECK_NOT(is_valid_username("al\"ice"));
+    // A user's private Realm is the partition users/<username>
+    CHECK_NOT(is_valid_username(".alice"));
+    CHECK_NOT(is_valid_username("alice.realm"));
+    CHECK_NOT(is_valid_username("alice/bob"));
 
     CHECK(is_valid_app_path("/a"));
     CHECK(is_valid_app_path("/shared.v2"));
@@ -235,6 +288,13 @@ TEST(TokenIssuer_Validation)
     CHECK_NOT(is_valid_access({}));
     CHECK_NOT(is_valid_access({"manage"}));
     CHECK_NOT(is_valid_access({"download", "download"}));
+
+    // A Realm granted on its own may be refused
+    CHECK(is_valid_realm_access({}));
+    CHECK(is_valid_realm_access({"download"}));
+    CHECK(is_valid_realm_access({"upload", "download"}));
+    CHECK_NOT(is_valid_realm_access({"manage"}));
+    CHECK_NOT(is_valid_realm_access({""}));
 
     CHECK_NOT(is_acceptable_new_password("short"));
     CHECK(is_acceptable_new_password("long enough"));
@@ -318,7 +378,7 @@ TEST(TokenIssuer_UserStore)
     CHECK_THROW(UserStore::load(file), InvalidInput);
     // Malformed files and other versions are rejected
     for (const char* content :
-         {"not json", "{\"version\": 2, \"users\": {}}", "{\"version\": 1, \"users\": {\"x y\": {}}}",
+         {"not json", "{\"version\": 3, \"users\": {}}", "{\"version\": 1, \"users\": {\"x y\": {}}}",
           "{\"version\": 1, \"users\": {}, \"apps\": {\"notes\": {\"path\": \"x\"}}}",
           "{\"version\": 1, \"users\": {}, \"apps\": {\"notes\": {\"path\": \"/a/b\"}}}",
           "{\"version\": 1, \"users\": {\"alice\": {\"password\": \"x\", \"apps\": "
@@ -337,7 +397,8 @@ TEST(TokenIssuer_IssuedTokenIsAcceptedBySyncServerVerifier)
     UserStore store = make_store();
     PKey key = PKey::load_private(get_test_resource_path() + "test.pem");
     auto now = std::chrono::system_clock::now();
-    std::string token = issue_token(key, "alice", "notes", "/notes", g_read_write, now, std::chrono::minutes(5));
+    std::string token =
+        issue_token(key, "alice", "notes", TokenScope{"/notes", g_read_write, {}}, now, std::chrono::minutes(5));
 
     auto parsed = verify(token);
     CHECK(parsed);
@@ -347,8 +408,16 @@ TEST(TokenIssuer_IssuedTokenIsAcceptedBySyncServerVerifier)
     CHECK(parsed->token_use == std::optional<std::string>("access"));
     CHECK(parsed->path == std::optional<std::string>("/notes"));
     CHECK_EQUAL(parsed->access, std::uint_least32_t(Privilege::Download) | std::uint_least32_t(Privilege::Upload));
+    CHECK(parsed->realms.empty());
     CHECK_NOT(parsed->expired(now));
     CHECK(parsed->expired(now + std::chrono::minutes(6)));
+
+    // The rules of the scope are the token's `realms` claim
+    TokenScope scope{"/notes", {}, {{"/notes/teams/red", {"download"}}, {"/notes/board", {}}}};
+    auto with_realms = verify(issue_token(key, "bob", "notes", scope, now, std::chrono::minutes(5)));
+    CHECK(with_realms && with_realms->access == 0);
+    CHECK((with_realms && with_realms->realms ==
+                              decltype(with_realms->realms){{"/notes/board", 0}, {"/notes/teams/red", g_read_bits}}));
 
     // Signed with a different key: rejected
     AccessControl other(PKey::load_public(get_test_resource_path() + "test_pubkey2.pem"));
@@ -578,7 +647,8 @@ TEST(TokenIssuer_RefreshToken)
     CHECK_NOT(verify_refresh_token(key, tampered, now));
     // An access token is not a refresh token
     CHECK_NOT(verify_refresh_token(
-        key, issue_token(key, "alice", "notes", "/notes", g_read_write, now, std::chrono::hours(1)), now));
+        key, issue_token(key, "alice", "notes", TokenScope{"/notes", g_read_write, {}}, now, std::chrono::hours(1)),
+        now));
     // Garbage
     CHECK_NOT(verify_refresh_token(key, "", now));
     CHECK_NOT(verify_refresh_token(key, "a.b.c", now));
@@ -749,6 +819,17 @@ TEST(TokenIssuer_ReloadsUsers)
     CHECK_EQUAL(refused.status, 403);
     CHECK_EQUAL(error_code_of(refused), "UserAppDomainMismatch");
     CHECK_EQUAL(login(port, "alice", "correct horse").status, 403);
+    // A Realm of the app is enough, and the new token has the access to it only
+    store.grant_realm("alice", "notes", "teams/red", {"download"});
+    store.save(file);
+    {
+        Response r = session_request(port, "POST", alice);
+        CHECK_EQUAL(r.status, 200);
+        auto parsed = verify(nlohmann::json::parse(r.body)["access_token"].get<std::string>());
+        CHECK(parsed && parsed->access == 0);
+        CHECK((parsed && parsed->realms == decltype(parsed->realms){{"/shared/teams/red", g_read_bits}}));
+    }
+    store.revoke_realm("alice", "notes", "teams/red");
     store.grant("alice", "notes", g_read_write);
     store.save(file);
     CHECK_EQUAL(session_request(port, "POST", alice).status, 200);
@@ -798,4 +879,188 @@ TEST(TokenIssuer_SyncServerRefusesRefreshToken)
     auto session = fixture.make_bound_session(db, "/notes", refresh_token);
     session.wait_for_download_complete_or_client_stopped();
     CHECK(auth_error);
+}
+
+
+// Grants of particular Realms, and what tokens are good for.
+TEST(TokenIssuer_RealmGrants)
+{
+    TEST_DIR(dir);
+    std::string file = util::File::resolve("users.json", dir);
+    const std::vector<std::string> none, read{"download"};
+
+    UserStore store = make_store();
+    CHECK_THROW(store.grant_realm("carol", "notes", "teams/red", read), InvalidInput); // no such user
+    CHECK_THROW(store.grant_realm("bob", "my app", "teams/red", read), InvalidInput);
+    for (const std::string& partition : std::vector<std::string>{
+             "", "/teams", "teams/", "teams//red", ".hidden", "teams/../red", "notes.realm", std::string(129, 'x')})
+        CHECK_THROW(store.grant_realm("bob", "notes", partition, read), InvalidInput);
+    CHECK_THROW(store.grant_realm("bob", "notes", "teams/red", {"manage"}), InvalidInput);
+    CHECK(store.find("bob")->realms.empty());
+
+    // bob may write to the red team's Realm, may not see the board, and may
+    // read the announcements of every app
+    store.grant_realm("bob", "notes", "teams/red", g_read_write);
+    store.grant_realm("bob", "notes", "board", none);
+    store.grant_realm("bob", g_all_apps, "announcements", read);
+    store.grant_realm("bob", g_all_apps, "teams/red", none);
+    // carol may only read the red team's Realm
+    store.set_password("carol", "carol's password", g_fast);
+    store.grant_realm("carol", "notes", "teams/red", read);
+    // dave has only been refused a Realm
+    store.set_password("dave", "dave's password", g_fast);
+    store.grant_realm("dave", "notes", "board", none);
+    store.map_app("diary", "/shared");
+
+    // A user granted the app has their private Realm, and no one else's
+    auto alice = store.scope_for("alice", "notes");
+    CHECK(alice && alice->path == "/notes" && alice->access == g_read_write);
+    CHECK(
+        (alice && alice->realms == UserRecord::Grants{{"/notes/users", none}, {"/notes/users/alice", g_read_write}}));
+    // with the access they have in the app. Their Realm grants come after,
+    // those of the app taking precedence over those for every app.
+    auto bob = store.scope_for("bob", "notes");
+    CHECK(bob && bob->access == read);
+    CHECK((bob && bob->realms == UserRecord::Grants{{"/notes/announcements", read},
+                                                    {"/notes/board", none},
+                                                    {"/notes/teams/red", g_read_write},
+                                                    {"/notes/users", none},
+                                                    {"/notes/users/bob", read}}));
+    // A Realm granted in every app lets the user log in to every app
+    auto bob_in_diary = store.scope_for("bob", "diary");
+    CHECK(bob_in_diary && bob_in_diary->path == "/shared" && bob_in_diary->access.empty());
+    CHECK((bob_in_diary &&
+           bob_in_diary->realms == UserRecord::Grants{{"/shared/announcements", read}, {"/shared/teams/red", none}}));
+    // A user granted some Realms of an app may log in to it, and has no other access in it
+    auto carol = store.scope_for("carol", "notes");
+    CHECK((carol && carol->access.empty() && carol->realms == UserRecord::Grants{{"/notes/teams/red", read}}));
+    CHECK_NOT(store.scope_for("carol", "diary"));
+    // A refused Realm is not a reason to let the user in
+    CHECK_NOT(store.scope_for("dave", "notes"));
+    CHECK_NOT(store.scope_for("mallory", "notes"));
+
+    // Stored and loaded
+    store.save(file);
+    CHECK(read_file(file).find("\"version\": 2") != std::string::npos);
+    UserStore loaded = UserStore::load(file);
+    CHECK(loaded.find("bob") && loaded.find("bob")->realms == store.find("bob")->realms);
+    CHECK(loaded.find("dave") && loaded.find("dave")->realms == store.find("dave")->realms);
+    CHECK(loaded.find("alice") && loaded.find("alice")->realms.empty());
+
+    // Revoked
+    CHECK(loaded.revoke_realm("bob", g_all_apps, "announcements"));
+    CHECK_NOT(loaded.revoke_realm("bob", g_all_apps, "announcements"));
+    CHECK_NOT(loaded.revoke_realm("bob", "diary", "board"));
+    CHECK_THROW(loaded.revoke_realm("mallory", "notes", "board"), InvalidInput);
+    CHECK_NOT(loaded.scope_for("bob", "diary"));
+    // Taking away the grant of the app keeps those of its Realms
+    CHECK(loaded.revoke("bob", "notes"));
+    auto bob_now = loaded.scope_for("bob", "notes");
+    CHECK(bob_now && bob_now->access.empty());
+    CHECK((bob_now &&
+           bob_now->realms == UserRecord::Grants{{"/notes/board", none}, {"/notes/teams/red", g_read_write}}));
+
+    // A version 1 file, which has no Realm grants, is still read, but Realm
+    // grants need version 2
+    const std::string hash = store.find("alice")->password_hash;
+    auto write_users = [&](int version, const std::string& realms) {
+        std::ofstream out(file, std::ios::trunc);
+        out << "{\"version\": " << version << R"(, "users": {"alice": {"password": ")" << hash
+            << R"(", "apps": {"notes": ["download"]})" << (realms.empty() ? "" : ", \"realms\": " + realms) << "}}}";
+    };
+    write_users(1, "");
+    CHECK(UserStore::load(file).scope_for("alice", "notes"));
+    write_users(1, R"({"notes": {"teams/red": ["download"]}})");
+    CHECK_THROW(UserStore::load(file), InvalidInput);
+    write_users(2, R"({"notes": {"teams/red": ["download"]}, "*": {"board": []}})");
+    CHECK(UserStore::load(file).find("alice")->realms.size() == 2);
+    for (const char* realms :
+         {R"({"my app": {"x": []}})", R"({"notes": {"/x": []}})", R"({"notes": {"x": ["manage"]}})",
+          R"({"notes": ["x"]})", R"({"notes": {"x": "download"}})"}) {
+        write_users(2, realms);
+        CHECK_THROW(UserStore::load(file), InvalidInput);
+    }
+}
+
+
+// Each user granted an app has a private Realm in it, and particular Realms
+// may be granted on their own. The sync server enforces both.
+TEST(TokenIssuer_PrivateAndGrantedRealmsWithSyncServer)
+{
+    UserStore store = make_store();
+    // bob, who may only read in the app, may also write to the red team's
+    // Realm, but may not see the board
+    store.grant_realm("bob", "notes", "teams/red", g_read_write);
+    store.grant_realm("bob", "notes", "board", {});
+    store.set_password("carol", "carol's password", g_fast);
+    store.grant_realm("carol", "notes", "teams/red", {"download"});
+    store.set_password("dave", "dave's password", g_fast);
+    TestTokenService token_service(std::move(store), make_config(test_context));
+    auto port = token_service.port();
+
+    std::string alice = access_token_of(test_context, port, "alice", "correct horse");
+    std::string bob = access_token_of(test_context, port, "bob", "battery staple");
+    std::string carol = access_token_of(test_context, port, "carol", "carol's password");
+    // dave has been granted nothing
+    Response refused = login(port, "dave", "dave's password");
+    CHECK_EQUAL(refused.status, 403);
+    CHECK_EQUAL(error_code_of(refused), "UserAppDomainMismatch");
+
+    auto parsed = verify(bob);
+    CHECK(parsed && parsed->path == std::optional<std::string>("/notes") && parsed->access == g_read_bits);
+    CHECK((parsed && parsed->realms == decltype(parsed->realms){{"/notes/board", 0},
+                                                                {"/notes/teams/red", g_read_write_bits},
+                                                                {"/notes/users", 0},
+                                                                {"/notes/users/bob", g_read_bits}}));
+
+    const std::optional<ErrorCodes::Error> ok;
+    const std::optional<ErrorCodes::Error> denied = ErrorCodes::SyncPermissionDenied;
+    // A private Realm is its user's only
+    CHECK(sync_with_server(test_context, alice, "/notes/users/alice", true) == ok);
+    CHECK(sync_with_server(test_context, alice, "/notes/users/alice/drafts", true) == ok);
+    CHECK(sync_with_server(test_context, bob, "/notes/users/alice", false) == denied);
+    CHECK(sync_with_server(test_context, alice, "/notes/users/bob", false) == denied);
+    CHECK(sync_with_server(test_context, alice, "/notes/users", false) == denied);
+    // with the access the user has in the app
+    CHECK(sync_with_server(test_context, bob, "/notes/users/bob", false) == ok);
+    CHECK(sync_with_server(test_context, bob, "/notes/users/bob", true) == denied);
+    // A Realm granted on its own
+    CHECK(sync_with_server(test_context, bob, "/notes/teams/red", true) == ok);
+    CHECK(sync_with_server(test_context, bob, "/notes/teams/blue", true) == denied);
+    CHECK(sync_with_server(test_context, bob, "/notes/board", false) == denied);
+    CHECK(sync_with_server(test_context, alice, "/notes/board", true) == ok);
+    CHECK(sync_with_server(test_context, carol, "/notes/teams/red", false) == ok);
+    CHECK(sync_with_server(test_context, carol, "/notes/teams/red", true) == denied);
+    CHECK(sync_with_server(test_context, carol, "/notes/default", false) == denied);
+}
+
+
+// A user's Realm grants are limited, so that their tokens fit in the request
+// line of the sync server's HTTP parser, even with the longest names.
+TEST(TokenIssuer_RealmGrantsAreLimited)
+{
+    UserStore store;
+    const std::string user(64, 'u');
+    const std::string app_id(64, 'a');
+    store.set_password(user, "long enough", g_fast);
+    store.grant(user, app_id, g_read_write);
+    std::string last_partition;
+    for (int i = 1000;; ++i) {
+        std::string partition = std::string(124, 'p') + util::to_string(i); // 128 characters
+        try {
+            store.grant_realm(user, app_id, partition, g_read_write);
+        }
+        catch (const InvalidInput&) {
+            break;
+        }
+        last_partition = partition;
+    }
+    // The refused grant changed nothing
+    CHECK_EQUAL(store.find(user)->realms.at(app_id).size(), g_max_realm_grants_size / (128 + 100));
+    CHECK(realm_grants_size(*store.find(user)) <= g_max_realm_grants_size);
+
+    TestTokenService token_service(std::move(store), make_config(test_context));
+    std::string token = access_token_of(test_context, token_service.port(), user, "long enough", app_id);
+    CHECK_LESS(token.size(), 8000);
+    CHECK(sync_with_server(test_context, token, "/" + app_id + "/" + last_partition, true) == std::nullopt);
 }

@@ -1,5 +1,7 @@
 #include <realm/sync/noinst/server/access_control.hpp>
 
+#include <string_view>
+
 using namespace realm;
 using namespace realm::sync;
 
@@ -69,16 +71,33 @@ bool token_covers(const AccessToken& token, const RealmFileIdent& realm_file) no
            realm_file[path.size()] == '/';
 }
 
+// The access a token gives in a Realm it covers: that of the rule in its `realms` claim for the longest path that is
+// the Realm's own or a parent of it, or else its `access`. Only rules at or below the token's path are looked at, so
+// a rule cannot reach beyond the Realms the token covers.
+std::uint_least32_t access_in(const AccessToken& token, std::string_view realm_file) noexcept
+{
+    if (token.realms.empty())
+        return token.access;
+    // A Realm's path starts with "/", and so does the token's
+    const std::size_t lowest = token.path ? token.path->size() : 1;
+    std::string_view path = realm_file;
+    for (;;) {
+        auto i = token.realms.find(path);
+        if (i != token.realms.end())
+            return i->second;
+        auto slash = path.rfind('/');
+        if (slash == std::string_view::npos || slash < lowest)
+            return token.access;
+        path = path.substr(0, slash);
+    }
+}
+
 } // unnamed namespace
 
 bool AccessControl::can(const AccessToken& token, Privilege permission,
                         const RealmFileIdent& realm_file) const noexcept
 {
-    if (!token_covers(token, realm_file)) {
-        return false;
-    }
-    unsigned int p = static_cast<unsigned int>(permission);
-    return (token.access & p) == p;
+    return can(token, static_cast<unsigned int>(permission), realm_file);
 }
 
 bool AccessControl::can(const AccessToken& token, unsigned int mask, const RealmFileIdent& realm_file) const noexcept
@@ -86,7 +105,7 @@ bool AccessControl::can(const AccessToken& token, unsigned int mask, const Realm
     if (!token_covers(token, realm_file)) {
         return false;
     }
-    return (token.access & mask) == mask;
+    return (access_in(token, realm_file) & mask) == mask;
 }
 
 AccessToken::Verifier& AccessControl::verifier() const noexcept

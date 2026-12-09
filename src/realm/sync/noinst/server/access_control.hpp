@@ -32,6 +32,16 @@ struct AccessControl {
     /// is "/notes" is good for "/notes" and every Realm below it, such as
     /// "/notes/default" and "/notes/teams/red", but not for "/notes2".
     ///
+    /// The token's `access` applies in those Realms, unless a rule of its
+    /// `realms` claim applies: the rule of the longest path that is the
+    /// Realm's own or a parent of it, at or below the token's `path`. With
+    ///
+    ///     "path": "/notes", "access": ["download", "upload"],
+    ///     "realms": {"/notes/users": [], "/notes/users/alice": ["download", "upload"]}
+    ///
+    /// "/notes/teams/red" and "/notes/users/alice" may be read and written,
+    /// but "/notes/users" and "/notes/users/bob" are refused.
+    ///
     /// In the version accepting \a mask, it is a bitfield representing
     /// AND'ed values of the `Permission` enum, and it will return true if all
     /// the permissions are granted.

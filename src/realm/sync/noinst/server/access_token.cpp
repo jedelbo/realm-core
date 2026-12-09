@@ -64,6 +64,9 @@ struct AccessTokenParser {
                 else if (escaped_key == "token_use") {
                     state_stack.push(await_token_use);
                 }
+                else if (escaped_key == "realms") {
+                    state_stack.push(await_realms);
+                }
                 else {
                     state_stack.push(skip_value);
                 }
@@ -161,16 +164,51 @@ struct AccessTokenParser {
             }
             case await_access_strings: {
                 if (event.type == JSONEvent::string) {
-                    StringData access_string = event.escaped_string_value();
-                    if (access_string == "download")
-                        m_token.access |= 0 | Privilege::Download;
-                    else if (access_string == "upload")
-                        m_token.access |= 0 | Privilege::Upload;
-                    else if (access_string == "manage")
-                        m_token.access |= Privilege::ModifySchema | Privilege::SetPermissions;
+                    m_token.access |= access_bits(event.escaped_string_value());
                 }
                 else if (event.type == JSONEvent::array_end) {
                     state_stack.pop();
+                }
+                break;
+            }
+            case await_realms: {
+                if (event.type != JSONEvent::object_begin)
+                    return JSONError::unexpected_token;
+                state_stack.pop();
+                state_stack.push(realm_rules);
+                break;
+            }
+            case realm_rules: {
+                if (event.type == JSONEvent::object_end) {
+                    state_stack.pop();
+                    break;
+                }
+                if (event.type != JSONEvent::string)
+                    return JSONError::unexpected_token;
+                // The path of a Realm, such as "/notes/users/alice"
+                std::string buffer(event.escaped_string_value().size(), '\0');
+                m_realm_path = std::string(event.unescape_string(buffer.data()));
+                state_stack.push(await_realm_access);
+                break;
+            }
+            case await_realm_access: {
+                if (event.type != JSONEvent::array_begin)
+                    return JSONError::unexpected_token;
+                m_realm_access = 0;
+                state_stack.pop();
+                state_stack.push(realm_access_strings);
+                break;
+            }
+            case realm_access_strings: {
+                if (event.type == JSONEvent::string) {
+                    m_realm_access |= access_bits(event.escaped_string_value());
+                }
+                else if (event.type == JSONEvent::array_end) {
+                    m_token.realms.insert_or_assign(std::move(m_realm_path), m_realm_access);
+                    state_stack.pop();
+                }
+                else {
+                    return JSONError::unexpected_token;
                 }
                 break;
             }
@@ -179,6 +217,17 @@ struct AccessTokenParser {
     }
 
 private:
+    static std::uint_least32_t access_bits(StringData access_string) noexcept
+    {
+        if (access_string == "download")
+            return 0 | Privilege::Download;
+        if (access_string == "upload")
+            return 0 | Privilege::Upload;
+        if (access_string == "manage")
+            return Privilege::ModifySchema | Privilege::SetPermissions;
+        return 0;
+    }
+
     enum parser_state {
         toplevel,
         await_identity,
@@ -191,11 +240,18 @@ private:
         await_sync_label,
         await_access,
         await_access_strings,
+        await_realms,
+        realm_rules,
+        await_realm_access,
+        realm_access_strings,
         skip_value,
     };
 
     std::stack<parser_state> state_stack;
     std::size_t m_skip_depth = 0;
+    // The rule of the `realms` claim being parsed
+    std::string m_realm_path;
+    std::uint_least32_t m_realm_access = 0;
 };
 
 } // unnamed namespace

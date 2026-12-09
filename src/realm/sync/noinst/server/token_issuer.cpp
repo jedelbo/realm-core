@@ -1,5 +1,6 @@
 #include <realm/sync/noinst/server/token_issuer.hpp>
 
+#include <realm/sync/config.hpp>
 #include <realm/sync/network/http.hpp>
 #include <realm/sync/network/network_ssl.hpp>
 #include <realm/util/base64.hpp>
@@ -131,6 +132,9 @@ bool is_valid_path_segment(std::string_view segment)
     return true;
 }
 
+constexpr const char* g_invalid_app_id = "Invalid app id (use 1-64 characters from A-Z a-z 0-9 . _ -, not starting "
+                                         "with '.' and not ending with '.realm')";
+
 // Writes `text` to `file`, replacing it atomically. The file is created
 // readable and writable by the owner only.
 void write_file_atomically(const std::string& file, const std::string& text)
@@ -235,13 +239,7 @@ bool token_issuer::verify_password(std::string_view password, std::string_view e
 
 bool token_issuer::is_valid_username(std::string_view name)
 {
-    if (name.empty() || name.size() > 64)
-        return false;
-    for (char c : name) {
-        if (!is_name_char(c))
-            return false;
-    }
-    return true;
+    return name.size() <= 64 && is_valid_path_segment(name);
 }
 
 bool token_issuer::is_valid_app_id(std::string_view app_id)
@@ -270,6 +268,11 @@ bool token_issuer::is_valid_access(const std::vector<std::string>& access)
     return !(access.size() == 2 && access[0] == access[1]);
 }
 
+bool token_issuer::is_valid_realm_access(const std::vector<std::string>& access)
+{
+    return access.empty() || is_valid_access(access);
+}
+
 
 // ---------------------------------------------------------------------------
 // User store
@@ -280,6 +283,17 @@ const std::vector<std::string>* UserRecord::access_to(std::string_view app_id) c
     if (i == apps.end())
         i = apps.find(g_all_apps);
     return i == apps.end() ? nullptr : &i->second;
+}
+
+
+std::size_t token_issuer::realm_grants_size(const UserRecord& user)
+{
+    std::size_t size = 0;
+    for (auto& [app_id, grants] : user.realms) {
+        for (auto& [partition, access] : grants)
+            size += partition.size() + 100;
+    }
+    return size;
 }
 
 
@@ -298,16 +312,18 @@ UserStore UserStore::load(const std::string& file)
     nlohmann::json doc;
     try {
         in >> doc;
-        if (!doc.is_object() || doc.value("version", 0) != 1 || !doc.contains("users") || !doc["users"].is_object())
+        // Version 1 is version 2 without grants of particular Realms
+        const int version = doc.is_object() ? doc.value("version", 0) : 0;
+        if ((version != 1 && version != 2) || !doc.contains("users") || !doc["users"].is_object())
             throw InvalidInput("Unsupported user file format");
         for (auto& [name, entry] : doc["users"].items()) {
             if (!is_valid_username(name))
-                throw InvalidInput("Invalid username in user file");
+                throw InvalidInput("Invalid username in user file: " + name);
             // Unknown fields are refused rather than ignored, so that a mistyped one is noticed
             if (!entry.is_object())
                 throw InvalidInput("Invalid entry in user file");
             for (auto& field : entry.items()) {
-                if (field.key() != "password" && field.key() != "apps")
+                if (field.key() != "password" && field.key() != "apps" && (field.key() != "realms" || version < 2))
                     throw InvalidInput("Unknown field '" + field.key() + "' in user file");
             }
             UserRecord rec;
@@ -322,6 +338,19 @@ UserStore UserStore::load(const std::string& file)
                     throw InvalidInput("Invalid entry in user file");
                 rec.apps.emplace(app_id, std::move(list));
             }
+            const auto realms = entry.value("realms", nlohmann::json::object());
+            for (auto& [app_id, grants] : realms.items()) {
+                if ((app_id != g_all_apps && !is_valid_app_id(app_id)) || !grants.is_object())
+                    throw InvalidInput("Invalid entry in user file");
+                for (auto& [partition, access] : grants.items()) {
+                    auto list = access.get<std::vector<std::string>>();
+                    if (!SyncConfig::is_valid_partition(partition) || !is_valid_realm_access(list))
+                        throw InvalidInput("Invalid entry in user file");
+                    rec.realms[app_id].emplace(partition, std::move(list));
+                }
+            }
+            if (realm_grants_size(rec) > g_max_realm_grants_size)
+                throw InvalidInput("Too many Realms granted to user " + name + " in user file");
             store.m_users.emplace(name, std::move(rec));
         }
         const auto apps = doc.value("apps", nlohmann::json::object());
@@ -346,9 +375,20 @@ void UserStore::save(const std::string& file) const
         nlohmann::json apps = nlohmann::json::object();
         for (auto& [app_id, access] : rec.apps)
             apps[app_id] = access;
-        users[name] = {{"password", rec.password_hash}, {"apps", std::move(apps)}};
+        nlohmann::json entry = {{"password", rec.password_hash}, {"apps", std::move(apps)}};
+        if (!rec.realms.empty()) {
+            nlohmann::json realms = nlohmann::json::object();
+            for (auto& [app_id, grants] : rec.realms) {
+                nlohmann::json partitions = nlohmann::json::object();
+                for (auto& [partition, access] : grants)
+                    partitions[partition] = access;
+                realms[app_id] = std::move(partitions);
+            }
+            entry["realms"] = std::move(realms);
+        }
+        users[name] = std::move(entry);
     }
-    nlohmann::json doc = {{"version", 1}, {"users", std::move(users)}};
+    nlohmann::json doc = {{"version", 2}, {"users", std::move(users)}};
     if (!m_app_paths.empty()) {
         nlohmann::json apps = nlohmann::json::object();
         for (auto& [app_id, path] : m_app_paths)
@@ -362,7 +402,8 @@ void UserStore::save(const std::string& file) const
 void UserStore::set_password(std::string_view name, std::string_view password, const ScryptParams& params)
 {
     if (!is_valid_username(name))
-        throw InvalidInput("Invalid username (use 1-64 characters from A-Z a-z 0-9 . _ -)");
+        throw InvalidInput("Invalid username (use 1-64 characters from A-Z a-z 0-9 . _ -, not starting with "
+                           "'.' and not ending with '.realm')");
     if (!is_acceptable_new_password(password))
         throw InvalidInput("Password must be between 8 and 1024 bytes");
 
@@ -380,8 +421,7 @@ void UserStore::grant(std::string_view name, std::string_view app_id, std::vecto
     if (i == m_users.end())
         throw InvalidInput("No such user");
     if (app_id != g_all_apps && !is_valid_app_id(app_id))
-        throw InvalidInput("Invalid app id (use 1-64 characters from A-Z a-z 0-9 . _ -, not starting with '.' "
-                           "and not ending with '.realm')");
+        throw InvalidInput(g_invalid_app_id);
     if (!is_valid_access(access))
         throw InvalidInput("Access must be 'download', 'upload', or both");
     i->second.apps.insert_or_assign(std::string(app_id), std::move(access));
@@ -401,11 +441,85 @@ bool UserStore::revoke(std::string_view name, std::string_view app_id)
 }
 
 
+void UserStore::grant_realm(std::string_view name, std::string_view app_id, std::string_view partition,
+                            std::vector<std::string> access)
+{
+    auto i = m_users.find(name);
+    if (i == m_users.end())
+        throw InvalidInput("No such user");
+    if (app_id != g_all_apps && !is_valid_app_id(app_id))
+        throw InvalidInput(g_invalid_app_id);
+    if (!SyncConfig::is_valid_partition(partition))
+        throw InvalidInput("Invalid partition (use one or more segments separated by '/', of characters from "
+                           "A-Z a-z 0-9 . _ -, not starting with '.' and not ending with '.realm'; at most 128 "
+                           "characters in all)");
+    if (!is_valid_realm_access(access))
+        throw InvalidInput("Access must be 'download', 'upload', both, or none");
+    // A copy, so that a refused grant changes nothing
+    UserRecord user = i->second;
+    user.realms[std::string(app_id)].insert_or_assign(std::string(partition), std::move(access));
+    if (realm_grants_size(user) > g_max_realm_grants_size)
+        throw InvalidInput("Too many Realms granted to the user: their access tokens would be too large for the "
+                           "sync server");
+    i->second = std::move(user);
+}
+
+
+bool UserStore::revoke_realm(std::string_view name, std::string_view app_id, std::string_view partition)
+{
+    auto i = m_users.find(name);
+    if (i == m_users.end())
+        throw InvalidInput("No such user");
+    auto j = i->second.realms.find(app_id);
+    if (j == i->second.realms.end())
+        return false;
+    auto k = j->second.find(partition);
+    if (k == j->second.end())
+        return false;
+    j->second.erase(k);
+    if (j->second.empty())
+        i->second.realms.erase(j);
+    return true;
+}
+
+
+std::optional<TokenScope> UserStore::scope_for(std::string_view name, std::string_view app_id) const
+{
+    const UserRecord* user = find(name);
+    if (!user)
+        return std::nullopt;
+    TokenScope scope;
+    scope.path = app_path(app_id);
+    bool may_use_app = false;
+    if (const std::vector<std::string>* access = user->access_to(app_id)) {
+        scope.access = *access;
+        may_use_app = true;
+        // The user's private Realm, and no one else's
+        std::string private_realms = scope.path + "/" + std::string(g_private_realms);
+        scope.realms.insert_or_assign(private_realms + "/" + std::string(name), *access);
+        scope.realms.insert_or_assign(std::move(private_realms), std::vector<std::string>{});
+    }
+    // The app's own grants take precedence over those for every app
+    for (std::string_view key : {g_all_apps, app_id}) {
+        auto i = user->realms.find(key);
+        if (i == user->realms.end())
+            continue;
+        for (auto& [partition, access] : i->second) {
+            scope.realms.insert_or_assign(scope.path + "/" + partition, access);
+            if (!access.empty())
+                may_use_app = true;
+        }
+    }
+    if (!may_use_app)
+        return std::nullopt;
+    return scope;
+}
+
+
 void UserStore::map_app(std::string_view app_id, std::string_view path)
 {
     if (!is_valid_app_id(app_id))
-        throw InvalidInput("Invalid app id (use 1-64 characters from A-Z a-z 0-9 . _ -, not starting with '.' "
-                           "and not ending with '.realm')");
+        throw InvalidInput(g_invalid_app_id);
     if (!is_valid_app_path(path))
         throw InvalidInput("Invalid app path: use '/' and 1-64 characters from A-Z a-z 0-9 . _ -, e.g. /notes "
                            "(the app's Realms are below it)");
@@ -483,17 +597,20 @@ std::string random_id()
 
 
 std::string token_issuer::issue_token(const PKey& private_key, std::string_view username, std::string_view app_id,
-                                      std::string_view app_path, const std::vector<std::string>& access,
-                                      std::chrono::system_clock::time_point now, std::chrono::seconds ttl)
+                                      const TokenScope& scope, std::chrono::system_clock::time_point now,
+                                      std::chrono::seconds ttl)
 {
     auto iat = to_seconds(now);
-    nlohmann::json claims = {{"token_use", "access"},
-                             {"sub", std::string(username)},
-                             {"app_id", std::string(app_id)},
-                             {"path", std::string(app_path)},
-                             {"access", access},
-                             {"iat", iat},
+    nlohmann::json claims = {{"token_use", "access"},         {"sub", std::string(username)},
+                             {"app_id", std::string(app_id)}, {"path", scope.path},
+                             {"access", scope.access},        {"iat", iat},
                              {"exp", iat + ttl.count()}};
+    if (!scope.realms.empty()) {
+        nlohmann::json realms = nlohmann::json::object();
+        for (auto& [path, access] : scope.realms)
+            realms[path] = access;
+        claims["realms"] = std::move(realms);
+    }
     return sign_jwt(private_key, claims); // Throws
 }
 
@@ -1035,14 +1152,13 @@ TokenService::Impl::login(const std::string& username, const std::string& passwo
     }
 
     m_failures.erase(username);
-    const std::vector<std::string>* access = user->access_to(app_id);
-    if (!access) {
-        m_logger->info("Login refused: the user has not been granted app '%1'", app_id);
+    std::optional<TokenScope> scope = m_users.scope_for(username, app_id);
+    if (!scope) {
+        m_logger->info("Login refused: the user has been granted neither app '%1' nor any of its Realms", app_id);
         return LoginRefused::app_not_granted;
     }
     Tokens tokens;
-    tokens.access_token = issue_token(m_key, username, app_id, m_users.app_path(app_id), *access, now,
-                                      m_config.token_ttl); // Throws
+    tokens.access_token = issue_token(m_key, username, app_id, *scope, now, m_config.token_ttl); // Throws
     tokens.refresh_token =
         issue_refresh_token(m_key, username, app_id, *user, now, m_config.refresh_token_ttl); // Throws
     m_logger->info("Tokens issued for app '%1'", app_id);
@@ -1155,15 +1271,15 @@ void TokenService::Impl::handle_refresh(Connection& conn, const HTTPRequest& req
                      nlohmann::json{{"error", "invalid_token"}, {"error_code", "InvalidSession"}});
         return;
     }
-    const std::vector<std::string>* access = user->access_to(claims->app_id);
-    if (!access) {
-        m_logger->info("Refresh refused: the user is no longer granted app '%1'", claims->app_id);
+    std::optional<TokenScope> scope = m_users.scope_for(claims->username, claims->app_id);
+    if (!scope) {
+        m_logger->info("Refresh refused: the user is no longer granted app '%1' or any of its Realms",
+                       claims->app_id);
         respond_app_not_granted(conn);
         return;
     }
     std::string access_token =
-        issue_token(m_key, claims->username, claims->app_id, m_users.app_path(claims->app_id), *access, now,
-                    m_config.token_ttl); // Throws
+        issue_token(m_key, claims->username, claims->app_id, *scope, now, m_config.token_ttl); // Throws
     m_logger->info("Token refreshed for app '%1'", claims->app_id);
     conn.respond(HTTPStatus::Ok, nlohmann::json{{"access_token", std::move(access_token)},
                                                 {"token_type", "Bearer"},

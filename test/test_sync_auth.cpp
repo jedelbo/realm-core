@@ -3,6 +3,7 @@
 #include <condition_variable>
 
 #include <realm/binary_data.hpp>
+#include <realm/util/base64.hpp>
 #include <realm/sync/noinst/server/crypto_server.hpp>
 #include <realm/sync/client.hpp>
 #include <realm/sync/noinst/server/access_token.hpp>
@@ -94,6 +95,106 @@ TEST(Sync_Auth_TokenPathCoversTheRealmsBelowIt)
     // A token without a path is good for every Realm
     token.path = util::none;
     CHECK(ctrl.can(token, Privilege::Download, "/diary/default"));
+}
+
+
+// The `realms` claim gives the access in particular Realms and the Realms
+// below them, taking precedence over `access`: the rule of the longest path
+// that is the Realm's own or a parent of it applies.
+TEST(Sync_Auth_TokenRealmRules)
+{
+    AccessControl ctrl(util::none);
+    const std::uint_least32_t read_write = Privilege::Download | Privilege::Upload;
+    const std::uint_least32_t read = 0 | Privilege::Download;
+    AccessToken token;
+    token.path = RealmFileIdent("/notes");
+    token.access = read_write;
+    token.realms = {{"/notes/users", 0}, {"/notes/users/alice", read_write}, {"/notes/teams/red", read}};
+
+    // A Realm without a rule of its own or of a parent has the token's access
+    CHECK(ctrl.can(token, read_write, "/notes/default"));
+    CHECK(ctrl.can(token, read_write, "/notes/teams/blue"));
+    CHECK(ctrl.can(token, read_write, "/notes/users2"));
+    // The longest of the matching rules applies, and no access refuses the Realm
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes/users"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes/users/bob"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes/users/bob/drafts"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes/users/alice2"));
+    CHECK(ctrl.can(token, read_write, "/notes/users/alice"));
+    CHECK(ctrl.can(token, read_write, "/notes/users/alice/drafts"));
+    // A rule may give less than the token's access
+    CHECK(ctrl.can(token, Privilege::Download, "/notes/teams/red"));
+    CHECK_NOT(ctrl.can(token, Privilege::Upload, "/notes/teams/red"));
+    CHECK_NOT(ctrl.can(token, Privilege::Upload, "/notes/teams/red/drafts"));
+    // or more
+    token.access = read;
+    CHECK(ctrl.can(token, Privilege::Upload, "/notes/users/alice"));
+    CHECK_NOT(ctrl.can(token, Privilege::Upload, "/notes/default"));
+    // A token without access in the app's Realms gives access by its rules only
+    token.access = 0;
+    CHECK(ctrl.can(token, Privilege::Download, "/notes/teams/red"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes/default"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes"));
+
+    // Rules do not reach beyond the token's path, but one for the path itself applies
+    token.access = read_write;
+    token.realms = {{"/", read_write}, {"/diary", read_write}, {"/notes", 0}};
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/diary"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/diary/default"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes/default"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes"));
+
+    // Without a path, the rules apply to every Realm
+    token.path = util::none;
+    token.realms = {{"/diary", read}};
+    CHECK(ctrl.can(token, read_write, "/notes/default"));
+    CHECK(ctrl.can(token, Privilege::Download, "/diary/default"));
+    CHECK_NOT(ctrl.can(token, Privilege::Upload, "/diary/default"));
+}
+
+
+TEST(Sync_Auth_TokenRealmsClaimIsParsed)
+{
+    // Without a verifier, a token in the old format is just the Base64 of its claims
+    auto parse = [](const std::string& claims, AccessToken& token) {
+        std::string encoded(util::base64_encoded_size(claims.size()), '\0');
+        encoded.resize(util::base64_encode({claims.data(), claims.size()}, {encoded.data(), encoded.size()}));
+        AccessToken::ParseError error = AccessToken::ParseError::none;
+        return AccessToken::parse(encoded, token, error, nullptr);
+    };
+    const std::uint_least32_t read_write = Privilege::Download | Privilege::Upload;
+
+    {
+        AccessToken token;
+        CHECK(parse(R"({"path": "/notes", "access": ["download", "upload"],
+                        "realms": {"/notes/users": [], "\/notes\/users\/alice": ["download", "upload"],
+                                   "/notes/teams/red": ["download", "other"]},
+                        "later": {"nested": [1, {"a": []}]}, "sub": "alice"})",
+                    token));
+        CHECK(token.path == util::Optional<RealmFileIdent>("/notes"));
+        CHECK_EQUAL(token.access, read_write);
+        CHECK_EQUAL(token.identity, "alice");
+        CHECK_EQUAL(token.realms.size(), 3);
+        CHECK((token.realms == decltype(token.realms){{"/notes/users", 0},
+                                                      {"/notes/users/alice", read_write},
+                                                      {"/notes/teams/red", 0 | Privilege::Download}}));
+    }
+    {
+        // An empty claim, and none
+        AccessToken token;
+        CHECK(parse(R"({"path": "/notes", "access": [], "realms": {}})", token));
+        CHECK(token.realms.empty());
+        CHECK_EQUAL(token.access, 0);
+        CHECK(parse(R"({"path": "/notes"})", token));
+        CHECK(token.realms.empty());
+    }
+    // A malformed claim makes the token unusable
+    for (const char* claims :
+         {R"({"realms": []})", R"({"realms": {"/notes": "download"}})", R"({"realms": {"/notes": [["download"]]}})",
+          R"({"realms": {"/notes": {}}})", R"({"realms": "/notes"})"}) {
+        AccessToken token;
+        CHECK_NOT(parse(claims, token));
+    }
 }
 
 #endif // !REALM_MOBILE

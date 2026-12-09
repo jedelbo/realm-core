@@ -27,6 +27,13 @@
 ///   "/<app id>/default". A user may only log in to the apps they have been
 ///   granted, and their tokens are only valid for that app's Realms. A user
 ///   granted all apps (an admin) may log in to any app.
+/// - Each user granted an app has a private Realm in it, the partition
+///   "users/<username>", with the access granted in the app. The other users
+///   of the app may not use it, nor any other Realm below "users".
+/// - Particular Realms of an app may also be granted on their own, with an
+///   access that takes precedence over the app's, or none, which refuses the
+///   Realm. A user granted only some Realms of an app may log in to it, and
+///   use those Realms only.
 /// - Tokens are RS256 JWTs signed with an RSA private key. The sync server is
 ///   given the matching public key.
 /// - Access tokens are short-lived. Refresh tokens are long-lived and can only
@@ -45,13 +52,14 @@
 /// Errors are {"error": "..."}. A 401 or 403 also has "error_code", one of
 /// Realm's ErrorCodes names, which App reports: InvalidPassword (401) for a
 /// failed login, InvalidSession (401) for a refresh token that is not
-/// accepted, and UserAppDomainMismatch (403) when the user has not been
-/// granted the app, at login or at refresh.
+/// accepted, and UserAppDomainMismatch (403) when the user has been granted
+/// neither the app nor any of its Realms, at login or at refresh.
 ///
 /// A refresh token is for the app it was issued for. It stops working when it
 /// expires, when it is revoked, when its user is removed, or when its user's
-/// password is changed. Taking away the user's grant for the app makes it
-/// fail with 403.
+/// password is changed. Taking away the user's grants for the app and its
+/// Realms makes it fail with 403. Changes to the grants apply to the access
+/// tokens issued after them.
 namespace realm::sync::token_issuer {
 
 struct InvalidInput : std::invalid_argument {
@@ -83,26 +91,65 @@ bool verify_password(std::string_view password, std::string_view encoded_hash);
 /// "/<app id>", and a path it is mapped to is a single segment too: the
 /// Realms below an app's path are its partitions, so an app mapped below
 /// another app's path would have its Realms among the other app's.
-bool is_valid_username(std::string_view);              // 1-64 chars of [A-Za-z0-9._-]
-bool is_valid_app_id(std::string_view);                // 1-64 chars, a valid path segment
-bool is_valid_app_path(std::string_view);              // "/" and a segment like an app id
-bool is_acceptable_new_password(std::string_view);     // 8-1024 bytes
-bool is_valid_access(const std::vector<std::string>&); // non-empty subset of {"download", "upload"}
+/// Usernames are path segments too, as a user's private Realm is the
+/// partition "users/<username>".
+bool is_valid_username(std::string_view);                    // 1-64 chars, a valid path segment
+bool is_valid_app_id(std::string_view);                      // 1-64 chars, a valid path segment
+bool is_valid_app_path(std::string_view);                    // "/" and a segment like an app id
+bool is_acceptable_new_password(std::string_view);           // 8-1024 bytes
+bool is_valid_access(const std::vector<std::string>&);       // non-empty subset of {"download", "upload"}
+bool is_valid_realm_access(const std::vector<std::string>&); // the same, or empty (the Realm is refused)
 
 /// The key under which a grant for all apps is stored. A user with such a
 /// grant is an admin, and may log in to any app.
 constexpr std::string_view g_all_apps = "*";
 
+/// The partition below which the private Realms of an app's users are, one
+/// per user: "users/<username>".
+constexpr std::string_view g_private_realms = "users";
+
+/// Every Realm granted on its own adds a rule to the user's access tokens,
+/// and a client sends its token to the sync server in the first line of an
+/// HTTP request, which is at most 8 KiB. So a user's Realm grants are limited
+/// to this many bytes, counting the partition of each and 100 bytes for the
+/// rest of its rule (see realm_grants_size()). That is about 30 Realms with
+/// short partitions, such as "teams/red".
+constexpr std::size_t g_max_realm_grants_size = 4096;
+
 /// What the service knows about a user. This is all that is stored.
 struct UserRecord {
+    using Grants = std::map<std::string, std::vector<std::string>, std::less<>>;
+
     std::string password_hash;
     // The apps the user may log in to, each with the access granted in it
     // ("download" and/or "upload"). A grant under g_all_apps applies to every
     // app that has no grant of its own.
-    std::map<std::string, std::vector<std::string>, std::less<>> apps;
+    Grants apps;
+    // Realms granted on their own, by app id (or g_all_apps, for every app)
+    // and partition, each with the access granted in it, which may be none.
+    std::map<std::string, Grants, std::less<>> realms;
 
-    /// The access the user has in `app_id`, or nullptr if they may not use it.
+    /// The access the user has in `app_id` as a whole, or nullptr if they
+    /// have not been granted it (but maybe some of its Realms).
     const std::vector<std::string>* access_to(std::string_view app_id) const;
+};
+
+/// The size that the Realm grants of `user` count against
+/// g_max_realm_grants_size.
+std::size_t realm_grants_size(const UserRecord& user);
+
+/// The Realms an access token is good for, and the access it gives in them:
+/// its `path`, `access` and `realms` claims.
+struct TokenScope {
+    /// The path of the app's Realms. The token is good for the Realms below
+    /// it only.
+    std::string path;
+    /// The access in the app's Realms. Empty if the user has only been
+    /// granted some of them.
+    std::vector<std::string> access;
+    /// The access in particular Realms and the Realms below them, by path,
+    /// which takes precedence over `access`. Empty access refuses the Realm.
+    UserRecord::Grants realms;
 };
 
 /// The set of users that may obtain tokens, persisted as a JSON file.
@@ -131,7 +178,31 @@ public:
 
     /// Takes away the user's grant for `app_id` (or for all apps). Returns
     /// false if they had none. Throws InvalidInput if there is no such user.
+    /// Their grants of particular Realms of the app stay.
     bool revoke(std::string_view name, std::string_view app_id);
+
+    /// Grants the user `access` in the Realm `partition` of `app_id` (or of
+    /// every app, if `app_id` is g_all_apps) and the Realms below it,
+    /// replacing an earlier grant for it. `access` may be empty, which
+    /// refuses the Realm even to a user granted the app. Throws InvalidInput
+    /// if there is no such user, any argument is invalid, or the user's
+    /// Realm grants would exceed g_max_realm_grants_size.
+    void grant_realm(std::string_view name, std::string_view app_id, std::string_view partition,
+                     std::vector<std::string> access);
+
+    /// Takes away the user's grant for the Realm `partition` of `app_id` (or
+    /// of every app). Returns false if they had none. Throws InvalidInput if
+    /// there is no such user.
+    bool revoke_realm(std::string_view name, std::string_view app_id, std::string_view partition);
+
+    /// What a token of the user's for `app_id` is good for, or nullopt if
+    /// the user may not log in to the app: they have been granted neither the
+    /// app nor any of its Realms. A user granted the app gets their private
+    /// Realm, "<app path>/users/<name>", with the access they have in the
+    /// app, and the other Realms below "<app path>/users" are refused. The
+    /// user's grants of particular Realms come after, those of the app taking
+    /// precedence over those for every app.
+    std::optional<TokenScope> scope_for(std::string_view name, std::string_view app_id) const;
 
     const UserRecord* find(std::string_view name) const;
 
@@ -163,12 +234,11 @@ private:
 };
 
 /// Creates an RS256 access token for `username` in `app_id`, with the claims
-/// `token_use` ("access"), `sub`, `app_id`, `path` (`app_path`: the sync
-/// server accepts the token for the Realms below it), `access`, `iat` and
-/// `exp`.
+/// `token_use` ("access"), `sub`, `app_id`, `path` (the sync server accepts
+/// the token for the Realms below it), `access`, `realms` (if there are any
+/// rules), `iat` and `exp`, the claims of `scope` being those of a TokenScope.
 std::string issue_token(const PKey& private_key, std::string_view username, std::string_view app_id,
-                        std::string_view app_path, const std::vector<std::string>& access,
-                        std::chrono::system_clock::time_point now, std::chrono::seconds ttl);
+                        const TokenScope& scope, std::chrono::system_clock::time_point now, std::chrono::seconds ttl);
 
 /// Identifies the password a refresh token was issued under, without
 /// revealing anything about it. Changes whenever the password is set, even to

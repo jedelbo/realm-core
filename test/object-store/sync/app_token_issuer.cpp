@@ -509,6 +509,50 @@ TEST_CASE("App with realm-token-issuer: sync through a server that verifies toke
         diary->sync_manager()->tear_down_for_testing();
     }
 
+    SECTION("a user's private Realm, users/<user id>, is theirs alone") {
+        auto alices_file = make_file(alice, errors, "users/" + alice->user_id());
+        auto alices = Realm::get_shared_realm(alices_file);
+        add_note(*alices, 1, "alice's");
+        REQUIRE(!wait_for_upload(*alices));
+        CHECK(errors->get().empty());
+
+        auto bob = log_in_ok(*app, "bob", "battery staple");
+        auto bobs_errors = std::make_shared<ErrorCollector>();
+        auto bobs_file = make_file(bob, bobs_errors, "users/" + alice->user_id());
+        auto bobs = Realm::get_shared_realm(bobs_file);
+        timed_sleeping_wait_for([&] {
+            return !bobs_errors->get().empty();
+        });
+        CHECK(bobs_errors->get()[0].status == ErrorCodes::SyncPermissionDenied);
+        bobs->close();
+    }
+
+    SECTION("a user granted only a Realm of an app may log in to it, and use that Realm only") {
+        auto reds_file = make_file(alice, errors, "teams/red");
+        auto reds = Realm::get_shared_realm(reds_file);
+        add_note(*reds, 1, "in red");
+        REQUIRE(!wait_for_upload(*reds));
+
+        issuer.change_users([](UserStore& users) {
+            users.set_password("carol", "carol's password", g_fast);
+            users.grant_realm("carol", "notes", "teams/red", {"download"});
+        });
+        auto carol = log_in_ok(*app, "carol", "carol's password");
+        auto carols_red_file = make_file(carol, errors, "teams/red");
+        auto carols_red = Realm::get_shared_realm(carols_red_file);
+        CHECK(downloaded_notes(*carols_red) == std::vector<std::string>{"in red"});
+        CHECK(errors->get().empty());
+
+        auto carols_errors = std::make_shared<ErrorCollector>();
+        auto carols_default_file = make_file(carol, carols_errors);
+        auto carols_default = Realm::get_shared_realm(carols_default_file);
+        timed_sleeping_wait_for([&] {
+            return !carols_errors->get().empty();
+        });
+        CHECK(carols_errors->get()[0].status == ErrorCodes::SyncPermissionDenied);
+        carols_default->close();
+    }
+
     SECTION("an app's Realms are where the issuer has mapped the app to") {
         auto alices_file = make_file(alice, errors);
         auto alices = Realm::get_shared_realm(alices_file);

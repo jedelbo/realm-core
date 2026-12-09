@@ -6,8 +6,9 @@
 //
 // It logs in with App, which asks the issuer for the sync server's URL
 // (GET /location) and keeps the access token fresh with the refresh token.
-// The issuer lets the user in if they have been granted the app, and the
-// client syncs one of the app's Realms: the partition given, or "default".
+// The issuer lets the user in if they have been granted the app or some of
+// its Realms, and the client syncs one of the app's Realms: the partition
+// given, or "default". The user's private Realm is users/<username>.
 //
 // The Realm has a single class, Note. Every run downloads the server's
 // state, optionally adds a note, uploads it, and prints all notes. With
@@ -69,13 +70,14 @@ const char g_usage[] =
     "  --issuer URL                  Token issuer, e.g. https://auth.example.com or http://127.0.0.1:8080.\n"
     "                                It tells the client where the sync server is.\n"
     "  --app ID                      App id. The client syncs one of the app's Realms (see\n"
-    "                                --partition), if the user has been granted the app.\n"
+    "                                --partition), if the user has been granted it.\n"
     "  --user NAME                   Username at the token issuer.\n"
     "  --file FILE                   Local Realm file (created if missing).\n"
     "\n"
     "Realm:\n"
     "  --partition NAME              Which of the app's Realms to sync, e.g. teams/red (default\n"
-    "                                \"default\"). The user may sync every partition of the app.\n"
+    "                                \"default\"). users/NAME is the user's private Realm, which\n"
+    "                                the app's other users may not sync.\n"
     "\n"
     "Actions (default: sync and list the notes):\n"
     "  --add TEXT                    Add a note before listing.\n"

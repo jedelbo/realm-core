@@ -2,6 +2,8 @@
 #define REALM_SYNC_ACCESS_TOKEN_HPP
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <string>
 #include <chrono>
 
@@ -56,6 +58,13 @@ struct AccessToken {
     std::int_fast64_t expires = 0;
 
     std::uint_least32_t access = 0; // bitfield, see sync::PrivilegeLevel
+
+    /// The `realms` claim: the access in particular Realms and the Realms
+    /// below them, which takes precedence over `access`. Each is a bitfield
+    /// like `access`, and 0 refuses the Realm. For a Realm, the rule of the
+    /// longest path that is the Realm's own or a parent of it applies, but
+    /// only rules at or below `path` (see AccessControl::can()).
+    std::map<RealmFileIdent, std::uint_least32_t, std::less<>> realms;
 
     /// The `token_use` claim, if present. realm-token-issuer sets it to
     /// "access" for access tokens and "refresh" for refresh tokens. Only
