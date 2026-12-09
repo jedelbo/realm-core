@@ -65,6 +65,37 @@ TEST(Sync_Auth_EmptySignatureIsRejected)
     }
 }
 
+
+// The token of an App's user names the App's path, and the App's partitions
+// are the Realms below it.
+TEST(Sync_Auth_TokenPathCoversTheRealmsBelowIt)
+{
+    AccessControl ctrl(util::none);
+    AccessToken token;
+    token.path = RealmFileIdent("/notes");
+    token.access = Privilege::Download | Privilege::Upload;
+
+    CHECK(ctrl.can(token, Privilege::Download, "/notes"));
+    CHECK(ctrl.can(token, Privilege::Upload, "/notes/default"));
+    CHECK(ctrl.can(token, Privilege::Download, "/notes/teams/red"));
+    CHECK(ctrl.can(token, Privilege::Download | Privilege::Upload, "/notes/default"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes2"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/notes2/default"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/note"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/diary/default"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, "/"));
+    CHECK_NOT(ctrl.can(token, Privilege::Download, ""));
+
+    // The token's access applies below its path too
+    token.access = std::uint_least32_t(Privilege::Download);
+    CHECK(ctrl.can(token, Privilege::Download, "/notes/default"));
+    CHECK_NOT(ctrl.can(token, Privilege::Upload, "/notes/default"));
+
+    // A token without a path is good for every Realm
+    token.path = util::none;
+    CHECK(ctrl.can(token, Privilege::Download, "/diary/default"));
+}
+
 #endif // !REALM_MOBILE
 
 } // unnamed namespace

@@ -202,17 +202,21 @@ TEST(TokenIssuer_Validation)
     CHECK_NOT(is_valid_username("alice\n"));
     CHECK_NOT(is_valid_username("al\"ice"));
 
-    CHECK(is_valid_realm_path("/a"));
-    CHECK(is_valid_realm_path("/users/alice.v2"));
-    CHECK_NOT(is_valid_realm_path(""));
-    CHECK_NOT(is_valid_realm_path("/"));
-    CHECK_NOT(is_valid_realm_path("users/alice"));
-    CHECK_NOT(is_valid_realm_path("/users//alice"));
-    CHECK_NOT(is_valid_realm_path("/users/"));
-    CHECK_NOT(is_valid_realm_path("/users/../admin"));
-    CHECK_NOT(is_valid_realm_path("/a b"));
-    CHECK_NOT(is_valid_realm_path("/.hidden"));
-    CHECK_NOT(is_valid_realm_path("/notes.realm"));
+    CHECK(is_valid_app_path("/a"));
+    CHECK(is_valid_app_path("/shared.v2"));
+    CHECK(is_valid_app_path("/" + std::string(64, 'a')));
+    CHECK_NOT(is_valid_app_path("/" + std::string(65, 'a')));
+    CHECK_NOT(is_valid_app_path(""));
+    CHECK_NOT(is_valid_app_path("/"));
+    CHECK_NOT(is_valid_app_path("shared"));
+    // The Realms below an app's path are its partitions, so an app's path is
+    // never below another app's
+    CHECK_NOT(is_valid_app_path("/users/alice"));
+    CHECK_NOT(is_valid_app_path("/users/"));
+    CHECK_NOT(is_valid_app_path("/.."));
+    CHECK_NOT(is_valid_app_path("/a b"));
+    CHECK_NOT(is_valid_app_path("/.hidden"));
+    CHECK_NOT(is_valid_app_path("/notes.realm"));
 
     CHECK(is_valid_app_id("notes"));
     CHECK(is_valid_app_id("my-app.v2_1"));
@@ -254,8 +258,9 @@ TEST(TokenIssuer_UserStore)
     CHECK_THROW(store.revoke("carol", "notes"), InvalidInput);
     CHECK_THROW(store.map_app("my app", "/x"), InvalidInput);
     CHECK_THROW(store.map_app("notes", "/../x"), InvalidInput);
+    CHECK_THROW(store.map_app("diary", "/notes/diary"), InvalidInput); // a partition of notes
     store.grant("alice", "diary", {"download"});
-    store.map_app("diary", "/shared/diary");
+    store.map_app("diary", "/shared");
     store.save(file);
 
     // Only hashes are stored
@@ -276,8 +281,8 @@ TEST(TokenIssuer_UserStore)
     CHECK(alice && alice->access_to("notes") && *alice->access_to("notes") == g_read_write);
     CHECK(alice && alice->access_to("diary") && *alice->access_to("diary") == std::vector<std::string>{"download"});
     CHECK(alice && !alice->access_to("other"));
-    CHECK_EQUAL(loaded.realm_path("notes"), "/notes");
-    CHECK_EQUAL(loaded.realm_path("diary"), "/shared/diary");
+    CHECK_EQUAL(loaded.app_path("notes"), "/notes");
+    CHECK_EQUAL(loaded.app_path("diary"), "/shared");
 
     // A grant for all apps applies where there is no grant of the app's own
     loaded.grant("bob", g_all_apps, g_read_write);
@@ -296,7 +301,7 @@ TEST(TokenIssuer_UserStore)
     CHECK_NOT(alice->access_to("diary"));
     CHECK(loaded.unmap_app("diary"));
     CHECK_NOT(loaded.unmap_app("diary"));
-    CHECK_EQUAL(loaded.realm_path("diary"), "/diary");
+    CHECK_EQUAL(loaded.app_path("diary"), "/diary");
 
     CHECK(loaded.remove_user("bob"));
     CHECK_NOT(loaded.remove_user("bob"));
@@ -315,6 +320,7 @@ TEST(TokenIssuer_UserStore)
     for (const char* content :
          {"not json", "{\"version\": 2, \"users\": {}}", "{\"version\": 1, \"users\": {\"x y\": {}}}",
           "{\"version\": 1, \"users\": {}, \"apps\": {\"notes\": {\"path\": \"x\"}}}",
+          "{\"version\": 1, \"users\": {}, \"apps\": {\"notes\": {\"path\": \"/a/b\"}}}",
           "{\"version\": 1, \"users\": {\"alice\": {\"password\": \"x\", \"apps\": "
           "{\"my app\": [\"download\"]}}}}"}) {
         {
@@ -409,12 +415,12 @@ TEST(TokenIssuer_Service)
 
 
 // Users log in to the apps they have been granted, and get tokens for the
-// app's Realm.
+// app's Realms.
 TEST(TokenIssuer_Apps)
 {
     UserStore store = make_store();
     store.grant("alice", "diary", {"download"});
-    store.map_app("diary", "/shared/diary");
+    store.map_app("diary", "/shared");
     TestTokenService service(std::move(store), make_config(test_context));
     auto port = service.port();
 
@@ -426,11 +432,11 @@ TEST(TokenIssuer_Apps)
     };
     const auto read_write = std::uint_least32_t(Privilege::Download) | std::uint_least32_t(Privilege::Upload);
 
-    // An app's Realm is at /<app id>, or where the app is mapped to
+    // An app's Realms are below /<app id>, or below where the app is mapped to
     auto notes = token_for("alice", "correct horse", "notes");
     CHECK(notes && notes->path == std::optional<std::string>("/notes") && notes->access == read_write);
     auto diary = token_for("alice", "correct horse", "diary");
-    CHECK(diary && diary->path == std::optional<std::string>("/shared/diary") &&
+    CHECK(diary && diary->path == std::optional<std::string>("/shared") &&
           diary->access == std::uint_least32_t(Privilege::Download));
 
     // An app that has not been granted is refused with its own error, which
@@ -443,11 +449,11 @@ TEST(TokenIssuer_Apps)
     CHECK_EQUAL(login(port, "mallory", "wrong", "diary").status, 401);
 
     // A user granted all apps may log in to any app, and gets a token for its
-    // Realm only
+    // Realms only
     auto any = token_for("root", "root password", "anything");
     CHECK(any && any->path == std::optional<std::string>("/anything") && any->access == read_write);
     auto mapped = token_for("root", "root password", "diary");
-    CHECK(mapped && mapped->path == std::optional<std::string>("/shared/diary"));
+    CHECK(mapped && mapped->path == std::optional<std::string>("/shared"));
 }
 
 
@@ -725,14 +731,14 @@ TEST(TokenIssuer_ReloadsUsers)
     store.save(file);
     CHECK_EQUAL(login(port, "carol", "carol's password").status, 200);
 
-    // A refresh gives a token for the app's Realm where it is now
-    store.map_app("notes", "/shared/notes");
+    // A refresh gives a token for the app's Realms where they are now
+    store.map_app("notes", "/shared");
     store.save(file);
     {
         Response r = session_request(port, "POST", alice);
         CHECK_EQUAL(r.status, 200);
         auto parsed = verify(nlohmann::json::parse(r.body)["access_token"].get<std::string>());
-        CHECK(parsed && parsed->path == std::optional<std::string>("/shared/notes"));
+        CHECK(parsed && parsed->path == std::optional<std::string>("/shared"));
     }
 
     // Taking away the app makes the refresh fail with UserAppDomainMismatch,

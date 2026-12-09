@@ -7,14 +7,15 @@
 #   tools/run-sync-server.sh remove-user NAME
 #   tools/run-sync-server.sh grant NAME (--app ID | --all-apps) [--access download,upload]
 #   tools/run-sync-server.sh revoke NAME (--app ID | --all-apps)
-#   tools/run-sync-server.sh map-app ID --path /realm
+#   tools/run-sync-server.sh map-app ID --path /NAME
 #   tools/run-sync-server.sh unmap-app ID
 #   tools/run-sync-server.sh list-users
 #   tools/run-sync-server.sh list-apps
 #
 # A user logs in to an app (the app id of the client's App) and may do so if
-# the app has been granted to them. The app's Realm on the sync server is
-# /<app id>, unless map-app put it at another path.
+# the app has been granted to them. The app's Realms on the sync server are
+# below /<app id>, one per partition the clients choose (such as
+# /<app id>/default), unless map-app put them below another path.
 #
 # Everything lives in one data directory (default ./sync-server-data):
 #
@@ -55,15 +56,16 @@ Usage: $(basename "$0") [start] [options]
        $(basename "$0") remove-user NAME
        $(basename "$0") grant NAME (--app ID | --all-apps) [--access download,upload]
        $(basename "$0") revoke NAME (--app ID | --all-apps)
-       $(basename "$0") map-app ID --path /realm
+       $(basename "$0") map-app ID --path /NAME
        $(basename "$0") unmap-app ID
        $(basename "$0") list-users
        $(basename "$0") list-apps
 
 A user may log in to the apps granted to them. --all-apps grants every app
 (an admin). add-user on an existing user changes the password and keeps the
-grants. An app's Realm is /<app id> on the sync server, unless map-app put it
-at another path.
+grants. An app's Realms are below /<app id> on the sync server, one per
+partition the clients choose (such as /<app id>/default), unless map-app put
+them below another path.
 
 Options (all commands):
   --data DIR             Data directory (default ./sync-server-data, or \$REALM_SERVER_DATA).

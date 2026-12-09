@@ -230,8 +230,8 @@ struct SyncTestFile : TestFile {
         schema_mode = realm::SchemaMode::AdditiveExplicit;
     }
 
-    // Each of these syncs the Realm of the user's App (all users of a TestSyncManager have the same app id), so
-    // files of one test share the Realm on the server.
+    // Each of these syncs the default partition of the user's App (all users of a TestSyncManager have the same
+    // app id), so files of one test share the Realm on the server unless their sync_config->partition differs.
     explicit SyncTestFile(TestSyncManager&);
 #if REALM_APP_SERVICES
     explicit SyncTestFile(OfflineAppSession&);

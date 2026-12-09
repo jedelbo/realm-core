@@ -800,9 +800,9 @@ make_client_reset_config(const RealmConfig& base_config, const std::shared_ptr<S
     return config;
 }
 
-// The Realm of the user's App on the sync server. The token issuer gives its path in the "path" claim of the
-// access token; without one it is "/<app id>".
-static std::string server_realm_path(const SyncUser& user)
+// Where the sync server keeps the Realms of the user's App. The token issuer gives the path in the "path" claim of
+// the access token; without one it is "/<app id>".
+static std::string app_server_path(const SyncUser& user)
 {
     if (auto token = user.access_token(); !token.empty()) {
         try {
@@ -814,6 +814,12 @@ static std::string server_realm_path(const SyncUser& user)
         }
     }
     return "/" + user.app_id();
+}
+
+// The partition's Realm on the sync server: a token for the App is good for every Realm below the App's path
+static std::string server_realm_path(const SyncConfig& config)
+{
+    return app_server_path(*config.user) + "/" + config.partition;
 }
 
 void SyncSession::create_sync_session()
@@ -832,7 +838,7 @@ void SyncSession::create_sync_session()
     sync::Session::Config session_config;
     session_config.signed_user_token = sync_config.user->access_token();
     session_config.user_id = sync_config.user->user_id();
-    session_config.realm_identifier = server_realm_path(*sync_config.user);
+    session_config.realm_identifier = server_realm_path(sync_config);
     session_config.verify_servers_ssl_certificate = sync_config.client_validate_ssl;
     session_config.ssl_trust_certificate_path = sync_config.ssl_trust_certificate_path;
     session_config.ssl_verify_callback = sync_config.ssl_verify_callback;

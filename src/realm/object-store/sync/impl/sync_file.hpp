@@ -77,8 +77,9 @@ public:
     std::string realm_file_path(const std::string& user_id, const std::string& realm_file_name) const;
 
     // Get the default path for a Realm for the given configuration.
-    // The default value is `<basePath>/realm-sync/<appId>/<userId>/default.realm`: a user has one Realm per
-    // App. A custom file name replaces `default`.
+    // The default value is `<basePath>/realm-sync/<appId>/<userId>/<partition>.realm`, with the partition
+    // percent-encoded: the default partition's file is `default.realm`, and "teams/red" is in
+    // `teams%2Fred.realm`. A custom file name replaces the partition.
     // If the file cannot be created at this location, for example due to path length restrictions,
     // this function may pass back `<basePath>/realm-sync/<appId>/<hashedFileName>.realm`
     std::string path_for_realm(const SyncConfig& config,

@@ -28,7 +28,9 @@ struct AccessControl {
 
     //@{
     /// Check whether user has the requested permission for the given
-    /// Realm file using the particular access token.
+    /// Realm file using the particular access token. A token whose `path`
+    /// is "/notes" is good for "/notes" and every Realm below it, such as
+    /// "/notes/default" and "/notes/teams/red", but not for "/notes2".
     ///
     /// In the version accepting \a mask, it is a bitfield representing
     /// AND'ed values of the `Permission` enum, and it will return true if all

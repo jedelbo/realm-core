@@ -2,12 +2,12 @@
 // read or write a few objects in it.
 //
 //   realm-sync-client --issuer URL --app ID --user NAME
-//                     --file LOCAL.realm [--add TEXT] [--watch]
+//                     --file LOCAL.realm [--partition NAME] [--add TEXT] [--watch]
 //
 // It logs in with App, which asks the issuer for the sync server's URL
 // (GET /location) and keeps the access token fresh with the refresh token.
 // The issuer lets the user in if they have been granted the app, and the
-// client syncs the app's Realm.
+// client syncs one of the app's Realms: the partition given, or "default".
 //
 // The Realm has a single class, Note. Every run downloads the server's
 // state, optionally adds a note, uploads it, and prints all notes. With
@@ -66,10 +66,14 @@ const char g_usage[] =
     "Required:\n"
     "  --issuer URL                  Token issuer, e.g. https://auth.example.com or http://127.0.0.1:8080.\n"
     "                                It tells the client where the sync server is.\n"
-    "  --app ID                      App id. The client syncs the app's Realm, if the user has\n"
-    "                                been granted the app.\n"
+    "  --app ID                      App id. The client syncs one of the app's Realms (see\n"
+    "                                --partition), if the user has been granted the app.\n"
     "  --user NAME                   Username at the token issuer.\n"
     "  --file FILE                   Local Realm file (created if missing).\n"
+    "\n"
+    "Realm:\n"
+    "  --partition NAME              Which of the app's Realms to sync, e.g. teams/red (default\n"
+    "                                \"default\"). The user may sync every partition of the app.\n"
     "\n"
     "Actions (default: sync and list the notes):\n"
     "  --add TEXT                    Add a note before listing.\n"
@@ -370,6 +374,7 @@ int run(int argc, const char** argv)
     CliArgument user(parser, "user");
     CliArgument app_id(parser, "app");
     CliArgument file(parser, "file");
+    CliArgument partition(parser, "partition");
     CliArgument add(parser, "add");
     CliFlag watch(parser, "watch");
     CliFlag password_stdin(parser, "password-stdin");
@@ -430,6 +435,8 @@ int run(int argc, const char** argv)
     config.schema_version = 1;
     config.schema_mode = SchemaMode::AdditiveExplicit;
     config.sync_config = std::make_shared<SyncConfig>(sync_user);
+    if (partition)
+        config.sync_config->partition = std::string(partition.value());
     config.sync_config->stop_policy = SyncSessionStopPolicy::AfterChangesUploaded;
     config.sync_config->ssl_trust_certificate_path = trust_path;
 

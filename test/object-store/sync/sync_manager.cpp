@@ -64,9 +64,21 @@ TEST_CASE("App: path_for_realm API", "[sync][app][file]") {
         // Directory should not be created until we get the path
         REQUIRE_DIR_PATH_DOES_NOT_EXIST(base_path);
 
-        SECTION("one Realm per user and App") {
+        SECTION("the default partition") {
             SyncConfig config(user);
+            REQUIRE(config.partition == "default");
             REQUIRE(app->path_for_realm(config) == base_path / "default.realm");
+        }
+
+        SECTION("a partition names the file, percent-encoded") {
+            REQUIRE(app->path_for_realm(SyncConfig(user, "notes")) == base_path / "notes.realm");
+            REQUIRE(app->path_for_realm(SyncConfig(user, "teams/red")) == base_path / "teams%2Fred.realm");
+        }
+
+        SECTION("a custom file name replaces the partition") {
+            SyncConfig config(user, "teams/red");
+            REQUIRE(app->path_for_realm(config, util::make_optional<std::string>("custom")) ==
+                    base_path / "custom.realm");
         }
 
         SECTION("special characters in a custom file name are escaped") {
@@ -125,6 +137,41 @@ TEST_CASE("App: path_for_realm API", "[sync][app][file]") {
 
         // Should now exist after getting the path
         REQUIRE_DIR_PATH_EXISTS(base_path);
+    }
+}
+
+TEST_CASE("SyncConfig: partition", "[sync][app][file]") {
+    SECTION("is one or more path segments") {
+        for (std::string_view partition : {"default", "notes", "teams/red", "a.b_c-1", "x/y/z"})
+            CHECK(SyncConfig::is_valid_partition(partition));
+        CHECK(SyncConfig::is_valid_partition(std::string(128, 'a')));
+        CHECK_FALSE(SyncConfig::is_valid_partition(std::string(129, 'a')));
+        for (std::string_view partition :
+             {"", "/", "/notes", "notes/", "a//b", "..", "../other", "teams/../x", ".hidden", "a b", "\"quoted\"",
+              "x%2Fy", "notes.realm", "notes.realm.lock", "notes.realm.management", "a.realm/b"})
+            CHECK_FALSE(SyncConfig::is_valid_partition(partition));
+    }
+
+    OfflineAppSession oas;
+    SyncTestFile config(oas);
+
+    SECTION("an invalid one has no file") {
+        REQUIRE_EXCEPTION(oas.app()->path_for_realm(SyncConfig(oas.make_user(), "../other")), BadSyncPartitionValue,
+                          Catch::Matchers::ContainsSubstring("Invalid partition '../other'"));
+    }
+
+    SECTION("an invalid one is refused when the Realm is opened") {
+        config.sync_config->partition = "../other";
+        REQUIRE_EXCEPTION(Realm::get_shared_realm(config), BadSyncPartitionValue,
+                          Catch::Matchers::ContainsSubstring("Invalid partition '../other'"));
+    }
+
+    SECTION("a file that is open can't be opened with another one") {
+        auto realm = Realm::get_shared_realm(config);
+        config.sync_config = std::make_shared<SyncConfig>(*config.sync_config);
+        config.sync_config->partition = "other";
+        REQUIRE_EXCEPTION(Realm::get_shared_realm(config), MismatchedConfig,
+                          Catch::Matchers::Matches("Realm at path '.*' already opened with a different partition."));
     }
 }
 

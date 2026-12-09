@@ -131,6 +131,7 @@ void RealmCoordinator::set_config(const Realm::Config& config)
             throw InvalidArgument(ErrorCodes::IllegalCombination,
                                   "A user must be provided to open a synchronized Realm.");
         }
+        SyncConfig::validate_partition(config.sync_config->partition);
     }
 #endif
 
@@ -185,6 +186,11 @@ void RealmCoordinator::set_config(const Realm::Config& config)
                 throw LogicError(
                     ErrorCodes::MismatchedConfig,
                     util::format("Realm at path '%1' already opened with different sync user.", config.path));
+            }
+            if (m_config.sync_config->partition != config.sync_config->partition) {
+                throw LogicError(
+                    ErrorCodes::MismatchedConfig,
+                    util::format("Realm at path '%1' already opened with a different partition.", config.path));
             }
             if (m_config.sync_config->flx_sync_requested != config.sync_config->flx_sync_requested) {
                 throw LogicError(ErrorCodes::MismatchedConfig,

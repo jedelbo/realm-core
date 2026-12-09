@@ -5,7 +5,7 @@
 //   realm-token-issuer remove-user --users FILE --user NAME
 //   realm-token-issuer grant       --users FILE --user NAME (--app ID | --all-apps) [--access download,upload]
 //   realm-token-issuer revoke      --users FILE --user NAME (--app ID | --all-apps)
-//   realm-token-issuer map-app     --users FILE --app ID --path /realm
+//   realm-token-issuer map-app     --users FILE --app ID --path /NAME
 //   realm-token-issuer unmap-app   --users FILE --app ID
 //   realm-token-issuer list-users  --users FILE
 //   realm-token-issuer list-apps   --users FILE
@@ -14,8 +14,10 @@
 //                                  [--refresh-ttl SECONDS] [--revocations FILE]
 //                                  [--tls-cert FILE --tls-key FILE] [--allow-insecure-http] [--verbose]
 //
-// A user may log in to the apps they have been granted. Each app's Realm is
-// at "/<app id>" on the sync server, unless map-app put it elsewhere.
+// A user may log in to the apps they have been granted. Each app's Realms
+// are below "/<app id>" on the sync server, one per partition the clients
+// choose (such as "/<app id>/default"), unless map-app put them below another
+// path.
 //
 // `serve` rereads the users file when it changes, so the other commands take
 // effect while it runs.
@@ -63,7 +65,7 @@ namespace {
                  "  realm-token-issuer grant       --users FILE --user NAME (--app ID | --all-apps)\n"
                  "                                 [--access download,upload]\n"
                  "  realm-token-issuer revoke      --users FILE --user NAME (--app ID | --all-apps)\n"
-                 "  realm-token-issuer map-app     --users FILE --app ID --path /realm\n"
+                 "  realm-token-issuer map-app     --users FILE --app ID --path /NAME\n"
                  "  realm-token-issuer unmap-app   --users FILE --app ID\n"
                  "  realm-token-issuer list-users  --users FILE\n"
                  "  realm-token-issuer list-apps   --users FILE\n"
@@ -75,8 +77,9 @@ namespace {
                  "\n"
                  "A user may log in to the apps they have been granted (--all-apps: every app; such a\n"
                  "user is an admin). add-user sets the password of an existing user and keeps their\n"
-                 "grants. Each app's Realm is at /<app id> on the sync server, unless map-app put it\n"
-                 "at another path.\n"
+                 "grants. Each app's Realms are below /<app id> on the sync server, one per partition\n"
+                 "the clients choose (such as /<app id>/default), unless map-app put them below another\n"
+                 "path.\n"
                  "\n"
                  "serve options:\n"
                  "  --sync-url URL        Where clients reach the sync server (ws://... or wss://...),\n"
@@ -240,7 +243,7 @@ std::vector<std::string> access_option(const Args& args)
 void warn_if_all_apps(const std::string& app_id)
 {
     if (app_id == g_all_apps)
-        std::cerr << "Warning: this user may log in to every app, and use its Realm.\n";
+        std::cerr << "Warning: this user may log in to every app, and use its Realms.\n";
 }
 
 int add_user(int argc, char* argv[])
@@ -327,7 +330,7 @@ int map_app(int argc, char* argv[])
     UserStore store = UserStore::load(file);
     store.map_app(require(args, "--app"), require(args, "--path"));
     store.save(file);
-    std::cerr << "Mapped. Clients that already synced the app's previous Realm will need a client reset.\n";
+    std::cerr << "Mapped. Clients that already synced the app's previous Realms will need a client reset.\n";
     return 0;
 }
 
@@ -374,7 +377,7 @@ int list_apps(int argc, char* argv[])
 {
     Args args = parse_args(argc, argv, {"--users"}, {});
     UserStore store = UserStore::load(require(args, "--users"));
-    // Every app that is mentioned somewhere, with the path of its Realm
+    // Every app that is mentioned somewhere, with the path of its Realms
     std::set<std::string> apps;
     for (auto& [name, rec] : store.users()) {
         for (auto& [app_id, access] : rec.apps) {
@@ -385,7 +388,7 @@ int list_apps(int argc, char* argv[])
     for (auto& [app_id, path] : store.app_paths())
         apps.insert(app_id);
     for (auto& app_id : apps)
-        std::cout << app_id << "\t" << store.realm_path(app_id) << "\n";
+        std::cout << app_id << "\t" << store.app_path(app_id) << "\n";
     return 0;
 }
 

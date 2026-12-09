@@ -42,9 +42,10 @@ struct AccessToken {
     // implement the LoadBalancing feature gating.
     util::Optional<SyncLabel> sync_label;
 
-    /// If the access token is missing a 'path' field, the permissions encoded
-    /// therein are presumed to be valid for ALL paths! I.e. the user is an
-    /// admin or global listener.
+    /// The permissions encoded in the token are valid for the Realm at this
+    /// path and for every Realm below it. If the access token is missing a
+    /// 'path' field, they are presumed to be valid for ALL paths! I.e. the
+    /// user is an admin or global listener.
     util::Optional<RealmFileIdent> path;
 
     /// The number of seconds since Jan 1 00:00:00 UTC 1970 (UNIX epoch)

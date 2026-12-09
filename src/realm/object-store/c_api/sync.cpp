@@ -232,6 +232,11 @@ RLM_API realm_sync_config_t* realm_sync_config_new(const realm_user_t* user) noe
     return new realm_sync_config_t(*user);
 }
 
+RLM_API void realm_sync_config_set_partition(realm_sync_config_t* config, const char* partition) noexcept
+{
+    config->partition = partition;
+}
+
 RLM_API realm_sync_config_t* realm_flx_sync_config_new(const realm_user_t* user) noexcept
 {
     return new realm_sync_config(*user, realm::SyncConfig::FLXSyncEnabled{});
@@ -733,6 +738,12 @@ realm_sync_session_get_connection_state(const realm_sync_session_t* session) noe
 RLM_API realm_user_t* realm_sync_session_get_user(const realm_sync_session_t* session) noexcept
 {
     return new realm_user_t((*session)->user());
+}
+
+RLM_API char* realm_sync_session_get_partition(const realm_sync_session_t* session) noexcept
+{
+    // config() returns a copy, so the string must be copied out of it
+    return duplicate_string((*session)->config().partition);
 }
 
 RLM_API const char* realm_sync_session_get_file_path(const realm_sync_session_t* session) noexcept

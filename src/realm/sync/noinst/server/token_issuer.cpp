@@ -249,15 +249,9 @@ bool token_issuer::is_valid_app_id(std::string_view app_id)
     return app_id.size() <= 64 && is_valid_path_segment(app_id);
 }
 
-bool token_issuer::is_valid_realm_path(std::string_view path)
+bool token_issuer::is_valid_app_path(std::string_view path)
 {
-    if (path.size() < 2 || path.size() > 256 || path[0] != '/')
-        return false;
-    for (std::string_view segment : split(path.substr(1), '/')) {
-        if (!is_valid_path_segment(segment))
-            return false;
-    }
-    return true;
+    return path.size() >= 2 && path[0] == '/' && is_valid_app_id(path.substr(1));
 }
 
 bool token_issuer::is_acceptable_new_password(std::string_view password)
@@ -333,8 +327,8 @@ UserStore UserStore::load(const std::string& file)
         const auto apps = doc.value("apps", nlohmann::json::object());
         for (auto& [app_id, entry] : apps.items()) {
             auto path = entry.at("path").get<std::string>();
-            if (!is_valid_app_id(app_id) || !is_valid_realm_path(path))
-                throw InvalidInput("Invalid app in user file");
+            if (!is_valid_app_id(app_id) || !is_valid_app_path(path))
+                throw InvalidInput("Invalid app in user file (an app's path is one segment, like /notes): " + app_id);
             store.m_app_paths.emplace(app_id, std::move(path));
         }
     }
@@ -412,8 +406,9 @@ void UserStore::map_app(std::string_view app_id, std::string_view path)
     if (!is_valid_app_id(app_id))
         throw InvalidInput("Invalid app id (use 1-64 characters from A-Z a-z 0-9 . _ -, not starting with '.' "
                            "and not ending with '.realm')");
-    if (!is_valid_realm_path(path))
-        throw InvalidInput("Invalid Realm path (e.g. /shared/notes)");
+    if (!is_valid_app_path(path))
+        throw InvalidInput("Invalid app path: use '/' and 1-64 characters from A-Z a-z 0-9 . _ -, e.g. /notes "
+                           "(the app's Realms are below it)");
     m_app_paths.insert_or_assign(std::string(app_id), std::string(path));
 }
 
@@ -428,7 +423,7 @@ bool UserStore::unmap_app(std::string_view app_id)
 }
 
 
-std::string UserStore::realm_path(std::string_view app_id) const
+std::string UserStore::app_path(std::string_view app_id) const
 {
     auto i = m_app_paths.find(app_id);
     if (i != m_app_paths.end())
@@ -488,14 +483,14 @@ std::string random_id()
 
 
 std::string token_issuer::issue_token(const PKey& private_key, std::string_view username, std::string_view app_id,
-                                      std::string_view realm_path, const std::vector<std::string>& access,
+                                      std::string_view app_path, const std::vector<std::string>& access,
                                       std::chrono::system_clock::time_point now, std::chrono::seconds ttl)
 {
     auto iat = to_seconds(now);
     nlohmann::json claims = {{"token_use", "access"},
                              {"sub", std::string(username)},
                              {"app_id", std::string(app_id)},
-                             {"path", std::string(realm_path)},
+                             {"path", std::string(app_path)},
                              {"access", access},
                              {"iat", iat},
                              {"exp", iat + ttl.count()}};
@@ -1046,7 +1041,7 @@ TokenService::Impl::login(const std::string& username, const std::string& passwo
         return LoginRefused::app_not_granted;
     }
     Tokens tokens;
-    tokens.access_token = issue_token(m_key, username, app_id, m_users.realm_path(app_id), *access, now,
+    tokens.access_token = issue_token(m_key, username, app_id, m_users.app_path(app_id), *access, now,
                                       m_config.token_ttl); // Throws
     tokens.refresh_token =
         issue_refresh_token(m_key, username, app_id, *user, now, m_config.refresh_token_ttl); // Throws
@@ -1167,7 +1162,7 @@ void TokenService::Impl::handle_refresh(Connection& conn, const HTTPRequest& req
         return;
     }
     std::string access_token =
-        issue_token(m_key, claims->username, claims->app_id, m_users.realm_path(claims->app_id), *access, now,
+        issue_token(m_key, claims->username, claims->app_id, m_users.app_path(claims->app_id), *access, now,
                     m_config.token_ttl); // Throws
     m_logger->info("Token refreshed for app '%1'", claims->app_id);
     conn.respond(HTTPStatus::Ok, nlohmann::json{{"access_token", std::move(access_token)},

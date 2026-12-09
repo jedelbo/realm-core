@@ -451,8 +451,10 @@ std::string SyncFileManager::path_for_realm(const SyncConfig& config,
 {
     auto user = config.user;
     REALM_ASSERT(user);
-    // A user has one Realm per App, so the App's directory and the user's id are enough to name it.
-    auto path = realm_file_path(user->user_id(), custom_file_name.value_or("default"));
+    // The App's directory and the user's id name the directory; the partition names the Realm in it
+    if (!custom_file_name)
+        SyncConfig::validate_partition(config.partition);
+    auto path = realm_file_path(user->user_id(), custom_file_name.value_or(config.partition));
     user->track_realm(path);
     return path;
 }

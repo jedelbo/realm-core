@@ -244,10 +244,11 @@ struct ErrorCollector {
     }
 };
 
-// A file that syncs the Realm of the user's app.
-SyncTestFile make_file(std::shared_ptr<User> user, std::shared_ptr<ErrorCollector> errors)
+// A file that syncs a partition of the user's app.
+SyncTestFile make_file(std::shared_ptr<User> user, std::shared_ptr<ErrorCollector> errors,
+                       std::string partition = std::string(SyncConfig::default_partition))
 {
-    SyncConfig config(user);
+    SyncConfig config(user, std::move(partition));
     SyncTestFile file(config, SyncSessionStopPolicy::Immediately,
                       [errors](std::shared_ptr<SyncSession>, SyncError e) {
                           std::lock_guard lock(errors->mutex);
@@ -471,7 +472,44 @@ TEST_CASE("App with realm-token-issuer: sync through a server that verifies toke
         diary->sync_manager()->tear_down_for_testing();
     }
 
-    SECTION("an app's Realm is where the issuer has mapped the app to") {
+    SECTION("each partition of an app is a Realm of its own, shared by the app's users") {
+        auto reds_file = make_file(alice, errors, "teams/red");
+        auto reds = Realm::get_shared_realm(reds_file);
+        add_note(*reds, 1, "in red");
+        REQUIRE(!wait_for_upload(*reds));
+
+        auto defaults_file = make_file(alice, errors);
+        auto defaults = Realm::get_shared_realm(defaults_file);
+        CHECK(downloaded_notes(*defaults).empty());
+
+        auto bob = log_in_ok(*app, "bob", "battery staple");
+        auto bobs_red_file = make_file(bob, errors, "teams/red");
+        auto bobs_red = Realm::get_shared_realm(bobs_red_file);
+        CHECK(downloaded_notes(*bobs_red) == std::vector<std::string>{"in red"});
+        auto bobs_blue_file = make_file(bob, errors, "teams/blue");
+        auto bobs_blue = Realm::get_shared_realm(bobs_blue_file);
+        CHECK(downloaded_notes(*bobs_blue).empty());
+        CHECK(errors->get().empty());
+    }
+
+    SECTION("the partitions of another app are not among an app's") {
+        auto alices_file = make_file(alice, errors, "shared");
+        auto alices = Realm::get_shared_realm(alices_file);
+        add_note(*alices, 1, "in notes");
+        REQUIRE(!wait_for_upload(*alices));
+
+        test_util::TestDirGuard diary_dir(util::make_temp_dir());
+        auto diary = make_app(issuer.url(), diary_dir, "diary");
+        auto bob = log_in_ok(*diary, "bob", "battery staple");
+        auto bobs_file = make_file(bob, errors, "shared");
+        auto bobs = Realm::get_shared_realm(bobs_file);
+        CHECK(downloaded_notes(*bobs).empty());
+        CHECK(errors->get().empty());
+        bobs->close();
+        diary->sync_manager()->tear_down_for_testing();
+    }
+
+    SECTION("an app's Realms are where the issuer has mapped the app to") {
         auto alices_file = make_file(alice, errors);
         auto alices = Realm::get_shared_realm(alices_file);
         add_note(*alices, 1, "in notes");

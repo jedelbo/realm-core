@@ -21,11 +21,12 @@
 ///
 /// - Users are kept in a JSON file (see UserStore). Passwords are stored as
 ///   salted scrypt hashes, never in plain text.
-/// - Each app (the client's AppConfig::app_id) has one Realm on the sync
-///   server, at "/<app id>" unless the user store maps the app to another
-///   path. A user may only log in to the apps they have been granted, and
-///   their tokens are only valid for that app's Realm. A user granted all apps
-///   (an admin) may log in to any app.
+/// - Each app (the client's AppConfig::app_id) has its Realms on the sync
+///   server below "/<app id>", unless the user store maps the app to another
+///   path: one Realm per partition (SyncConfig::partition), such as
+///   "/<app id>/default". A user may only log in to the apps they have been
+///   granted, and their tokens are only valid for that app's Realms. A user
+///   granted all apps (an admin) may log in to any app.
 /// - Tokens are RS256 JWTs signed with an RSA private key. The sync server is
 ///   given the matching public key.
 /// - Access tokens are short-lived. Refresh tokens are long-lived and can only
@@ -76,13 +77,15 @@ bool verify_password(std::string_view password, std::string_view encoded_hash);
 
 /// Input validation shared by the user store and the HTTP service.
 ///
-/// App ids and the segments of Realm paths follow the sync server's rules for
-/// a path segment: characters from [A-Za-z0-9._-], not starting with "." and
-/// not ending with ".realm", ".realm.lock" or ".realm.management". An app id
-/// is a single segment, as its Realm's default path is "/<app id>".
+/// App ids follow the sync server's rules for a path segment: characters
+/// from [A-Za-z0-9._-], not starting with "." and not ending with ".realm",
+/// ".realm.lock" or ".realm.management". An app's default path is
+/// "/<app id>", and a path it is mapped to is a single segment too: the
+/// Realms below an app's path are its partitions, so an app mapped below
+/// another app's path would have its Realms among the other app's.
 bool is_valid_username(std::string_view);              // 1-64 chars of [A-Za-z0-9._-]
 bool is_valid_app_id(std::string_view);                // 1-64 chars, a valid path segment
-bool is_valid_realm_path(std::string_view);            // "/seg/seg", at most 256 chars
+bool is_valid_app_path(std::string_view);              // "/" and a segment like an app id
 bool is_acceptable_new_password(std::string_view);     // 8-1024 bytes
 bool is_valid_access(const std::vector<std::string>&); // non-empty subset of {"download", "upload"}
 
@@ -137,18 +140,18 @@ public:
         return m_users;
     }
 
-    /// Keeps the Realm of `app_id` at `path` on the sync server instead of at
-    /// "/<app id>". Several apps may share a path. Throws InvalidInput if
-    /// either argument is invalid.
+    /// Keeps the Realms of `app_id` below `path` on the sync server instead
+    /// of below "/<app id>". Several apps may share a path, and so their
+    /// Realms. Throws InvalidInput if either argument is invalid.
     void map_app(std::string_view app_id, std::string_view path);
 
     /// Returns false if the app had no mapping.
     bool unmap_app(std::string_view app_id);
 
-    /// The path of the Realm of `app_id` on the sync server.
-    std::string realm_path(std::string_view app_id) const;
+    /// The path below which the sync server keeps the Realms of `app_id`.
+    std::string app_path(std::string_view app_id) const;
 
-    /// Apps whose Realm is not at "/<app id>", and where it is.
+    /// Apps whose Realms are not below "/<app id>", and where they are.
     const std::map<std::string, std::string, std::less<>>& app_paths() const noexcept
     {
         return m_app_paths;
@@ -160,10 +163,11 @@ private:
 };
 
 /// Creates an RS256 access token for `username` in `app_id`, with the claims
-/// `token_use` ("access"), `sub`, `app_id`, `path` (`realm_path`, the only
-/// Realm the sync server accepts it for), `access`, `iat` and `exp`.
+/// `token_use` ("access"), `sub`, `app_id`, `path` (`app_path`: the sync
+/// server accepts the token for the Realms below it), `access`, `iat` and
+/// `exp`.
 std::string issue_token(const PKey& private_key, std::string_view username, std::string_view app_id,
-                        std::string_view realm_path, const std::vector<std::string>& access,
+                        std::string_view app_path, const std::vector<std::string>& access,
                         std::chrono::system_clock::time_point now, std::chrono::seconds ttl);
 
 /// Identifies the password a refresh token was issued under, without

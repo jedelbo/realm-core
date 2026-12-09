@@ -54,10 +54,27 @@ util::Optional<AccessToken> AccessControl::verify_access_token(StringData signed
     return util::none;
 }
 
+namespace {
+
+// A token with a path is good for the Realm at that path and for every Realm below it: the token of an App's user
+// names the App's path, and the App's partitions are the Realms below it. A token without a path is good for all.
+bool token_covers(const AccessToken& token, const RealmFileIdent& realm_file) noexcept
+{
+    if (!token.path)
+        return true;
+    const RealmFileIdent& path = *token.path;
+    if (realm_file.size() == path.size())
+        return realm_file == path;
+    return realm_file.size() > path.size() && realm_file.compare(0, path.size(), path) == 0 &&
+           realm_file[path.size()] == '/';
+}
+
+} // unnamed namespace
+
 bool AccessControl::can(const AccessToken& token, Privilege permission,
                         const RealmFileIdent& realm_file) const noexcept
 {
-    if (token.path && *token.path != realm_file) {
+    if (!token_covers(token, realm_file)) {
         return false;
     }
     unsigned int p = static_cast<unsigned int>(permission);
@@ -66,7 +83,7 @@ bool AccessControl::can(const AccessToken& token, Privilege permission,
 
 bool AccessControl::can(const AccessToken& token, unsigned int mask, const RealmFileIdent& realm_file) const noexcept
 {
-    if (token.path && *token.path != realm_file) {
+    if (!token_covers(token, realm_file)) {
         return false;
     }
     return (token.access & mask) == mask;

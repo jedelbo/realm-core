@@ -3471,12 +3471,18 @@ RLM_API void realm_sync_client_config_set_default_binding_thread_observer(
     realm_userdata_t user_data, realm_free_userdata_func_t free_userdata);
 
 /**
- * Create a sync config for the Realm of the user's App.
+ * Create a sync config for the default partition of the user's App.
  *
- * The sync server holds one Realm per App. The token issuer names its path in the user's access token;
- * by default it is "/<app id>".
+ * The sync server keeps an App's Realms below the path the token issuer names in the user's access token, by
+ * default "/<app id>". Each partition is one of them: see realm_sync_config_set_partition().
  */
 RLM_API realm_sync_config_t* realm_sync_config_new(const realm_user_t*) RLM_API_NOEXCEPT;
+/**
+ * Choose which of the Realms of the user's App to sync, e.g. "teams/red": one or more segments separated by '/',
+ * each of characters from A-Z a-z 0-9 . _ -. The default is "default". An invalid partition makes opening the
+ * Realm fail with RLM_ERR_BAD_SYNC_PARTITION_VALUE.
+ */
+RLM_API void realm_sync_config_set_partition(realm_sync_config_t*, const char* partition) RLM_API_NOEXCEPT;
 RLM_API realm_sync_config_t* realm_flx_sync_config_new(const realm_user_t*) RLM_API_NOEXCEPT;
 RLM_API void realm_sync_config_set_session_stop_policy(realm_sync_config_t*,
                                                        realm_sync_session_stop_policy_e) RLM_API_NOEXCEPT;
@@ -3756,6 +3762,13 @@ RLM_API realm_sync_connection_state_e realm_sync_session_get_connection_state(co
  * @return ptr to realm_user_t
  */
 RLM_API realm_user_t* realm_sync_session_get_user(const realm_sync_session_t* session) RLM_API_NOEXCEPT;
+
+/**
+ * Fetch the partition of the user's App that the session syncs.
+ *
+ * Return value must be manually released with realm_free().
+ */
+RLM_API char* realm_sync_session_get_partition(const realm_sync_session_t* session) RLM_API_NOEXCEPT;
 
 /**
  * Get the filesystem path of the realm file backing this session.

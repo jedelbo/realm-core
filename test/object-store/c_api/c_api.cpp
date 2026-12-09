@@ -5892,6 +5892,31 @@ TEST_CASE("C API - async_open", "[sync][pbs][c_api]") {
         realm_release(sync_config);
     }
 
+    SECTION("the partition is set on the sync config and read from the session") {
+        realm_config_t* config = realm_config_new();
+        config->schema = Schema{object_schema};
+        realm_user user(init_sync_manager.fake_user());
+        realm_sync_config_t* sync_config = realm_sync_config_new(&user);
+        CHECK(sync_config->partition == "default");
+        realm_sync_config_set_partition(sync_config, "teams/red");
+        realm_config_set_path(config, test_config.path.c_str());
+        realm_config_set_sync_config(config, sync_config);
+        realm_config_set_schema_version(config, 1);
+
+        realm_t* realm = realm_open(config);
+        REQUIRE(realm);
+        realm_sync_session_t* session = realm_sync_session_get(realm);
+        REQUIRE(session);
+        char* partition = realm_sync_session_get_partition(session);
+        CHECK(std::string(partition) == "teams/red");
+        realm_free(partition);
+        realm_release(session);
+        realm_close(realm);
+        realm_release(realm);
+        realm_release(config);
+        realm_release(sync_config);
+    }
+
     SECTION("cancels download and reports an error on auth error") {
         auto expired_token = encode_fake_jwt("", 123, 456);
         struct User : TestUser {

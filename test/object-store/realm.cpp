@@ -1090,10 +1090,15 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
     }
 
     SECTION("can download multiple Realms at a time") {
+        // Four Realms of the user's App, one per partition
         SyncTestFile config1(tsm);
+        config1.sync_config->partition = "realm1";
         SyncTestFile config2(tsm);
+        config2.sync_config->partition = "realm2";
         SyncTestFile config3(tsm);
+        config3.sync_config->partition = "realm3";
         SyncTestFile config4(tsm);
+        config4.sync_config->partition = "realm4";
 
         std::vector<std::shared_ptr<AsyncOpenTask>> tasks = {
             Realm::get_synchronized_realm(config1),

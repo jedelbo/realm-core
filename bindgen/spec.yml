@@ -445,6 +445,9 @@ records:
   SyncConfig:
     fields:
       user: SharedSyncUser
+      partition:
+        type: std::string
+        default: '"default"'
       stop_policy:
         type: SyncSessionStopPolicy
         default: AfterChangesUploaded
