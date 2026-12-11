@@ -452,9 +452,17 @@ std::string SyncFileManager::path_for_realm(const SyncConfig& config,
     auto user = config.user;
     REALM_ASSERT(user);
     // The App's directory and the user's id name the directory; the partition names the Realm in it
-    if (!custom_file_name)
+    std::string file_name;
+    if (custom_file_name) {
+        file_name = *custom_file_name;
+    }
+    else {
         SyncConfig::validate_partition(config.partition);
-    auto path = realm_file_path(user->user_id(), custom_file_name.value_or(config.partition));
+        // A flexible sync Realm has another history than a partition-based Realm of the same partition, so it
+        // needs a file of its own. The ':' cannot be in a partition, so no partition names this file.
+        file_name = config.flx_sync_requested ? "flx:" + config.partition : config.partition;
+    }
+    auto path = realm_file_path(user->user_id(), file_name);
     user->track_realm(path);
     return path;
 }

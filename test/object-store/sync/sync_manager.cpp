@@ -105,7 +105,10 @@ TEST_CASE("App: path_for_realm API", "[sync][app][file]") {
         SECTION("Flexible sync") {
             SyncConfig config(user, SyncConfig::FLXSyncEnabled{});
             REQUIRE(config.flx_sync_requested);
-            REQUIRE(app->path_for_realm(config) == base_path / "default.realm");
+            // Not the file of the partition-based Realm of the same partition
+            REQUIRE(app->path_for_realm(config) == base_path / "flx%3Adefault.realm");
+            config.partition = "teams/red";
+            REQUIRE(app->path_for_realm(config) == base_path / "flx%3Ateams%2Fred.realm");
         }
 
         SECTION("Custom filename for Flexible Sync") {
