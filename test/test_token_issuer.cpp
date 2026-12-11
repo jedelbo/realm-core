@@ -981,6 +981,23 @@ TEST(TokenIssuer_RealmGrants)
     // A refused Realm is not a reason to let the user in
     CHECK_NOT(store.scope_for("dave", "notes"));
     CHECK_NOT(store.scope_for("mallory", "notes"));
+    // Nor is a Realm granted in every app that the app's own grant refuses,
+    // while it still lets the user in to the other apps
+    {
+        UserStore erin_store = make_store();
+        erin_store.set_password("erin", "erin's password", g_fast);
+        erin_store.grant_realm("erin", g_all_apps, "teams/red", read);
+        erin_store.grant_realm("erin", "notes", "teams/red", none);
+        CHECK_NOT(erin_store.scope_for("erin", "notes"));
+        auto erin_in_diary = erin_store.scope_for("erin", "diary");
+        CHECK((erin_in_diary && erin_in_diary->realms == UserRecord::Grants{{"/diary/teams/red", read}}));
+        // and a Realm granted in the app lets the user in, even if the grant
+        // for every app refuses it
+        erin_store.grant_realm("erin", g_all_apps, "board", none);
+        erin_store.grant_realm("erin", "notes", "board", read);
+        auto erin = erin_store.scope_for("erin", "notes");
+        CHECK((erin && erin->realms == UserRecord::Grants{{"/notes/board", read}, {"/notes/teams/red", none}}));
+    }
 
     // Stored and loaded
     store.save(file);

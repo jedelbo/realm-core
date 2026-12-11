@@ -13,6 +13,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
@@ -499,7 +500,7 @@ std::optional<TokenScope> UserStore::scope_for(std::string_view name, std::strin
     bool may_use_app = false;
     if (const std::vector<std::string>* access = user->access_to(app_id)) {
         scope.access = *access;
-        may_use_app = true;
+        may_use_app = !access->empty();
         // The user's private Realm, and no one else's. Not when another user's
         // name differs only by case, as on a case-insensitive filesystem the
         // two would share one file.
@@ -513,11 +514,15 @@ std::optional<TokenScope> UserStore::scope_for(std::string_view name, std::strin
         auto i = user->realms.find(key);
         if (i == user->realms.end())
             continue;
-        for (auto& [partition, access] : i->second) {
+        for (auto& [partition, access] : i->second)
             scope.realms.insert_or_assign(scope.path + "/" + partition, access);
-            if (!access.empty())
-                may_use_app = true;
-        }
+    }
+    // Only once all grants are in: a Realm granted for every app may be
+    // refused by the app's own grant for it
+    if (!may_use_app) {
+        may_use_app = std::any_of(scope.realms.begin(), scope.realms.end(), [](auto& rule) {
+            return !rule.second.empty();
+        });
     }
     if (!may_use_app)
         return std::nullopt;
