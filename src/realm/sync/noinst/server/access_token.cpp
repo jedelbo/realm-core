@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <algorithm>
+#include <limits>
 #include <vector>
 #include <stack>
 
@@ -119,7 +120,16 @@ struct AccessTokenParser {
                     m_token.expires = 0;
                 }
                 else if (event.type == JSONEvent::number) {
-                    m_token.expires = std::int_fast64_t(event.number);
+                    // Converting a double outside the range of the integer
+                    // type is undefined, so clamp it first. The bounds are
+                    // exactly representable as doubles.
+                    constexpr double bound = 9223372036854775808.0; // 2^63
+                    if (event.number >= bound)
+                        m_token.expires = std::numeric_limits<std::int_fast64_t>::max();
+                    else if (event.number < -bound)
+                        m_token.expires = std::numeric_limits<std::int_fast64_t>::min();
+                    else
+                        m_token.expires = std::int_fast64_t(event.number);
                 }
                 else {
                     return JSONError::unexpected_token;

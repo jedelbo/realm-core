@@ -1,7 +1,9 @@
 #include <atomic>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
+#include <thread>
 
 #include <realm/db.hpp>
 #include <realm/sync/client.hpp>
@@ -402,6 +404,71 @@ TEST(SyncServer_Auth_ClosesConnectionWhenTokenExpires)
             std::lock_guard lock(state->mutex);
             CHECK_EQUAL(state->errors[1].code(), ErrorCodes::AuthError);
         }
+    }
+    client.shutdown_and_wait();
+}
+
+
+// The expiry timer may fire before the token counts as expired, as when the
+// system clock is stepped back. It then waits again, so a connection that
+// sends nothing is still closed once the token expires.
+TEST(SyncServer_Auth_ExpiryTimerWaitsAgainIfTokenHasNotExpired)
+{
+    TEST_DIR(server_dir);
+    // g_signed_test_user_token_expiration_specified expires at 3000000000, and
+    // is expired only after that, so the timer fires after one second while
+    // the clock stands still, and finds the token valid.
+    AdjustableClock clock{3000000000};
+    Server::Config config = make_server_config(test_context.logger);
+    config.token_expiration_clock = &clock;
+    TestServer server(server_dir, test_public_key(), std::move(config));
+
+    struct State {
+        std::mutex mutex;
+        std::optional<std::promise<Status>> first_error = std::promise<Status>();
+    };
+    auto state = std::make_shared<State>();
+    auto first_error = state->first_error->get_future();
+
+    SHARED_GROUP_TEST_PATH(client_path);
+    auto socket_provider = std::make_shared<websocket::DefaultSocketProvider>(test_context.logger, "");
+    Client::Config client_config;
+    client_config.logger = test_context.logger;
+    client_config.socket_provider = socket_provider;
+    client_config.reconnect_mode = ReconnectMode::testing;
+    Client client(std::move(client_config));
+    {
+        auto db = DB::create(make_client_replication(), client_path);
+
+        Session::Config session_config;
+        session_config.server_address = "localhost";
+        session_config.server_port = server.port();
+        session_config.service_identifier = "/realm-sync";
+        session_config.realm_identifier = "/test";
+        session_config.signed_user_token = g_signed_test_user_token_expiration_specified;
+        session_config.connection_state_change_listener = [state](ConnectionState,
+                                                                  std::optional<SessionErrorInfo> error) {
+            std::lock_guard lock(state->mutex);
+            if (error && state->first_error) {
+                state->first_error->set_value(error->status);
+                state->first_error.reset();
+            }
+        };
+        Session session(client, db, nullptr, std::move(session_config));
+
+        auto pf = util::make_promise_future<bool>();
+        session.async_wait_for_download_completion([promise = std::move(pf.promise)](Status status) mutable {
+            promise.emplace_value(status.is_ok());
+        });
+        CHECK(pf.future.get());
+
+        // Let the timer fire while the token is still valid, then expire it
+        // without the client sending anything.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        clock.set(3000000001);
+
+        if (CHECK(first_error.wait_for(std::chrono::seconds(10)) == std::future_status::ready))
+            CHECK_EQUAL(first_error.get().code(), ErrorCodes::ConnectionClosed);
     }
     client.shutdown_and_wait();
 }

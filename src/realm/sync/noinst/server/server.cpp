@@ -4492,23 +4492,34 @@ void SyncConnection::initiate()
 }
 
 
+// The timer runs on the steady clock, but expiry is judged by the system clock
+// (or Config::token_expiration_clock), which may be stepped back or advance at
+// another pace. So when the timer fires before the token has expired, it is
+// started again for the time that is left. A delay longer than a day is cut
+// to a day, which also keeps the timer's deadline within its clock's range.
 void SyncConnection::initiate_token_expiry_timer()
 {
-    if (!m_access_token || m_access_token->expires == 0)
+    if (!m_access_token)
         return;
-    auto expires_at = std::chrono::system_clock::time_point{std::chrono::seconds{m_access_token->expires}};
+    auto expires_at = m_access_token->expiry_time();
+    if (!expires_at)
+        return;
     auto now = m_server.token_expiration_clock_now();
+    // In milliseconds, the difference of any two system_clock time points fits.
+    using milliseconds = std::chrono::milliseconds;
+    auto remaining = std::chrono::floor<milliseconds>(expires_at->time_since_epoch()) -
+                     std::chrono::floor<milliseconds>(now.time_since_epoch());
     // Add one second, because AccessToken::expired() is true only strictly
     // after the expiry time.
-    auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(expires_at - now) + std::chrono::seconds(1);
-    if (delay < std::chrono::milliseconds::zero())
-        delay = std::chrono::milliseconds::zero();
+    milliseconds delay =
+        std::clamp<milliseconds>(remaining + std::chrono::seconds(1), milliseconds::zero(), std::chrono::hours(24));
     m_token_expiry_timer.emplace(m_server.get_service());
     m_token_expiry_timer->async_wait(delay, [this](Status status) {
         if (status == ErrorCodes::OperationAborted)
             return;
-        check_access_token_not_expired(); // Throws
-    });                                   // Throws
+        if (check_access_token_not_expired()) // Throws
+            initiate_token_expiry_timer();    // Throws
+    });                                       // Throws
 }
 
 

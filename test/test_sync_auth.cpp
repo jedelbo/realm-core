@@ -197,6 +197,56 @@ TEST(Sync_Auth_TokenRealmsClaimIsParsed)
     }
 }
 
+
+TEST(Sync_Auth_TokenExpiryBeyondTheClocksRange)
+{
+    auto parse = [](const std::string& claims, AccessToken& token) {
+        std::string encoded(util::base64_encoded_size(claims.size()), '\0');
+        encoded.resize(util::base64_encode({claims.data(), claims.size()}, {encoded.data(), encoded.size()}));
+        AccessToken::ParseError error = AccessToken::ParseError::none;
+        return AccessToken::parse(encoded, token, error, nullptr);
+    };
+    using time_point = std::chrono::system_clock::time_point;
+    const auto now = time_point{std::chrono::seconds{2000000000}};
+
+    // Later than system_clock can represent (in nanoseconds, the year 2262),
+    // and later than an int64 can hold
+    for (const char* claims : {R"({"exp": 100000000000})", R"({"exp": 1e300})"}) {
+        AccessToken token;
+        CHECK(parse(claims, token));
+        CHECK(token.expiry_time() == time_point::max());
+        CHECK_NOT(token.expired(now));
+        CHECK_NOT(token.expired(time_point::max()));
+    }
+    {
+        AccessToken token;
+        CHECK(parse(R"({"exp": 1e300})", token));
+        CHECK_EQUAL(token.expires, std::numeric_limits<std::int_fast64_t>::max());
+    }
+    // Long before
+    for (const char* claims : {R"({"exp": -100000000000})", R"({"exp": -1e300})"}) {
+        AccessToken token;
+        CHECK(parse(claims, token));
+        CHECK(token.expiry_time() == time_point::min());
+        CHECK(token.expired(now));
+    }
+    // No expiry
+    {
+        AccessToken token;
+        CHECK(parse(R"({"exp": null})", token));
+        CHECK_NOT(token.expiry_time());
+        CHECK_NOT(token.expired(time_point::max()));
+    }
+    // In range
+    {
+        AccessToken token;
+        CHECK(parse(R"({"exp": 3000000000})", token));
+        CHECK(token.expiry_time() == time_point{std::chrono::seconds{3000000000}});
+        CHECK_NOT(token.expired(time_point{std::chrono::seconds{3000000000}}));
+        CHECK(token.expired(time_point{std::chrono::seconds{3000000001}}));
+    }
+}
+
 #endif // !REALM_MOBILE
 
 } // unnamed namespace

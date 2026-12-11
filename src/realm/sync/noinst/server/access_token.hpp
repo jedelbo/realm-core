@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <chrono>
 
@@ -73,6 +74,11 @@ struct AccessToken {
 
     bool expired(std::chrono::system_clock::time_point now) const noexcept;
 
+    /// The time at which the token expires, or none if it never expires. An
+    /// `expires` beyond what system_clock can represent is clamped to its
+    /// range.
+    std::optional<std::chrono::system_clock::time_point> expiry_time() const noexcept;
+
     static bool parseJWT(StringData signed_access_token, AccessToken&, ParseError&, Verifier* = nullptr);
 
     static bool parse(StringData signed_access_token, AccessToken&, ParseError&, Verifier* = nullptr);
@@ -90,12 +96,25 @@ protected:
 
 // Implementation
 
+inline std::optional<std::chrono::system_clock::time_point> AccessToken::expiry_time() const noexcept
+{
+    using time_point = std::chrono::system_clock::time_point;
+    if (!expires)
+        return std::nullopt;
+    // Converting seconds to system_clock's (finer) duration would overflow
+    constexpr auto max_seconds = std::chrono::floor<std::chrono::seconds>(time_point::max().time_since_epoch());
+    constexpr auto min_seconds = std::chrono::ceil<std::chrono::seconds>(time_point::min().time_since_epoch());
+    if (expires >= max_seconds.count())
+        return time_point::max();
+    if (expires <= min_seconds.count())
+        return time_point::min();
+    return time_point{std::chrono::seconds{expires}};
+}
+
 inline bool AccessToken::expired(std::chrono::system_clock::time_point now) const noexcept
 {
-    if (!expires)
-        return false;
-
-    return now > std::chrono::system_clock::time_point{std::chrono::seconds{expires}};
+    auto expiry = expiry_time();
+    return expiry && now > *expiry;
 }
 
 } // namespace sync
