@@ -73,7 +73,8 @@ them below another path.
 
 Each user granted an app has a private Realm in it, the partition
 users/<name>, with the access granted in the app; the app's other users may
-not use it. grant --realm grants a Realm of an app, and the Realms below it,
+not use it. Usernames may not differ only by case, as on a case-insensitive
+filesystem their private Realms would be the same file. grant --realm grants a Realm of an app, and the Realms below it,
 on its own, taking precedence over the grant of the app; --access none
 refuses it. A user granted only some Realms of an app may log in to it and
 use those.

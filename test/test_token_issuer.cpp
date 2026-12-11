@@ -392,6 +392,49 @@ TEST(TokenIssuer_UserStore)
 }
 
 
+// A user's name names their private Realm's file, and on a case-insensitive
+// filesystem "Alice" and "alice" are the same file.
+TEST(TokenIssuer_UsernamesDifferingOnlyByCase)
+{
+    TEST_DIR(dir);
+    std::string file = util::File::resolve("users.json", dir);
+    const std::vector<std::string> none;
+
+    // No new user may differ from another only by case
+    UserStore store = make_store();
+    CHECK_THROW(store.set_password("Alice", "long enough", g_fast), InvalidInput);
+    CHECK_THROW(store.set_password("ALICE", "long enough", g_fast), InvalidInput);
+    CHECK_NOT(store.find("Alice"));
+    CHECK_NOT(store.find_case_twin("alice"));
+    // but the user may change their password
+    store.set_password("alice", "new password", g_fast);
+    CHECK(verify_password("new password", store.find("alice")->password_hash));
+
+    // A file written by hand may have such users. It is still loaded, so that
+    // one of them can be removed, but neither gets a private Realm.
+    store.save(file);
+    {
+        nlohmann::json doc;
+        std::ifstream(file) >> doc;
+        doc["users"]["Alice"] = doc["users"]["alice"];
+        std::ofstream(file, std::ios::trunc) << doc.dump();
+    }
+    UserStore loaded = UserStore::load(file);
+    CHECK(loaded.find_case_twin("alice") && *loaded.find_case_twin("alice") == "Alice");
+    CHECK(loaded.find_case_twin("Alice") && *loaded.find_case_twin("Alice") == "alice");
+    CHECK_NOT(loaded.find_case_twin("bob"));
+    for (std::string_view name : {"alice", "Alice"}) {
+        auto scope = loaded.scope_for(name, "notes");
+        CHECK(scope && scope->access == g_read_write);
+        CHECK((scope && scope->realms == UserRecord::Grants{{"/notes/users", none}}));
+    }
+    CHECK(loaded.remove_user("Alice"));
+    auto alice = loaded.scope_for("alice", "notes");
+    CHECK(
+        (alice && alice->realms == UserRecord::Grants{{"/notes/users", none}, {"/notes/users/alice", g_read_write}}));
+}
+
+
 TEST(TokenIssuer_IssuedTokenIsAcceptedBySyncServerVerifier)
 {
     UserStore store = make_store();

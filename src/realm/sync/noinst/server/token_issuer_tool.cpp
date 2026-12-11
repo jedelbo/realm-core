@@ -290,6 +290,10 @@ int add_user(int argc, char* argv[])
 
     UserStore store = UserStore::load(file);
     bool existed = store.find(name) != nullptr;
+    // The name names the user's private Realm's file, which on a
+    // case-insensitive filesystem is the same file for both names
+    if (const std::string* twin = store.find_case_twin(name); twin && !existed)
+        throw InvalidInput("Username differs only by case from the existing user '" + *twin + "'");
     std::string password = read_new_password(has_flag(args, "--password-stdin"));
     store.set_password(name, password);
     if (app_id) {

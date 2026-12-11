@@ -407,8 +407,14 @@ void UserStore::set_password(std::string_view name, std::string_view password, c
     if (!is_acceptable_new_password(password))
         throw InvalidInput("Password must be between 8 and 1024 bytes");
 
-    std::string hash = hash_password(password, params);
     auto i = m_users.find(name);
+    // A user's name names their private Realm's file, and on a case-insensitive
+    // filesystem names that differ only by case name the same file.
+    if (i == m_users.end()) {
+        if (const std::string* twin = find_case_twin(name))
+            throw InvalidInput("Username differs only by case from the existing user '" + *twin + "'");
+    }
+    std::string hash = hash_password(password, params);
     if (i == m_users.end())
         i = m_users.emplace(std::string(name), UserRecord{}).first;
     i->second.password_hash = std::move(hash);
@@ -494,9 +500,12 @@ std::optional<TokenScope> UserStore::scope_for(std::string_view name, std::strin
     if (const std::vector<std::string>* access = user->access_to(app_id)) {
         scope.access = *access;
         may_use_app = true;
-        // The user's private Realm, and no one else's
+        // The user's private Realm, and no one else's. Not when another user's
+        // name differs only by case, as on a case-insensitive filesystem the
+        // two would share one file.
         std::string private_realms = scope.path + "/" + std::string(g_private_realms);
-        scope.realms.insert_or_assign(private_realms + "/" + std::string(name), *access);
+        if (!find_case_twin(name))
+            scope.realms.insert_or_assign(private_realms + "/" + std::string(name), *access);
         scope.realms.insert_or_assign(std::move(private_realms), std::vector<std::string>{});
     }
     // The app's own grants take precedence over those for every app
@@ -560,6 +569,21 @@ const UserRecord* UserStore::find(std::string_view name) const
 {
     auto i = m_users.find(name);
     return i == m_users.end() ? nullptr : &i->second;
+}
+
+
+const std::string* UserStore::find_case_twin(std::string_view name) const
+{
+    auto equal_ignoring_case = [](std::string_view a, std::string_view b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+                   return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+               });
+    };
+    for (auto& [other, rec] : m_users) {
+        if (other != name && equal_ignoring_case(other, name))
+            return &other;
+    }
+    return nullptr;
 }
 
 
@@ -840,6 +864,7 @@ struct TokenService::Impl {
     void respond_app_not_granted(Connection&);
     void remove_connection(std::int_fast64_t id);
     void reload_users_if_changed();
+    void warn_about_case_twins();
     void revoke(const RefreshTokenClaims&);
 
     std::chrono::system_clock::time_point now() const
@@ -1040,6 +1065,7 @@ void TokenService::Impl::start()
                    m_ssl_context ? "HTTPS" : "plain HTTP");
     m_logger->info("Users: %1, access token lifetime: %2 s, refresh token lifetime: %3 s", m_users.users().size(),
                    m_config.token_ttl.count(), m_config.refresh_token_ttl.count());
+    warn_about_case_twins();
     if (m_config.sync_route.empty())
         m_logger->warn("No sync server URL configured, so GET /location answers 404");
     else
@@ -1076,6 +1102,18 @@ void TokenService::Impl::remove_connection(std::int_fast64_t id)
 }
 
 
+void TokenService::Impl::warn_about_case_twins()
+{
+    for (auto& [name, rec] : m_users.users()) {
+        const std::string* twin = m_users.find_case_twin(name);
+        if (twin && name < *twin)
+            m_logger->warn("Users '%1' and '%2' differ only by case, so neither gets a private Realm. Remove "
+                           "one of them.",
+                           name, *twin);
+    }
+}
+
+
 void TokenService::Impl::reload_users_if_changed()
 {
     if (m_config.users_file.empty())
@@ -1089,6 +1127,7 @@ void TokenService::Impl::reload_users_if_changed()
     try {
         m_users = UserStore::load(m_config.users_file); // Throws
         m_logger->info("Reloaded users from %1 (%2 users)", m_config.users_file, m_users.users().size());
+        warn_about_case_twins();
     }
     catch (const std::exception& e) {
         m_logger->error("Could not reload users, keeping the previous ones: %1", e.what());

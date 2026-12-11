@@ -165,7 +165,7 @@ public:
 
     /// Adds a user without any grants, or sets the password of an existing
     /// user, keeping their grants. Throws InvalidInput if any argument is
-    /// invalid.
+    /// invalid, or if the name differs from another user's only by case.
     void set_password(std::string_view name, std::string_view password, const ScryptParams& = {});
 
     /// Returns false if there was no such user.
@@ -199,12 +199,19 @@ public:
     /// the user may not log in to the app: they have been granted neither the
     /// app nor any of its Realms. A user granted the app gets their private
     /// Realm, "<app path>/users/<name>", with the access they have in the
-    /// app, and the other Realms below "<app path>/users" are refused. The
+    /// app, and the other Realms below "<app path>/users" are refused. A user
+    /// whose name differs from another's only by case gets no private Realm,
+    /// as on a case-insensitive filesystem both names are the same file. The
     /// user's grants of particular Realms come after, those of the app taking
     /// precedence over those for every app.
     std::optional<TokenScope> scope_for(std::string_view name, std::string_view app_id) const;
 
     const UserRecord* find(std::string_view name) const;
+
+    /// Another user whose name differs from `name` only by case (ASCII), or
+    /// null if there is none. set_password() refuses to create such a user,
+    /// but a users file may have been written by hand.
+    const std::string* find_case_twin(std::string_view name) const;
 
     const std::map<std::string, UserRecord, std::less<>>& users() const noexcept
     {
