@@ -122,6 +122,12 @@ public:
     using RemoteChangeset        = sync::RemoteChangeset;
     // clang-format on
 
+    // Most of these errors mean that the client knows of state that the
+    // server no longer has, typically because the server was restored from a
+    // backup, or because the client's entry expired. The client can recover
+    // from those by a client reset. `download_before_history_base`,
+    // `server_version_before_download` and `bad_client_type` are protocol
+    // violations, which a client reset would not fix.
     enum class BootstrapError {
         no_error = 0,
         client_file_expired,
@@ -131,7 +137,9 @@ public:
         bad_download_client_version,
         bad_server_version,
         bad_server_version_salt,
-        bad_client_type
+        bad_client_type,
+        download_before_history_base,
+        server_version_before_download,
     };
 
     struct HistoryEntryHandler {

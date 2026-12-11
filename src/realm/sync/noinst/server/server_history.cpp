@@ -710,7 +710,7 @@ auto ServerHistory::do_bootstrap_client_session(SaltedFileIdent client_file_iden
     auto recip_hist_base_version = version_type(m_acc->cf_rh_base_versions.get(client_file_index));
     if (download_progress.server_version < recip_hist_base_version) {
         logger.debug("Bad download progress: %1 < %2", download_progress.server_version, recip_hist_base_version);
-        return BootstrapError::bad_download_server_version;
+        return BootstrapError::download_before_history_base;
     }
 
     // If the main history has been trimmed or compacted to a point beyond the
@@ -740,12 +740,10 @@ auto ServerHistory::do_bootstrap_client_session(SaltedFileIdent client_file_iden
         return BootstrapError::bad_download_client_version;
 
     // Validate `server_version`
-    {
-        bool good = (server_version.version >= download_progress.server_version &&
-                     server_version.version <= current_server_version);
-        if (!good)
-            return BootstrapError::bad_server_version;
-    }
+    if (server_version.version < download_progress.server_version)
+        return BootstrapError::server_version_before_download;
+    if (server_version.version > current_server_version)
+        return BootstrapError::bad_server_version;
     {
         salt_type correct_salt = get_server_version_salt(server_version.version);
         bool good = (server_version.salt == correct_salt);

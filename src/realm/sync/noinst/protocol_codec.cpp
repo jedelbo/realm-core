@@ -3,6 +3,8 @@
 #include <realm/util/from_chars.hpp>
 #include <realm/sync/noinst/protocol_codec.hpp>
 
+#include <sstream>
+
 namespace realm::_impl {
 
 using OutputBuffer = util::ResettableExpandableBufferOutputStream;
@@ -283,6 +285,30 @@ void ServerProtocol::make_error_message(int protocol_version, OutputBuffer& out,
     out << "error " << int(error_code_2) << " " << message_size << " " << int(try_again) << " " << session_ident
         << "\n";                      // Throws
     out.write(message, message_size); // Throws
+}
+
+
+void ServerProtocol::make_json_error_message(OutputBuffer& out, sync::ProtocolError error_code,
+                                             std::string_view message, bool try_again,
+                                             sync::ProtocolErrorInfo::Action action, session_ident_type session_ident)
+{
+    using Action = sync::ProtocolErrorInfo::Action;
+    std::ostringstream action_name;
+    action_name << action; // Throws
+
+    // These are the fields that ClientProtocol::parse_message_received()
+    // requires in a JSON_ERROR message.
+    nlohmann::json body;
+    body["message"] = message;
+    body["tryAgain"] = try_again;
+    body["action"] = action_name.str();
+    body["shouldClientReset"] = (action == Action::ClientReset || action == Action::ClientResetNoRecovery);
+    body["isRecoveryModeDisabled"] = (action == Action::ClientResetNoRecovery);
+    std::string body_str = body.dump(); // Throws
+
+    out << "json_error " << int(error_code) << " " << body_str.size() << " " << session_ident << "\n"
+        << body_str; // Throws
+    REALM_ASSERT(!out.fail());
 }
 
 

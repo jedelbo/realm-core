@@ -600,6 +600,22 @@ public:
         m_connection_state_change_listeners[client_index] = std::move(handler_wrapped);
     }
 
+    using ErrorInfoHandler = void(const SessionErrorInfo&);
+
+    // Like set_client_side_error_handler(), but \a handler gets all the
+    // information about the error, such as the action the server requested.
+    void set_client_side_error_info_handler(int client_index, std::function<ErrorInfoHandler> handler)
+    {
+        auto handler_wrapped = [handler = std::move(handler)](ConnectionState state,
+                                                              std::optional<SessionErrorInfo> error_info) {
+            if (state != ConnectionState::disconnected)
+                return;
+            REALM_ASSERT(error_info);
+            handler(*error_info);
+        };
+        m_connection_state_change_listeners[client_index] = std::move(handler_wrapped);
+    }
+
     void set_client_side_error_rate(int client_index, int n, int m)
     {
         REALM_ASSERT(client_index >= 0 && client_index < m_num_clients);
@@ -868,6 +884,11 @@ public:
     void set_client_side_error_handler(std::function<ErrorHandler> handler)
     {
         MultiClientServerFixture::set_client_side_error_handler(0, std::move(handler));
+    }
+
+    void set_client_side_error_info_handler(std::function<ErrorInfoHandler> handler)
+    {
+        MultiClientServerFixture::set_client_side_error_info_handler(0, std::move(handler));
     }
 
     // Must be called before start().

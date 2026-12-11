@@ -1242,6 +1242,8 @@ public:
     static constexpr int PBS_FLX_MIGRATION_PROTOCOL_VERSION = 8;
     // Clients with sync protocol version less than 10 do not support log messages
     static constexpr int SERVER_LOG_PROTOCOL_VERSION = 10;
+    // Clients with sync protocol version 7 or greater act on the action in JSON_ERROR messages
+    static constexpr int JSON_ERROR_ACTION_PROTOCOL_VERSION = 7;
 
     SyncConnection(ServerImpl& serv, std::int_fast64_t id, std::unique_ptr<network::Socket>&& socket,
                    std::unique_ptr<network::ssl::Stream>&& ssl_stream,
@@ -1486,7 +1488,11 @@ public:
 
     void receive_error_message(session_ident_type, int error_code, std::string_view error_body);
 
-    void protocol_error(ProtocolError, Session* = nullptr);
+    // Pass `action` = ClientReset only when the server has lost state that the
+    // client depends on, never for a protocol violation: the client discards
+    // its unsynced changes, or recovers them, without telling the app.
+    void protocol_error(ProtocolError, Session* = nullptr,
+                        ProtocolErrorInfo::Action action = ProtocolErrorInfo::Action::NoAction);
 
     void initiate_soft_close();
 
@@ -2385,7 +2391,7 @@ public:
     // The session will detach itself from the server file when the deactivation
     // process is initiated, regardless of whether it is initiated by the
     // client, or by calling this function.
-    void initiate_deactivation(ProtocolError error_code)
+    void initiate_deactivation(ProtocolError error_code, ProtocolErrorInfo::Action action)
     {
         REALM_ASSERT(is_session_level_error(error_code));
         REALM_ASSERT(!error_occurred()); // Must only be called once
@@ -2395,6 +2401,7 @@ public:
         if (REALM_LIKELY(!unbind_message_received())) {
             detach_from_server_file();
             m_error_code = error_code;
+            m_error_action = action;
             // Protocol state is now SendError
             ensure_enlisted_to_send();
             return;
@@ -2550,7 +2557,7 @@ public:
     bool receive_ident_message(file_ident_type client_file_ident, salt_type client_file_ident_salt,
                                version_type scan_server_version, version_type scan_client_version,
                                version_type latest_server_version, salt_type latest_server_version_salt,
-                               ProtocolError& error)
+                               ProtocolError& error, ProtocolErrorInfo::Action& error_action)
     {
         // Protocol state must be WaitForIdent
         REALM_ASSERT(!need_client_file_ident());
@@ -2576,8 +2583,13 @@ public:
             m_server_file->bootstrap_client_session(client_file_ident_2, download_progress, server_version_2,
                                                     client_type, upload_threshold, locked_server_version,
                                                     logger); // Throws
+        // All bootstrap errors, other than the protocol violations, mean that
+        // the client has state that the server has lost (or expired), so the
+        // client can only go on by a client reset.
+        error_action = ProtocolErrorInfo::Action::ClientReset;
         switch (error_2) {
             case BootstrapError::no_error:
+                error_action = ProtocolErrorInfo::Action::NoAction;
                 break;
             case BootstrapError::client_file_expired:
                 logger.warn("Client (%1) expired", client_file_ident); // Throws
@@ -2597,6 +2609,12 @@ public:
                 logger.error("Bad download progress server version in IDENT message"); // Throws
                 error = ProtocolError::bad_server_version;
                 return false;
+            case BootstrapError::download_before_history_base:
+                logger.error("Download progress server version in IDENT message precedes the base "
+                             "of the client's history"); // Throws
+                error = ProtocolError::bad_server_version;
+                error_action = ProtocolErrorInfo::Action::NoAction;
+                return false;
             case BootstrapError::bad_download_client_version:
                 logger.error("Bad download progress client version in IDENT message"); // Throws
                 error = ProtocolError::bad_client_version;
@@ -2604,6 +2622,11 @@ public:
             case BootstrapError::bad_server_version:
                 logger.error("Bad server version (message_type='ident')"); // Throws
                 error = ProtocolError::bad_server_version;
+                return false;
+            case BootstrapError::server_version_before_download:
+                logger.error("Latest server version in IDENT message precedes the download progress"); // Throws
+                error = ProtocolError::bad_server_version;
+                error_action = ProtocolErrorInfo::Action::NoAction;
                 return false;
             case BootstrapError::bad_server_version_salt:
                 logger.error("Bad server version salt in IDENT message"); // Throws
@@ -2613,6 +2636,7 @@ public:
                 logger.error("Bad client type (%1) in IDENT message", int(client_type)); // Throws
                 error = ProtocolError::bad_client_file_ident; // FIXME: Introduce new protocol-level error
                                                               // `bad_client_type`.
+                error_action = ProtocolErrorInfo::Action::NoAction;
                 return false;
         }
 
@@ -3024,6 +3048,8 @@ private:
 
     // Zero until initiate_deactivation() is called.
     ProtocolError m_error_code = {};
+    // What the client is asked to do about `m_error_code`.
+    ProtocolErrorInfo::Action m_error_action = ProtocolErrorInfo::Action::NoAction;
 
     // The current point of progression of the download process. Set to (<server
     // version>, <client version>) of the IDENT message when the IDENT message
@@ -3156,7 +3182,8 @@ private:
                     if (REALM_UNLIKELY(!not_expired)) {
                         logger.debug("History scanning failed: Client file entry "
                                      "expired during session"); // Throws
-                        conn.protocol_error(ProtocolError::client_file_expired, this);
+                        conn.protocol_error(ProtocolError::client_file_expired, this,
+                                            ProtocolErrorInfo::Action::ClientReset); // Throws
                         // Session object may have been destroyed at this point
                         // (suicide).
                         return false;
@@ -3339,16 +3366,25 @@ private:
         const char* message = get_protocol_error_message(int(error_code));
         std::size_t message_size = std::strlen(message);
         bool try_again = determine_try_again(error_code);
-
-        logger.detail("Sending: ERROR(error_code=%1, message_size=%2, try_again=%3)", int(error_code), message_size,
-                      try_again); // Throws
+        ProtocolErrorInfo::Action action = m_error_action;
 
         ServerProtocol& protocol = get_server_protocol();
         OutputBuffer& out = m_connection.get_output_buffer();
         int protocol_version = m_connection.get_client_protocol_version();
-        protocol.make_error_message(protocol_version, out, error_code, message, message_size, try_again,
-                                    m_session_ident); // Throws
-        m_connection.initiate_write_output_buffer();  // Throws
+        if (action != ProtocolErrorInfo::Action::NoAction &&
+            protocol_version >= SyncConnection::JSON_ERROR_ACTION_PROTOCOL_VERSION) {
+            logger.detail("Sending: JSON_ERROR(error_code=%1, message_size=%2, try_again=%3, action=%4)",
+                          int(error_code), message_size, try_again, action); // Throws
+            protocol.make_json_error_message(out, error_code, {message, message_size}, try_again, action,
+                                             m_session_ident); // Throws
+        }
+        else {
+            logger.detail("Sending: ERROR(error_code=%1, message_size=%2, try_again=%3)", int(error_code),
+                          message_size, try_again); // Throws
+            protocol.make_error_message(protocol_version, out, error_code, message, message_size, try_again,
+                                        m_session_ident); // Throws
+        }
+        m_connection.initiate_write_output_buffer(); // Throws
 
         m_error_message_sent = true;
         // Protocol state is now WaitForUnbindErr
@@ -3890,11 +3926,13 @@ void ServerFile::finalize_work_stage_1()
         file_ident_type client_file_ident = entry.first;
         ExtendedIntegrationError error = entry.second;
         ProtocolError error_2 = ProtocolError::other_session_error;
+        auto action = ProtocolErrorInfo::Action::NoAction;
         switch (error) {
             case ExtendedIntegrationError::client_file_expired:
                 logger.debug("Changeset integration failed: Client file entry "
                              "expired during session"); // Throws
                 error_2 = ProtocolError::client_file_expired;
+                action = ProtocolErrorInfo::Action::ClientReset;
                 break;
             case ExtendedIntegrationError::bad_origin_file_ident:
                 error_2 = ProtocolError::bad_origin_file_ident;
@@ -3907,7 +3945,7 @@ void ServerFile::finalize_work_stage_1()
         if (i != m_identified_sessions.end()) {
             Session& sess = *i->second;
             SyncConnection& conn = sess.get_connection();
-            conn.protocol_error(error_2, &sess); // Throws
+            conn.protocol_error(error_2, &sess, action); // Throws
         }
         const IntegratableChangesetList& list = m_changesets_from_downstream[client_file_ident];
         std::size_t num_changesets = list.changesets.size();
@@ -4613,11 +4651,12 @@ void SyncConnection::receive_ident_message(session_ident_type session_ident, fil
     }
 
     ProtocolError error = {};
+    auto action = ProtocolErrorInfo::Action::NoAction;
     bool success = sess.receive_ident_message(client_file_ident, client_file_ident_salt, scan_server_version,
                                               scan_client_version, latest_server_version, latest_server_version_salt,
-                                              error); // Throws
-    if (REALM_UNLIKELY(!success))                     // Throws
-        protocol_error(error, &sess);                 // Throws
+                                              error, action); // Throws
+    if (REALM_UNLIKELY(!success))                             // Throws
+        protocol_error(error, &sess, action);                 // Throws
 }
 
 void SyncConnection::receive_upload_message(session_ident_type session_ident, version_type progress_client_version,
@@ -4951,7 +4990,7 @@ void SyncConnection::handle_write_error(std::error_code ec)
 // errors, the specified session will have been destroyed upon return from
 // protocol_error() if, and only if the negotiated protocol version is less than
 // 23.
-void SyncConnection::protocol_error(ProtocolError error_code, Session* sess)
+void SyncConnection::protocol_error(ProtocolError error_code, Session* sess, ProtocolErrorInfo::Action action)
 {
     REALM_ASSERT(!m_is_closing);
     bool session_level = is_session_level_error(error_code);
@@ -4964,7 +5003,7 @@ void SyncConnection::protocol_error(ProtocolError error_code, Session* sess)
     }
     session_ident_type session_ident = (session_level ? sess->get_session_ident() : 0);
     if (session_level) {
-        sess->initiate_deactivation(error_code); // Throws
+        sess->initiate_deactivation(error_code, action); // Throws
         return;
     }
     do_initiate_soft_close(error_code, session_ident); // Throws
