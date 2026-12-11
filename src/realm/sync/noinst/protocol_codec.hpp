@@ -284,7 +284,10 @@ public:
                     info.client_reset_recovery_is_disabled = json["isRecoveryModeDisabled"];
                     info.is_fatal = sync::IsFatal{!json["tryAgain"]};
                     info.message = json["message"];
-                    info.log_url = std::make_optional<std::string>(json["logURL"]);
+                    // The self-hosted server has no log URL to point at
+                    if (auto log_url = json.find("logURL"); log_url != json.end()) {
+                        info.log_url = log_url->get<std::string>();
+                    }
                     info.should_client_reset = std::make_optional<bool>(json["shouldClientReset"]);
                     info.server_requests_action = string_to_action(json["action"]); // Throws
 
@@ -666,6 +669,12 @@ public:
 
     void make_error_message(int protocol_version, OutputBuffer&, sync::ProtocolError error_code, const char* message,
                             std::size_t message_size, bool try_again, session_ident_type session_ident);
+
+    // Like make_error_message(), but as a JSON_ERROR message that tells the
+    // client what to do about the error. Requires protocol version 7 or later.
+    void make_json_error_message(OutputBuffer&, sync::ProtocolError error_code, std::string_view message,
+                                 bool try_again, sync::ProtocolErrorInfo::Action action,
+                                 session_ident_type session_ident);
 
     void make_pong(OutputBuffer&, milliseconds_type timestamp);
 

@@ -1591,14 +1591,21 @@ TEST(Sync_ErrorAfterServerRestore_BadClientFileIdent)
     bool did_fail = false;
     {
         ClientServerFixture fixture(server_dir, test_context);
-        auto error_handler = [&](Status status, bool is_fatal) {
-            CHECK_EQUAL(status, ErrorCodes::SyncClientResetRequired);
-            CHECK(is_fatal);
+        Session::Config config;
+        config.connection_state_change_listener = [&](ConnectionState state,
+                                                      std::optional<SessionErrorInfo> error_info) {
+            if (state != ConnectionState::disconnected)
+                return;
+            REALM_ASSERT(error_info);
+            CHECK_EQUAL(error_info->status, ErrorCodes::SyncClientResetRequired);
+            CHECK(error_info->is_fatal);
+            // The server asks the client to reset, so that SyncSession
+            // performs an automatic client reset
+            CHECK_EQUAL(error_info->server_requests_action, ProtocolErrorInfo::Action::ClientReset);
             did_fail = true;
             fixture.stop();
         };
-        fixture.set_client_side_error_handler(error_handler);
-        Session session = fixture.make_bound_session(db, server_path);
+        Session session = fixture.make_bound_session(db, server_path, std::move(config));
         fixture.start();
         session.wait_for_download_complete_or_client_stopped();
     }

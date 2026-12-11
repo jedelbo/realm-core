@@ -285,6 +285,17 @@ bool determine_try_again(ProtocolError error_code) noexcept
 }
 
 
+// The action the client should take on a session level error. The client can
+// only recover from the errors that it reports as SyncClientResetRequired by
+// discarding its synchronization state, so ask it to do a client reset.
+ProtocolErrorInfo::Action determine_error_action(ProtocolError error_code)
+{
+    if (protocol_error_to_status(error_code, {}) == ErrorCodes::SyncClientResetRequired)
+        return ProtocolErrorInfo::Action::ClientReset;
+    return ProtocolErrorInfo::Action::NoAction;
+}
+
+
 class ServerFile;
 class ServerImpl;
 class HTTPConnection;
@@ -1242,6 +1253,8 @@ public:
     static constexpr int PBS_FLX_MIGRATION_PROTOCOL_VERSION = 8;
     // Clients with sync protocol version less than 10 do not support log messages
     static constexpr int SERVER_LOG_PROTOCOL_VERSION = 10;
+    // Clients with sync protocol version 7 or greater act on the action in JSON_ERROR messages
+    static constexpr int JSON_ERROR_ACTION_PROTOCOL_VERSION = 7;
 
     SyncConnection(ServerImpl& serv, std::int_fast64_t id, std::unique_ptr<network::Socket>&& socket,
                    std::unique_ptr<network::ssl::Stream>&& ssl_stream,
@@ -3339,16 +3352,25 @@ private:
         const char* message = get_protocol_error_message(int(error_code));
         std::size_t message_size = std::strlen(message);
         bool try_again = determine_try_again(error_code);
-
-        logger.detail("Sending: ERROR(error_code=%1, message_size=%2, try_again=%3)", int(error_code), message_size,
-                      try_again); // Throws
+        ProtocolErrorInfo::Action action = determine_error_action(error_code);
 
         ServerProtocol& protocol = get_server_protocol();
         OutputBuffer& out = m_connection.get_output_buffer();
         int protocol_version = m_connection.get_client_protocol_version();
-        protocol.make_error_message(protocol_version, out, error_code, message, message_size, try_again,
-                                    m_session_ident); // Throws
-        m_connection.initiate_write_output_buffer();  // Throws
+        if (action != ProtocolErrorInfo::Action::NoAction &&
+            protocol_version >= SyncConnection::JSON_ERROR_ACTION_PROTOCOL_VERSION) {
+            logger.detail("Sending: JSON_ERROR(error_code=%1, message_size=%2, try_again=%3, action=%4)",
+                          int(error_code), message_size, try_again, action); // Throws
+            protocol.make_json_error_message(out, error_code, {message, message_size}, try_again, action,
+                                             m_session_ident); // Throws
+        }
+        else {
+            logger.detail("Sending: ERROR(error_code=%1, message_size=%2, try_again=%3)", int(error_code),
+                          message_size, try_again); // Throws
+            protocol.make_error_message(protocol_version, out, error_code, message, message_size, try_again,
+                                        m_session_ident); // Throws
+        }
+        m_connection.initiate_write_output_buffer(); // Throws
 
         m_error_message_sent = true;
         // Protocol state is now WaitForUnbindErr
