@@ -79,7 +79,7 @@ struct Instruction;
 
 namespace instr {
 
-using PrimaryKey = mpark::variant<mpark::monostate, int64_t, GlobalKey, InternString, ObjectId, UUID>;
+using PrimaryKey = mpark::variant<mpark::monostate, int64_t, InternString, ObjectId, UUID>;
 
 struct Path {
     using Element = mpark::variant<InternString, uint32_t>;
@@ -185,7 +185,8 @@ struct Payload {
     /// Core, but with some special values:
     ///
     /// - Null (0) indicates a NULL value of any type.
-    /// - GlobalKey (-1) indicates an internally generated object ID.
+    /// - -1 is reserved. It used to identify objects in tables without a primary key, which sync no longer
+    ///   supports. The parser rejects it.
     /// - ObjectValue (-2) indicates the creation of an embedded object.
     /// - Dictionary (-3) indicates the creation of a dictionary.
     /// - Erased (-4) indicates that a dictionary element should be erased.
@@ -212,7 +213,7 @@ struct Payload {
         // Special value indicating that an embedded object should be created at
         // the position.
         ObjectValue = -2,
-        GlobalKey = -1,
+        // -1 is reserved (formerly GlobalKey)
         Null = 0,
         Int = 1,
         Bool = 2,
@@ -238,7 +239,6 @@ struct Payload {
     };
 
     union Data {
-        GlobalKey key;
         int64_t integer;
         bool boolean;
         StringBufferRange str;
@@ -380,8 +380,6 @@ struct Payload {
                 case Type::Dictionary:
                 case Type::ObjectValue:
                     return true;
-                case Type::GlobalKey:
-                    return lhs.data.key == rhs.data.key;
                 case Type::Int:
                     return lhs.data.integer == rhs.data.integer;
                 case Type::Bool:
@@ -800,8 +798,6 @@ inline const char* get_type_name(Instruction::Payload::Type type)
             return "Dictionary";
         case Type::ObjectValue:
             return "ObjectValue";
-        case Type::GlobalKey:
-            return "GlobalKey";
         case Type::Null:
             return "Null";
         case Type::Int:
@@ -872,8 +868,6 @@ inline bool is_valid_key_type(Instruction::Payload::Type type) noexcept
         case Type::ObjectId:
             [[fallthrough]];
         case Type::UUID:
-            [[fallthrough]];
-        case Type::GlobalKey:
             return true;
         case Type::Null: // Mixed is not a valid primary key
             [[fallthrough]];
@@ -919,8 +913,6 @@ inline DataType get_data_type(Instruction::Payload::Type type) noexcept
         case Type::Set:
             [[fallthrough]];
         case Type::ObjectValue:
-            [[fallthrough]];
-        case Type::GlobalKey:
             REALM_TERMINATE(util::format("Invalid data type: %1", int8_t(type)).c_str());
     }
     return type_Int; // Make compiler happy

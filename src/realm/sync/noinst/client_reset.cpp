@@ -105,8 +105,13 @@ void transfer_group(const Transaction& group_src, Transaction& group_dst, util::
             throw ClientResetFailed(util::format("Client reset requires a primary key column in %1 table '%2'",
                                                  (has_pk_src ? "dest" : "source"), table_name));
         }
-        if (!has_pk_src)
+        if (!has_pk_src) {
+            if (!table_src->is_embedded() || !table_dst->is_embedded()) {
+                throw ClientResetFailed(
+                    util::format("Client reset requires a primary key column in table '%1'", table_name));
+            }
             continue;
+        }
 
         // Now the tables both have primary keys. Check type.
         if (pk_col_src.get_type() != pk_col_dst.get_type()) {

@@ -1045,7 +1045,7 @@ void mark_as_synchronized(DB& db)
     progress.upload.last_integrated_server_version = current_version;
     sync::VersionInfo info_out;
     history.set_sync_progress(progress, 0, info_out);
-    history.set_client_file_ident({1, 0}, false);
+    history.set_client_file_ident({1, 0});
 }
 
 std::pair<DBRef, DBRef> prepare_db(const std::string& path, const std::string& copy_path,

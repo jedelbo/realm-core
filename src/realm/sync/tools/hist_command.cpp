@@ -478,8 +478,7 @@ private:
 
     bool modify_class(Instruction::Type instruction_type) const noexcept
     {
-        GlobalKey object_id;
-        return modify_object(instruction_type, object_id);
+        return modify_object(instruction_type, mpark::monostate{});
     }
 
     bool modify_object(Instruction::Type instruction_type, sync::instr::PrimaryKey object_id,
@@ -1828,7 +1827,7 @@ int main(int argc, char* argv[])
     util::Optional<file_ident_type> reciprocal;
     util::Optional<file_ident_type> origin_file;
     std::string class_name;
-    GlobalKey object_id;
+    sync::instr::PrimaryKey object_id;
     std::string property;
     std::unique_ptr<Expr> expression;
     file_ident_type client_file = 0;
@@ -1949,9 +1948,9 @@ int main(int argc, char* argv[])
                 }
             }
             else if (std::strcmp(arg, "-O") == 0 || std::strcmp(arg, "--object") == 0) {
-                GlobalKey value;
+                int64_t value;
                 if (get_parsed_value(value)) {
-                    object_id = std::move(value);
+                    object_id = value;
                     continue;
                 }
             }
@@ -2139,13 +2138,10 @@ int main(int argc, char* argv[])
                 "                       on instruction conditions.\n"
                 "  -C, --class <name>   The class name that applies when specifying various\n"
                 "                       instruction conditions, such as `--modifies-object`.\n"
-                "  -O, --object <object ident>\n"
-                "                       The object identifier that applies when specifying\n"
-                "                       various instruction conditions, such as\n"
-                "                       `--modifies-object`. An object identifier is a pair of\n"
-                "                       integers in hexadecimal form separated by a hyphen (`-`)\n"
-                "                       and enclosed in curly braces. It could be `{5-17A}`, for\n"
-                "                       example.\n"
+                "  -O, --object <integer primary key>\n"
+                "                       The integer primary key of the object that applies when\n"
+                "                       specifying various instruction conditions, such as\n"
+                "                       `--modifies-object`.\n"
                 "  -P, --property <name>  The property name that applies when specifying various\n"
                 "                       instruction conditions, such as `--modifies-property`.\n"
                 "  -m, --modifies-object  Only include history entries that contain an\n"

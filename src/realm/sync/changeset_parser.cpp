@@ -65,7 +65,6 @@ struct State {
     float read_float();                       // Throws
     double read_double();                     // Throws
     InternString read_intern_string();        // Throws
-    GlobalKey read_global_key();              // Throws
     Timestamp read_timestamp();               // Throws
     ObjectId read_object_id();                // Throws
     Decimal128 read_decimal();                // Throws
@@ -139,8 +138,6 @@ Instruction::Payload::Type State::read_payload_type()
     auto type = Instruction::Payload::Type(read_int());
     // Validate the type.
     switch (type) {
-        case Type::GlobalKey:
-            [[fallthrough]];
         case Type::Erased:
             [[fallthrough]];
         case Type::Set:
@@ -205,9 +202,6 @@ Instruction::Payload State::read_payload()
     payload.type = read_payload_type();
     auto& data = payload.data;
     switch (payload.type) {
-        case Type::GlobalKey: {
-            parser_error("Unsupported payload data type");
-        }
         case Type::Int: {
             data.integer = read_int();
             return payload;
@@ -283,8 +277,6 @@ Instruction::PrimaryKey State::read_object_key()
             return read_int();
         case Type::String:
             return read_intern_string();
-        case Type::GlobalKey:
-            return read_global_key();
         case Type::ObjectId:
             return read_object_id();
         case Type::UUID:
@@ -590,13 +582,6 @@ InternString State::read_intern_string()
     return InternString{index};
 }
 
-GlobalKey State::read_global_key()
-{
-    uint64_t hi = read_int<uint64_t>(); // Throws
-    uint64_t lo = read_int<uint64_t>(); // Throws
-    return GlobalKey{hi, lo};
-}
-
 Timestamp State::read_timestamp()
 {
     int64_t seconds = read_int<int64_t>();     // Throws
@@ -709,10 +694,6 @@ OwnedMixed parse_base64_encoded_primary_key(std::string_view str)
             auto str = state.read_string();
             return OwnedMixed{std::string{str.data(), str.size()}};
         }
-        case Type::GlobalKey:
-            // GlobalKey's are not actually used as primary keys in sync. We currently have wire protocol support
-            // for them, but we've never sent them to the sync server.
-            REALM_UNREACHABLE();
         case Type::ObjectId:
             return OwnedMixed{state.read_object_id()};
         case Type::UUID:

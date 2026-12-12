@@ -719,6 +719,12 @@ Table* Group::do_add_table(StringData name, Table::Type table_type, bool do_repl
     if (REALM_UNLIKELY(name.size() > max_table_name_length))
         throw InvalidArgument(ErrorCodes::InvalidName, util::format("Name too long: %1", name));
 
+    // Replicate before changing anything, so that a replication refusing the table (sync refuses public tables
+    // without a primary key) leaves the group untouched.
+    Replication* repl = *get_repl();
+    if (do_repl && repl)
+        repl->add_class(key, name, table_type); // Throws
+
     using namespace _impl;
     size_t table_ndx = key2ndx(key);
     ref_type ref = Table::create_empty_table(m_alloc, key); // Throws
@@ -737,10 +743,6 @@ Table* Group::do_add_table(StringData name, Table::Type table_type, bool do_repl
         m_tables.set(table_ndx, rot);       // Throws
         m_table_names.set(table_ndx, name); // Throws
     }
-
-    Replication* repl = *get_repl();
-    if (do_repl && repl)
-        repl->add_class(key, name, table_type);
 
     ++m_num_tables;
 

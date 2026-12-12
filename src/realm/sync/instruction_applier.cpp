@@ -128,22 +128,17 @@ void InstructionApplier::operator()(const Instruction::AddTable& instr)
     auto add_table = util::overload{
         [&](const Instruction::AddTable::TopLevelTable& spec) {
             auto table_type = (spec.is_asymmetric ? Table::Type::TopLevelAsymmetric : Table::Type::TopLevel);
-            if (spec.pk_type == Instruction::Payload::Type::GlobalKey) {
-                m_transaction.get_or_add_table(table_name, table_type);
+            if (!is_valid_key_type(spec.pk_type)) {
+                bad_transaction_log("Invalid primary key type '%1' while adding table '%2'", int8_t(spec.pk_type),
+                                    table_name);
             }
-            else {
-                if (!is_valid_key_type(spec.pk_type)) {
-                    bad_transaction_log("Invalid primary key type '%1' while adding table '%2'", int8_t(spec.pk_type),
-                                        table_name);
-                }
-                DataType pk_type = get_data_type(spec.pk_type);
-                StringData pk_field = get_string(spec.pk_field);
-                bool nullable = spec.pk_nullable;
+            DataType pk_type = get_data_type(spec.pk_type);
+            StringData pk_field = get_string(spec.pk_field);
+            bool nullable = spec.pk_nullable;
 
-                if (!m_transaction.get_or_add_table_with_primary_key(table_name, pk_type, pk_field, nullable,
-                                                                     table_type)) {
-                    bad_transaction_log("AddTable: The existing table '%1' has different properties", table_name);
-                }
+            if (!m_transaction.get_or_add_table_with_primary_key(table_name, pk_type, pk_field, nullable,
+                                                                 table_type)) {
+                bad_transaction_log("AddTable: The existing table '%1' has different properties", table_name);
             }
         },
         [&](const Instruction::AddTable::EmbeddedTable&) {
@@ -232,12 +227,6 @@ void InstructionApplier::operator()(const Instruction::CreateObject& instr)
                          }
                          m_last_object = table->create_object_with_primary_key(id);
                      },
-                     [&](GlobalKey key) {
-                         if (pk_col) {
-                             bad_transaction_log("CreateObject(GlobalKey) on table with a primary key");
-                         }
-                         m_last_object = table->create_object(key);
-                     },
                  },
                  instr.object);
 }
@@ -270,8 +259,6 @@ void InstructionApplier::visit_payload(const Instruction::Payload& payload, F&& 
             return visitor(Instruction::Payload::Dictionary{});
         case Type::Erased:
             return visitor(Instruction::Payload::Erased{});
-        case Type::GlobalKey:
-            return visitor(realm::util::none); // FIXME: Not sure about this
         case Type::Null:
             return visitor(realm::util::none);
         case Type::Int:
@@ -1072,27 +1059,22 @@ bool InstructionApplier::check_links_exist(const Instruction::Payload& payload)
         if (target_table->is_embedded()) {
             bad_transaction_log("Link to embedded table '%1'", target_table_name);
         }
-        Mixed linked_pk =
-            mpark::visit(util::overload{[&](mpark::monostate) {
-                                            return Mixed{}; // the link exists and the pk is null
-                                        },
-                                        [&](int64_t pk) {
-                                            return Mixed{pk};
-                                        },
-                                        [&](InternString interned_pk) {
-                                            return Mixed{get_string(interned_pk)};
-                                        },
-                                        [&](GlobalKey) -> Mixed {
-                                            bad_transaction_log(
-                                                "Unexpected link to embedded object while validating a primary key");
-                                        },
-                                        [&](ObjectId pk) {
-                                            return Mixed{pk};
-                                        },
-                                        [&](UUID pk) {
-                                            return Mixed{pk};
-                                        }},
-                         payload.data.link.target);
+        Mixed linked_pk = mpark::visit(util::overload{[&](mpark::monostate) {
+                                                          return Mixed{}; // the link exists and the pk is null
+                                                      },
+                                                      [&](int64_t pk) {
+                                                          return Mixed{pk};
+                                                      },
+                                                      [&](InternString interned_pk) {
+                                                          return Mixed{get_string(interned_pk)};
+                                                      },
+                                                      [&](ObjectId pk) {
+                                                          return Mixed{pk};
+                                                      },
+                                                      [&](UUID pk) {
+                                                          return Mixed{pk};
+                                                      }},
+                                       payload.data.link.target);
 
         if (!target_table->find_primary_key(linked_pk)) {
             valid_payload = false;
@@ -1813,15 +1795,6 @@ ObjKey InstructionApplier::get_object_key(Table& table, const Instruction::Prima
                         name, pk, table_name, pk_name, pk_type);
                 }
                 ObjKey key = table.get_objkey_from_primary_key(pk);
-                return key;
-            },
-            [&](GlobalKey id) {
-                if (pk_col) {
-                    bad_transaction_log(
-                        "%1 instruction without primary key, but table '%2' has a primary key column of type %3",
-                        name, table_name, pk_type);
-                }
-                ObjKey key = table.get_objkey_from_global_key(id);
                 return key;
             },
             [&](ObjectId pk) {

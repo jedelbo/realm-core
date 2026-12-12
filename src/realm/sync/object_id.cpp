@@ -24,9 +24,6 @@ std::ostream& realm::sync::operator<<(std::ostream& os, format_pk fmt)
         [&](StringData x) {
             os << "\"" << x << "\"";
         },
-        [&](GlobalKey x) {
-            os << "GlobalKey{" << x << "}";
-        },
         [&](ObjectId x) {
             os << "ObjectId{" << x << "}";
         },

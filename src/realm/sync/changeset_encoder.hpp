@@ -60,7 +60,6 @@ private:
     void append_value(float);
     void append_value(double);
     void append_value(InternString);
-    void append_value(GlobalKey);
     void append_value(Timestamp);
     void append_value(ObjectId);
     void append_value(Decimal128);

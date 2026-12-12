@@ -285,6 +285,10 @@ public:
         return table_name_to_class_name(get_table_name(key));
     }
     bool table_is_public(TableKey key) const;
+    static bool table_name_is_public(StringData table_name) noexcept
+    {
+        return table_name.begins_with(g_class_name_prefix);
+    }
     static StringData table_name_to_class_name(StringData table_name)
     {
         if (table_name.begins_with(g_class_name_prefix)) {
@@ -919,7 +923,7 @@ inline StringData Group::get_table_name(TableKey key) const
 
 inline bool Group::table_is_public(TableKey key) const
 {
-    return get_table_name(key).begins_with(g_class_name_prefix);
+    return table_name_is_public(get_table_name(key));
 }
 
 inline bool Group::has_table(StringData name) const noexcept
