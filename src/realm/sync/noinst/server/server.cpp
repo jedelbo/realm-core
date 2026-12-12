@@ -15,6 +15,7 @@
 #include <realm/sync/noinst/protocol_codec.hpp>
 #include <realm/sync/noinst/server/access_control.hpp>
 #include <realm/sync/noinst/server/server_dir.hpp>
+#include <realm/util/ascii_case.hpp>
 #include <realm/sync/noinst/server/server_file_access_cache.hpp>
 #include <realm/sync/noinst/server/server_impl_base.hpp>
 #include <realm/sync/transform.hpp>
@@ -2498,6 +2499,11 @@ public:
                           path, short_token_fmt(signed_user_token), int(need_client_file_ident),
                           int(is_subserver)); // Throws
         }
+
+        // Paths that differ only by case are the same Realm. On a
+        // case-insensitive filesystem they are the same file, so they must
+        // also be the same to the access rules, and the same ServerFile.
+        path = util::to_lower_ascii(path); // Throws
 
         ServerImpl& server = m_connection.get_server();
         _impl::VirtualPathComponents virt_path_components =

@@ -192,7 +192,9 @@ struct SyncConfig {
     // Which of the Realms of the user's App to sync. The sync server keeps an App's Realms below the path given
     // by the "path" claim of the user's access token (or "/<app id>" if the token has none), so a partition
     // "teams/red" of the app "notes" is the Realm "/notes/teams/red". A user may sync every partition of the
-    // apps they have been granted. The local file is named after the partition, too.
+    // apps they have been granted. The local file is named after the partition, too. Partitions that differ
+    // only by case are the same Realm: the sync server compares Realm paths in lower case, and the local file
+    // is named in lower case.
     //
     // One or more segments separated by "/", each of characters from [A-Za-z0-9._-], not starting with "."
     // and not ending with ".realm", ".realm.lock" or ".realm.management"; at most 128 characters in all.

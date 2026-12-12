@@ -188,10 +188,19 @@ TEST(Sync_Auth_TokenRealmsClaimIsParsed)
         CHECK(parse(R"({"path": "/notes"})", token));
         CHECK(token.realms.empty());
     }
-    // A malformed claim makes the token unusable
-    for (const char* claims :
-         {R"({"realms": []})", R"({"realms": {"/notes": "download"}})", R"({"realms": {"/notes": [["download"]]}})",
-          R"({"realms": {"/notes": {}}})", R"({"realms": "/notes"})"}) {
+    {
+        // Paths are in lower case, as the sync server compares Realm paths
+        AccessToken token;
+        CHECK(parse(R"({"path": "/Notes", "realms": {"/Notes/Teams/Red": ["download"]}})", token));
+        CHECK(token.path == util::Optional<RealmFileIdent>("/notes"));
+        CHECK((token.realms == decltype(token.realms){{"/notes/teams/red", 0 | Privilege::Download}}));
+    }
+    // A malformed claim makes the token unusable, as do two rules for one
+    // Realm, also when their paths differ only by case
+    for (const char* claims : {R"({"realms": []})", R"({"realms": {"/notes": "download"}})",
+                               R"({"realms": {"/notes": [["download"]]}})", R"({"realms": {"/notes": {}}})",
+                               R"({"realms": "/notes"})", R"({"realms": {"/notes/a": ["download"], "/notes/a": []}})",
+                               R"({"realms": {"/notes/a": ["download"], "/notes/A": []}})"}) {
         AccessToken token;
         CHECK_NOT(parse(claims, token));
     }

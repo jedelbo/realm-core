@@ -4,6 +4,7 @@
 #include <vector>
 #include <stack>
 
+#include <realm/util/ascii_case.hpp>
 #include <realm/util/base64.hpp>
 #include <realm/util/json_parser.hpp>
 #include <realm/sync/noinst/server/permissions.hpp>
@@ -161,7 +162,9 @@ struct AccessTokenParser {
             case await_path: {
                 if (event.type != JSONEvent::string)
                     return JSONError::unexpected_token;
-                m_token.path = RealmFileIdent{event.escaped_string_value()}; // FIXME: Unescape
+                // In lower case, as the sync server compares Realm paths
+                m_token.path =
+                    util::to_lower_ascii(std::string_view(event.escaped_string_value())); // FIXME: Unescape
                 state_stack.pop();
                 break;
             }
@@ -195,9 +198,10 @@ struct AccessTokenParser {
                 }
                 if (event.type != JSONEvent::string)
                     return JSONError::unexpected_token;
-                // The path of a Realm, such as "/notes/users/alice"
+                // The path of a Realm, such as "/notes/users/alice", in lower
+                // case, as the sync server compares Realm paths
                 std::string buffer(event.escaped_string_value().size(), '\0');
-                m_realm_path = std::string(event.unescape_string(buffer.data()));
+                m_realm_path = util::to_lower_ascii(std::string_view(event.unescape_string(buffer.data())));
                 state_stack.push(await_realm_access);
                 break;
             }
@@ -214,7 +218,10 @@ struct AccessTokenParser {
                     m_realm_access |= access_bits(event.escaped_string_value());
                 }
                 else if (event.type == JSONEvent::array_end) {
-                    m_token.realms.insert_or_assign(std::move(m_realm_path), m_realm_access);
+                    // Rules for paths that differ only by case would be for
+                    // the same Realm, and a duplicate is a mistake too
+                    if (!m_token.realms.emplace(std::move(m_realm_path), m_realm_access).second)
+                        return JSONError::unexpected_token;
                     state_stack.pop();
                 }
                 else {

@@ -23,6 +23,7 @@
 #include <realm/db.hpp>
 #include <realm/object-store/sync/app_config.hpp>
 #include <realm/sync/config.hpp>
+#include <realm/util/ascii_case.hpp>
 #include <realm/util/file.hpp>
 #include <realm/util/hex_dump.hpp>
 #include <realm/util/sha_crypto.hpp>
@@ -458,9 +459,12 @@ std::string SyncFileManager::path_for_realm(const SyncConfig& config,
     }
     else {
         SyncConfig::validate_partition(config.partition);
+        // The sync server takes partitions that differ only by case for the same Realm, so they are the same
+        // file here too, whether or not the filesystem is case-sensitive
+        std::string partition = util::to_lower_ascii(config.partition);
         // A flexible sync Realm has another history than a partition-based Realm of the same partition, so it
         // needs a file of its own. The ':' cannot be in a partition, so no partition names this file.
-        file_name = config.flx_sync_requested ? "flx:" + config.partition : config.partition;
+        file_name = config.flx_sync_requested ? "flx:" + partition : partition;
     }
     auto path = realm_file_path(user->user_id(), file_name);
     user->track_realm(path);

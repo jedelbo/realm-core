@@ -75,6 +75,13 @@ TEST_CASE("App: path_for_realm API", "[sync][app][file]") {
             REQUIRE(app->path_for_realm(SyncConfig(user, "teams/red")) == base_path / "teams%2Fred.realm");
         }
 
+        SECTION("partitions that differ only by case name the same file, as they are the same Realm") {
+            REQUIRE(app->path_for_realm(SyncConfig(user, "Teams/Red")) == base_path / "teams%2Fred.realm");
+            SyncConfig config(user, SyncConfig::FLXSyncEnabled{});
+            config.partition = "Teams/Red";
+            REQUIRE(app->path_for_realm(config) == base_path / "flx%3Ateams%2Fred.realm");
+        }
+
         SECTION("a custom file name replaces the partition") {
             SyncConfig config(user, "teams/red");
             REQUIRE(app->path_for_realm(config, util::make_optional<std::string>("custom")) ==

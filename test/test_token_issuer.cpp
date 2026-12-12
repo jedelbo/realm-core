@@ -435,6 +435,89 @@ TEST(TokenIssuer_UsernamesDifferingOnlyByCase)
 }
 
 
+// The sync server takes Realm paths that differ only by case for the same
+// Realm, so app ids, and the partitions of a user's grants for an app, may not
+// differ only by case either, and the paths of a token are in lower case.
+TEST(TokenIssuer_AppsAndPartitionsDifferingOnlyByCase)
+{
+    TEST_DIR(dir);
+    std::string file = util::File::resolve("users.json", dir);
+    const std::vector<std::string> none, read{"download"};
+
+    // make_store() granted "notes" to alice and bob, and every app to root
+    UserStore store = make_store();
+    CHECK(store.find_app_case_twin("Notes") && *store.find_app_case_twin("Notes") == "notes");
+    CHECK_NOT(store.find_app_case_twin("notes"));
+    CHECK_NOT(store.find_app_case_twin("diary"));
+    CHECK_THROW(store.grant("bob", "Notes", read), InvalidInput);
+    CHECK_THROW(store.grant_realm("bob", "NOTES", "board", read), InvalidInput);
+    CHECK_THROW(store.map_app("Notes", "/shared"), InvalidInput);
+    CHECK_NOT(store.find("bob")->access_to("Notes"));
+    // and no one may log in to it, as it would have the Realms of "notes"
+    CHECK(store.scope_for("root", "diary"));
+    CHECK_NOT(store.scope_for("root", "Notes"));
+    // A mapped path is kept in lower case
+    store.map_app("diary", "/Shared");
+    CHECK_EQUAL(store.app_path("diary"), "/shared");
+
+    // A partition that differs only by case from another of the user's grants
+    // for the app is refused, but the same partition replaces the grant
+    store.grant_realm("bob", "notes", "teams/red", read);
+    CHECK_THROW(store.grant_realm("bob", "notes", "Teams/Red", none), InvalidInput);
+    store.grant_realm("bob", "notes", "teams/red", g_read_write);
+    // A grant for every app may differ by case, and the app's own grant takes
+    // precedence over it, as the paths in the token are in lower case
+    store.grant_realm("bob", g_all_apps, "Teams/Red", none);
+    auto bob = store.scope_for("bob", "notes");
+    CHECK((bob && bob->realms == UserRecord::Grants{{"/notes/teams/red", g_read_write},
+                                                    {"/notes/users", none},
+                                                    {"/notes/users/bob", read}}));
+    // Names in mixed case give paths in lower case
+    store.set_password("Erin", "erin's password", g_fast);
+    store.grant("Erin", "MyApp", read);
+    store.grant_realm("Erin", "MyApp", "Board", none);
+    auto erin = store.scope_for("Erin", "MyApp");
+    CHECK(erin && erin->path == "/myapp");
+    CHECK((erin && erin->realms == UserRecord::Grants{
+                                       {"/myapp/board", none}, {"/myapp/users", none}, {"/myapp/users/erin", read}}));
+
+    // A users file written by hand may have such grants and apps. It is still
+    // loaded, so that they can be revoked, but the Realm with two grants is
+    // refused,
+    store.save(file);
+    auto edit_file = [&](auto&& change) {
+        nlohmann::json doc;
+        std::ifstream(file) >> doc;
+        change(doc);
+        std::ofstream(file, std::ios::trunc) << doc.dump();
+    };
+    edit_file([](nlohmann::json& doc) {
+        doc["users"]["bob"]["realms"]["notes"]["Teams/Red"] = {"download", "upload"};
+    });
+    {
+        UserStore loaded = UserStore::load(file);
+        auto bob = loaded.scope_for("bob", "notes");
+        CHECK(bob && bob->realms.at("/notes/teams/red") == none);
+        CHECK(loaded.revoke_realm("bob", "notes", "Teams/Red"));
+        bob = loaded.scope_for("bob", "notes");
+        CHECK(bob && bob->realms.at("/notes/teams/red") == g_read_write);
+    }
+    // and no one may log in to apps whose ids differ only by case
+    edit_file([](nlohmann::json& doc) {
+        doc["users"]["alice"]["apps"]["NOTES"] = {"download"};
+    });
+    {
+        UserStore loaded = UserStore::load(file);
+        CHECK_NOT(loaded.scope_for("alice", "notes"));
+        CHECK_NOT(loaded.scope_for("alice", "NOTES"));
+        CHECK_NOT(loaded.scope_for("bob", "notes"));
+        CHECK(loaded.revoke("alice", "NOTES"));
+        CHECK(loaded.scope_for("alice", "notes"));
+        CHECK(loaded.scope_for("bob", "notes"));
+    }
+}
+
+
 TEST(TokenIssuer_IssuedTokenIsAcceptedBySyncServerVerifier)
 {
     UserStore store = make_store();
@@ -1092,6 +1175,11 @@ TEST(TokenIssuer_PrivateAndGrantedRealmsWithSyncServer)
     CHECK(sync_with_server(test_context, carol, "/notes/teams/red", false) == ok);
     CHECK(sync_with_server(test_context, carol, "/notes/teams/red", true) == denied);
     CHECK(sync_with_server(test_context, carol, "/notes/default", false) == denied);
+    // Paths that differ only by case are the same Realm, so the rules for it apply
+    CHECK(sync_with_server(test_context, bob, "/notes/Board", false) == denied);
+    CHECK(sync_with_server(test_context, bob, "/NOTES/teams/RED", true) == ok);
+    CHECK(sync_with_server(test_context, alice, "/notes/users/Bob", false) == denied);
+    CHECK(sync_with_server(test_context, alice, "/notes/Users/Alice", true) == ok);
 }
 
 

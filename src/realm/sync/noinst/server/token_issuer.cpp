@@ -3,6 +3,7 @@
 #include <realm/sync/config.hpp>
 #include <realm/sync/network/http.hpp>
 #include <realm/sync/network/network_ssl.hpp>
+#include <realm/util/ascii_case.hpp>
 #include <realm/util/base64.hpp>
 #include <realm/util/buffer.hpp>
 #include <realm/util/to_string.hpp>
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <variant>
 
@@ -431,6 +433,7 @@ void UserStore::grant(std::string_view name, std::string_view app_id, std::vecto
         throw InvalidInput(g_invalid_app_id);
     if (!is_valid_access(access))
         throw InvalidInput("Access must be 'download', 'upload', or both");
+    refuse_app_case_twin(app_id);
     i->second.apps.insert_or_assign(std::string(app_id), std::move(access));
 }
 
@@ -462,6 +465,15 @@ void UserStore::grant_realm(std::string_view name, std::string_view app_id, std:
                            "characters in all)");
     if (!is_valid_realm_access(access))
         throw InvalidInput("Access must be 'download', 'upload', both, or none");
+    refuse_app_case_twin(app_id);
+    // The sync server compares Realm paths in lower case, so the two would be
+    // grants of the same Realm
+    if (auto j = i->second.realms.find(app_id); j != i->second.realms.end()) {
+        for (auto& [other, other_access] : j->second) {
+            if (other != partition && util::equal_ignoring_ascii_case(other, partition))
+                throw InvalidInput("Partition differs only by case from the user's grant of '" + other + "'");
+        }
+    }
     // A copy, so that a refused grant changes nothing
     UserRecord user = i->second;
     user.realms[std::string(app_id)].insert_or_assign(std::string(partition), std::move(access));
@@ -495,8 +507,14 @@ std::optional<TokenScope> UserStore::scope_for(std::string_view name, std::strin
     const UserRecord* user = find(name);
     if (!user)
         return std::nullopt;
+    // An app whose id differs only by case from another's would have the
+    // other's Realms, as the sync server compares Realm paths in lower case.
+    // Refused, as a grant of the other app could refuse one of them.
+    if (find_app_case_twin(app_id))
+        return std::nullopt;
     TokenScope scope;
-    scope.path = app_path(app_id);
+    // In lower case, like the paths the sync server compares them with
+    scope.path = util::to_lower_ascii(app_path(app_id));
     bool may_use_app = false;
     if (const std::vector<std::string>* access = user->access_to(app_id)) {
         scope.access = *access;
@@ -506,7 +524,7 @@ std::optional<TokenScope> UserStore::scope_for(std::string_view name, std::strin
         // two would share one file.
         std::string private_realms = scope.path + "/" + std::string(g_private_realms);
         if (!find_case_twin(name))
-            scope.realms.insert_or_assign(private_realms + "/" + std::string(name), *access);
+            scope.realms.insert_or_assign(private_realms + "/" + util::to_lower_ascii(name), *access);
         scope.realms.insert_or_assign(std::move(private_realms), std::vector<std::string>{});
     }
     // The app's own grants take precedence over those for every app
@@ -514,8 +532,17 @@ std::optional<TokenScope> UserStore::scope_for(std::string_view name, std::strin
         auto i = user->realms.find(key);
         if (i == user->realms.end())
             continue;
-        for (auto& [partition, access] : i->second)
-            scope.realms.insert_or_assign(scope.path + "/" + partition, access);
+        // grant_realm() refuses partitions of one app that differ only by
+        // case, but a users file may have been written by hand. They would be
+        // grants of the same Realm, which is then refused.
+        UserRecord::Grants grants;
+        for (auto& [partition, access] : i->second) {
+            auto [j, inserted] = grants.emplace(scope.path + "/" + util::to_lower_ascii(partition), access);
+            if (!inserted)
+                j->second.clear();
+        }
+        for (auto& [path, access] : grants)
+            scope.realms.insert_or_assign(path, std::move(access));
     }
     // Only once all grants are in: a Realm granted for every app may be
     // refused by the app's own grant for it
@@ -537,7 +564,9 @@ void UserStore::map_app(std::string_view app_id, std::string_view path)
     if (!is_valid_app_path(path))
         throw InvalidInput("Invalid app path: use '/' and 1-64 characters from A-Z a-z 0-9 . _ -, e.g. /notes "
                            "(the app's Realms are below it)");
-    m_app_paths.insert_or_assign(std::string(app_id), std::string(path));
+    refuse_app_case_twin(app_id);
+    // The sync server compares Realm paths in lower case, so "/Notes" is "/notes"
+    m_app_paths.insert_or_assign(std::string(app_id), util::to_lower_ascii(path));
 }
 
 
@@ -579,16 +608,41 @@ const UserRecord* UserStore::find(std::string_view name) const
 
 const std::string* UserStore::find_case_twin(std::string_view name) const
 {
-    auto equal_ignoring_case = [](std::string_view a, std::string_view b) {
-        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-                   return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
-               });
-    };
     for (auto& [other, rec] : m_users) {
-        if (other != name && equal_ignoring_case(other, name))
+        if (other != name && util::equal_ignoring_ascii_case(other, name))
             return &other;
     }
     return nullptr;
+}
+
+
+const std::string* UserStore::find_app_case_twin(std::string_view app_id) const
+{
+    auto is_twin = [&](const std::string& other) {
+        return other != app_id && other != g_all_apps && util::equal_ignoring_ascii_case(other, app_id);
+    };
+    for (auto& [other, path] : m_app_paths) {
+        if (is_twin(other))
+            return &other;
+    }
+    for (auto& [name, rec] : m_users) {
+        for (auto& [other, access] : rec.apps) {
+            if (is_twin(other))
+                return &other;
+        }
+        for (auto& [other, grants] : rec.realms) {
+            if (is_twin(other))
+                return &other;
+        }
+    }
+    return nullptr;
+}
+
+
+void UserStore::refuse_app_case_twin(std::string_view app_id) const
+{
+    if (const std::string* twin = find_app_case_twin(app_id))
+        throw InvalidInput("App id differs only by case from the app '" + *twin + "'");
 }
 
 
@@ -1109,12 +1163,35 @@ void TokenService::Impl::remove_connection(std::int_fast64_t id)
 
 void TokenService::Impl::warn_about_case_twins()
 {
+    std::set<std::string> apps;
     for (auto& [name, rec] : m_users.users()) {
         const std::string* twin = m_users.find_case_twin(name);
         if (twin && name < *twin)
             m_logger->warn("Users '%1' and '%2' differ only by case, so neither gets a private Realm. Remove "
                            "one of them.",
                            name, *twin);
+        for (auto& [app_id, access] : rec.apps)
+            apps.insert(app_id);
+        for (auto& [app_id, grants] : rec.realms) {
+            apps.insert(app_id);
+            for (auto i = grants.begin(); i != grants.end(); ++i) {
+                for (auto j = std::next(i); j != grants.end(); ++j) {
+                    if (util::equal_ignoring_ascii_case(i->first, j->first))
+                        m_logger->warn("User '%1' has grants of '%2' and '%3' in '%4', which differ only by case, "
+                                       "so the Realm is refused. Revoke one of them.",
+                                       name, i->first, j->first, app_id);
+                }
+            }
+        }
+    }
+    for (auto& [app_id, path] : m_users.app_paths())
+        apps.insert(app_id);
+    for (const std::string& app_id : apps) {
+        const std::string* twin = m_users.find_app_case_twin(app_id);
+        if (twin && app_id < *twin)
+            m_logger->warn("Apps '%1' and '%2' differ only by case, so no one may log in to either. Revoke the "
+                           "grants of one of them.",
+                           app_id, *twin);
     }
 }
 

@@ -78,12 +78,12 @@ public:
 
     // Get the default path for a Realm for the given configuration.
     // The default value is `<basePath>/realm-sync/<appId>/<userId>/<partition>.realm`, with the partition
-    // percent-encoded: the default partition's file is `default.realm`, and "teams/red" is in
-    // `teams%2Fred.realm`. A flexible sync Realm's file is named after "flx:<partition>", as in
-    // `flx%3Adefault.realm`, so that it never shares a file with a partition-based Realm. A custom file name
-    // replaces the partition.
-    // If the file cannot be created at this location, for example due to path length restrictions,
-    // this function may pass back `<basePath>/realm-sync/<appId>/<hashedFileName>.realm`
+    // in lower case and percent-encoded: the default partition's file is `default.realm`, and "teams/red" and
+    // "Teams/Red" are in `teams%2Fred.realm`, as the sync server takes them for the same Realm. A flexible sync
+    // Realm's file is named after "flx:<partition>", as in `flx%3Adefault.realm`, so that it never shares a file with
+    // a partition-based Realm. A custom file name replaces the partition. If the file cannot be created at this
+    // location, for example due to path length restrictions, this function may pass back
+    // `<basePath>/realm-sync/<appId>/<hashedFileName>.realm`
     std::string path_for_realm(const SyncConfig& config,
                                std::optional<std::string> custom_file_name = std::nullopt) const;
 

@@ -1,6 +1,7 @@
 #include <locale>
 
 #include <realm/sync/noinst/server/server_dir.hpp>
+#include <realm/util/ascii_case.hpp>
 
 using namespace realm;
 
@@ -56,6 +57,10 @@ _impl::VirtualPathComponents _impl::parse_virtual_path(const std::string& root_p
         // Parition key style paths will be surrounded in quotes, which Windows
         // doesn't allow in paths.
         segment.erase(std::remove(segment.begin(), segment.end(), '"'), segment.end());
+        // The sync server keeps a Realm in a file named in lower case, so
+        // that it is the same file whether or not the filesystem is
+        // case-sensitive (see SyncConnection's BIND handling).
+        segment = util::to_lower_ascii(segment);
 
         if (!valid_virt_path_segment(segment))
             return result;

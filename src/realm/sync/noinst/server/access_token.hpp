@@ -48,7 +48,8 @@ struct AccessToken {
     /// The permissions encoded in the token are valid for the Realm at this
     /// path and for every Realm below it. If the access token is missing a
     /// 'path' field, they are presumed to be valid for ALL paths! I.e. the
-    /// user is an admin or global listener.
+    /// user is an admin or global listener. In lower case, as the sync server
+    /// compares Realm paths in lower case.
     util::Optional<RealmFileIdent> path;
 
     /// The number of seconds since Jan 1 00:00:00 UTC 1970 (UNIX epoch)
@@ -64,7 +65,9 @@ struct AccessToken {
     /// below them, which takes precedence over `access`. Each is a bitfield
     /// like `access`, and 0 refuses the Realm. For a Realm, the rule of the
     /// longest path that is the Realm's own or a parent of it applies, but
-    /// only rules at or below `path` (see AccessControl::can()).
+    /// only rules at or below `path` (see AccessControl::can()). The paths
+    /// are in lower case, and a claim with two rules for one path, or for
+    /// paths that differ only by case, makes the token invalid.
     std::map<RealmFileIdent, std::uint_least32_t, std::less<>> realms;
 
     /// The `token_use` claim, if present. realm-token-issuer sets it to

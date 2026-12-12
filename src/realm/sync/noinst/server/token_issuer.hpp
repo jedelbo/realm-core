@@ -173,7 +173,8 @@ public:
 
     /// Grants the user `access` in `app_id`, or in every app if `app_id` is
     /// g_all_apps, replacing an earlier grant for it. Throws InvalidInput if
-    /// there is no such user or any argument is invalid.
+    /// there is no such user, any argument is invalid, or `app_id` differs
+    /// only by case from another app (see find_app_case_twin()).
     void grant(std::string_view name, std::string_view app_id, std::vector<std::string> access);
 
     /// Takes away the user's grant for `app_id` (or for all apps). Returns
@@ -185,7 +186,10 @@ public:
     /// every app, if `app_id` is g_all_apps) and the Realms below it,
     /// replacing an earlier grant for it. `access` may be empty, which
     /// refuses the Realm even to a user granted the app. Throws InvalidInput
-    /// if there is no such user, any argument is invalid, or the user's
+    /// if there is no such user, any argument is invalid, `app_id` differs
+    /// only by case from another app (see find_app_case_twin()), `partition`
+    /// differs only by case from another of the user's grants for `app_id`
+    /// (the sync server would take them for the same Realm), or the user's
     /// Realm grants would exceed g_max_realm_grants_size.
     void grant_realm(std::string_view name, std::string_view app_id, std::string_view partition,
                      std::vector<std::string> access);
@@ -199,11 +203,16 @@ public:
     /// the user may not log in to the app: they have been granted neither the
     /// app nor any of its Realms. A user granted the app gets their private
     /// Realm, "<app path>/users/<name>", with the access they have in the
-    /// app, and the other Realms below "<app path>/users" are refused. A user
-    /// whose name differs from another's only by case gets no private Realm,
-    /// as on a case-insensitive filesystem both names are the same file. The
+    /// app, and the other Realms below "<app path>/users" are refused. The
     /// user's grants of particular Realms come after, those of the app taking
     /// precedence over those for every app.
+    ///
+    /// The paths are in lower case, as the sync server compares Realm paths
+    /// in lower case. So, for a users file written by hand: a user whose name
+    /// differs from another's only by case gets no private Realm, as the two
+    /// would be the same Realm; grants of one app whose partitions differ only
+    /// by case refuse the Realm; and no one may log in to an app whose id
+    /// differs from another's only by case.
     std::optional<TokenScope> scope_for(std::string_view name, std::string_view app_id) const;
 
     const UserRecord* find(std::string_view name) const;
@@ -213,6 +222,14 @@ public:
     /// but a users file may have been written by hand.
     const std::string* find_case_twin(std::string_view name) const;
 
+    /// Another app whose id differs from `app_id` only by case, among the
+    /// apps granted, or Realms of which are granted, to any user, or that are
+    /// mapped to a path; or null if there is none. Such apps would share
+    /// their Realms, as the sync server compares Realm paths in lower case,
+    /// so grant(), grant_realm() and map_app() refuse to make one, and
+    /// scope_for() refuses to let anyone log in to one.
+    const std::string* find_app_case_twin(std::string_view app_id) const;
+
     const std::map<std::string, UserRecord, std::less<>>& users() const noexcept
     {
         return m_users;
@@ -220,7 +237,10 @@ public:
 
     /// Keeps the Realms of `app_id` below `path` on the sync server instead
     /// of below "/<app id>". Several apps may share a path, and so their
-    /// Realms. Throws InvalidInput if either argument is invalid.
+    /// Realms. The path is kept in lower case, as the sync server compares
+    /// Realm paths in lower case. Throws InvalidInput if either argument is
+    /// invalid, or `app_id` differs only by case from another app (see
+    /// find_app_case_twin()).
     void map_app(std::string_view app_id, std::string_view path);
 
     /// Returns false if the app had no mapping.
@@ -236,6 +256,8 @@ public:
     }
 
 private:
+    void refuse_app_case_twin(std::string_view app_id) const;
+
     std::map<std::string, UserRecord, std::less<>> m_users;
     std::map<std::string, std::string, std::less<>> m_app_paths;
 };

@@ -1564,6 +1564,38 @@ TEST(Sync_FailingReadsOnServerSide)
 }
 
 
+// The sync server takes Realm paths that differ only by case for the same
+// Realm, kept in a file named in lower case, so that it is the same file
+// whether or not the filesystem is case-sensitive.
+TEST(Sync_RealmPathsDifferingOnlyByCaseAreTheSameRealm)
+{
+    TEST_DIR(server_dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+
+    ClientServerFixture fixture(server_dir, test_context);
+    fixture.start();
+    std::string real_path_1 = fixture.map_virtual_to_real_path("/Teams/Red");
+    std::string real_path_2 = fixture.map_virtual_to_real_path("/teams/red");
+    CHECK_EQUAL(real_path_1, real_path_2);
+    CHECK(StringData(real_path_2).ends_with(util::File::resolve("red.realm", "teams")));
+
+    Session session_1 = fixture.make_bound_session(db_1, "/Teams/Red");
+    {
+        WriteTransaction wt{db_1};
+        wt.get_group().add_table_with_primary_key("class_table", type_Int, "id");
+        wt.commit();
+    }
+    session_1.wait_for_upload_complete_or_client_stopped();
+
+    Session session_2 = fixture.make_bound_session(db_2, "/teams/red");
+    session_2.wait_for_download_complete_or_client_stopped();
+    ReadTransaction rt{db_2};
+    CHECK(rt.get_group().get_table("class_table"));
+    CHECK(util::File::exists(real_path_2));
+}
+
+
 TEST(Sync_ErrorAfterServerRestore_BadClientFileIdent)
 {
     TEST_DIR(server_dir);
