@@ -82,7 +82,6 @@ using IntegratableChangesets = ServerHistory::IntegratableChangesets;
 using IntegrationResult = ServerHistory::IntegrationResult;
 using BootstrapError = ServerHistory::BootstrapError;
 using ExtendedIntegrationError = ServerHistory::ExtendedIntegrationError;
-using ClientType = ServerHistory::ClientType;
 using FileIdentAllocSlot = ServerHistory::FileIdentAllocSlot;
 using FileIdentAllocSlots = ServerHistory::FileIdentAllocSlots;
 
@@ -597,7 +596,7 @@ public:
     // The returned value is a nonzero integer that can be used to cancel the
     // request before the file identifier is delivered using
     // cancel_file_ident_request().
-    auto request_file_ident(FileIdentReceiver&, file_ident_type proxy_file, ClientType) -> file_ident_request_type;
+    auto request_file_ident(FileIdentReceiver&) -> file_ident_request_type;
 
     // Cancel the specified file identifier request.
     //
@@ -624,9 +623,8 @@ public:
     // a session and starts a new session and re-uploads changesets that are known
     // by the ServerFile object but not by the ServerHistory.
     BootstrapError bootstrap_client_session(SaltedFileIdent client_file_ident, DownloadCursor download_progress,
-                                            SaltedVersion server_version, ClientType client_type,
-                                            UploadCursor& upload_progress, version_type& locked_server_version,
-                                            Logger&);
+                                            SaltedVersion server_version, UploadCursor& upload_progress,
+                                            version_type& locked_server_version, Logger&);
 
     // NOTE: This function is executed by the worker thread
     void worker_process_work_unit(WorkerState&);
@@ -652,14 +650,8 @@ private:
     // for which an IDENT message has been received.
     std::map<file_ident_type, Session*> m_identified_sessions;
 
-    // Used when a file used as partial view wants to allocate a client file
-    // identifier from the reference Realm.
-    file_ident_request_type m_file_ident_request = 0;
-
     struct FileIdentRequestInfo {
         FileIdentReceiver* receiver;
-        file_ident_type proxy_file;
-        ClientType client_type;
     };
 
     // When nonempty, it counts towards outstanding blocked work (see
@@ -2518,13 +2510,12 @@ public:
             return false;
         }
 
-        // Clients can only declare themselves as subservers if they have
-        // admin rights.
-        if (REALM_UNLIKELY(is_subserver && !m_connection.is_admin())) {
-            logger.error("Permission denied: Client without admin rights cannot declare itself as "
-                         "subserver (path='%1')",
+        // Star topology server clusters are not supported, so no client can
+        // be a subserver.
+        if (REALM_UNLIKELY(is_subserver)) {
+            logger.error("Client declared itself as a subserver, which is not supported (path='%1')",
                          path); // Throws
-            error = ProtocolError::permission_denied;
+            error = ProtocolError::unsupported_session_feature;
             return false;
         }
 
@@ -2543,7 +2534,6 @@ public:
                     m_connection.get_client_protocol_version(),
                     m_connection.get_client_user_agent()); // Throws
 
-        m_is_subserver = is_subserver;
         if (REALM_LIKELY(!need_client_file_ident)) {
             // Protocol state is now WaitForUnbind
             return true;
@@ -2551,9 +2541,7 @@ public:
 
         // FIXME: We must make a choice about client file ident for read only
         // sessions. They should have a special read-only client file ident.
-        file_ident_type proxy_file = 0; // No proxy
-        ClientType client_type = (is_subserver ? ClientType::subserver : ClientType::regular);
-        m_file_ident_request = m_server_file->request_file_ident(*this, proxy_file, client_type); // Throws
+        m_file_ident_request = m_server_file->request_file_ident(*this); // Throws
         m_send_ident_message = true;
         // Protocol state is now AllocatingIdent
 
@@ -2582,13 +2570,11 @@ public:
         SaltedFileIdent client_file_ident_2 = {client_file_ident, client_file_ident_salt};
         DownloadCursor download_progress = {scan_server_version, scan_client_version};
         SaltedVersion server_version_2 = {latest_server_version, latest_server_version_salt};
-        ClientType client_type = (m_is_subserver ? ClientType::subserver : ClientType::regular);
         UploadCursor upload_threshold = {0, 0};
         version_type locked_server_version = 0;
         BootstrapError error_2 =
             m_server_file->bootstrap_client_session(client_file_ident_2, download_progress, server_version_2,
-                                                    client_type, upload_threshold, locked_server_version,
-                                                    logger); // Throws
+                                                    upload_threshold, locked_server_version, logger); // Throws
         // All bootstrap errors, other than the protocol violations, mean that
         // the client has state that the server has lost (or expired), so the
         // client can only go on by a client reset.
@@ -2637,12 +2623,6 @@ public:
             case BootstrapError::bad_server_version_salt:
                 logger.error("Bad server version salt in IDENT message"); // Throws
                 error = ProtocolError::diverging_histories;
-                return false;
-            case BootstrapError::bad_client_type:
-                logger.error("Bad client type (%1) in IDENT message", int(client_type)); // Throws
-                error = ProtocolError::bad_client_file_ident; // FIXME: Introduce new protocol-level error
-                                                              // `bad_client_type`.
-                error_action = ProtocolErrorInfo::Action::NoAction;
                 return false;
         }
 
@@ -3038,7 +3018,6 @@ private:
     util::bind_ptr<ServerFile> m_server_file;
 
     bool m_disable_download = false;
-    bool m_is_subserver = false;
 
     using file_ident_request_type = ServerFile::file_ident_request_type;
 
@@ -3492,20 +3471,13 @@ ServerFile::~ServerFile() noexcept
 {
     REALM_ASSERT(m_unidentified_sessions.empty());
     REALM_ASSERT(m_identified_sessions.empty());
-    REALM_ASSERT(m_file_ident_request == 0);
 }
 
 
 void ServerFile::initialize()
 {
     const ServerHistory& history = access().history; // Throws
-    file_ident_type partial_file_ident = 0;
-    version_type partial_progress_reference_version = 0;
-    bool has_upstream_sync_status;
-    history.get_status(m_version_info, has_upstream_sync_status, partial_file_ident,
-                       partial_progress_reference_version); // Throws
-    REALM_ASSERT(!has_upstream_sync_status);
-    REALM_ASSERT(partial_file_ident == 0);
+    history.get_status(m_version_info);              // Throws
 }
 
 
@@ -3518,11 +3490,10 @@ void ServerFile::activate() {}
 void ServerFile::register_client_access(file_ident_type) {}
 
 
-auto ServerFile::request_file_ident(FileIdentReceiver& receiver, file_ident_type proxy_file,
-                                    ClientType client_type) -> file_ident_request_type
+auto ServerFile::request_file_ident(FileIdentReceiver& receiver) -> file_ident_request_type
 {
     auto request = ++m_last_file_ident_request;
-    m_file_ident_requests[request] = {&receiver, proxy_file, client_type}; // Throws
+    m_file_ident_requests[request] = {&receiver}; // Throws
 
     on_work_added(); // Throws
     return request;
@@ -3629,7 +3600,7 @@ void ServerFile::add_changesets_from_downstream(file_ident_type client_file_iden
 
 BootstrapError ServerFile::bootstrap_client_session(SaltedFileIdent client_file_ident,
                                                     DownloadCursor download_progress, SaltedVersion server_version,
-                                                    ClientType client_type, UploadCursor& upload_progress,
+                                                    UploadCursor& upload_progress,
                                                     version_type& locked_server_version, Logger& logger)
 {
     // The Realm file may contain a later snapshot than the one reflected by
@@ -3639,8 +3610,7 @@ BootstrapError ServerFile::bootstrap_client_session(SaltedFileIdent client_file_
 
     const ServerHistory& hist = access().history; // Throws
     BootstrapError error = hist.bootstrap_client_session(client_file_ident, download_progress, server_version,
-                                                         client_type, upload_progress, locked_server_version,
-                                                         logger); // Throws
+                                                         upload_progress, locked_server_version, logger); // Throws
 
     // FIXME: Rather than taking previously buffered changesets from the same
     // client file into account when determining the upload progress, and then
@@ -3773,14 +3743,6 @@ void ServerFile::unblock_work()
     std::size_t n = m_file_ident_requests.size();
     if (n > 0) {
         m_work.file_ident_alloc_slots.resize(n); // Throws
-        std::size_t i = 0;
-        for (const auto& pair : m_file_ident_requests) {
-            const FileIdentRequestInfo& info = pair.second;
-            FileIdentAllocSlot& slot = m_work.file_ident_alloc_slots[i];
-            slot.proxy_file = info.proxy_file;
-            slot.client_type = info.client_type;
-            ++i;
-        }
         m_work.has_primary_work = true;
     }
 
@@ -3818,12 +3780,8 @@ void ServerFile::resume_download() noexcept
 void ServerFile::recognize_external_change()
 {
     VersionInfo prev_version_info = m_version_info;
-    const ServerHistory& history = access().history;       // Throws
-    bool has_upstream_status;                              // Dummy
-    sync::file_ident_type partial_file_ident;              // Dummy
-    sync::version_type partial_progress_reference_version; // Dummy
-    history.get_status(m_version_info, has_upstream_status, partial_file_ident,
-                       partial_progress_reference_version); // Throws
+    const ServerHistory& history = access().history; // Throws
+    history.get_status(m_version_info);              // Throws
 
     REALM_ASSERT(m_version_info.realm_version >= prev_version_info.realm_version);
     REALM_ASSERT(m_version_info.sync_version.version >= prev_version_info.sync_version.version);
@@ -3998,8 +3956,6 @@ void ServerFile::finalize_work_stage_2()
     auto i = begin;
     for (const FileIdentAllocSlot& slot : m_work.file_ident_alloc_slots) {
         FileIdentRequestInfo& info = i->second;
-        REALM_ASSERT(info.proxy_file == slot.proxy_file);
-        REALM_ASSERT(info.client_type == slot.client_type);
         if (FileIdentReceiver* receiver = info.receiver) {
             info.receiver = nullptr;
             receiver->receive_file_ident(slot.file_ident); // Throws

@@ -34,7 +34,35 @@ using sync::SaltedFileIdent;
 using sync::timestamp_type;
 using sync::UploadCursor;
 using sync::version_type;
-using ClientType = _impl::ServerHistory::ClientType;
+
+// The client types of the `client_files` table in the server-side history
+// schema versions 6 through 10, which are the ones this tool can read. The
+// server no longer stores client types.
+enum class ClientType {
+    // clang-format off
+    upstream  = 0, // Reachable via upstream server
+    self      = 6, // The file itself
+    indirect  = 1, // Client of subserver
+    legacy    = 5, // Precise type is unknown
+    regular   = 2, // Direct regular client
+    subserver = 4, // Direct subserver
+    // clang-format on
+};
+
+constexpr bool is_direct_client(ClientType client_type) noexcept
+{
+    switch (client_type) {
+        case ClientType::legacy:
+        case ClientType::regular:
+        case ClientType::subserver:
+            return true;
+        case ClientType::upstream:
+        case ClientType::indirect:
+        case ClientType::self:
+            break;
+    }
+    return false;
+}
 
 // FIXME: Ideas for additional forms of filtering:
 // - Filter to class (only changesets that refer to an object of this class or
@@ -1434,7 +1462,7 @@ public:
             << ")\n"
                "Last seen timestamp: "
             << last_seen_timestamp; // Throws
-        if (_impl::ServerHistory::is_direct_client(client_type)) {
+        if (is_direct_client(client_type)) {
             out << " ";
             bool is_expired = (last_seen_timestamp == 0);
             if (is_expired) {
@@ -1741,7 +1769,7 @@ void inspect_client_files(ClientFilesCursor& cursor, std::ostream& out,
         std::time_t last_seen_timestamp = cursor.get_last_seen_timestamp(); // Throws
         bool is_unexpired = (last_seen_timestamp > 0);
         ClientType client_type = cursor.get_client_type(); // Throws
-        if (_impl::ServerHistory::is_direct_client(client_type)) {
+        if (is_direct_client(client_type)) {
             if (is_unexpired) {
                 if (!unexpired_client_files)
                     continue;
