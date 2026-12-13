@@ -1097,6 +1097,7 @@ private:
     // Where the state Realm is downloaded to, next to the Realm
     std::string get_state_realm_download_path() const;
     void remove_state_realm_files(const std::string& path) noexcept;
+    void retry_state_bootstrap(const std::exception&);
 
     request_ident_type m_last_pending_test_command_ident = 0;
     std::list<PendingTestCommand> m_pending_test_commands;
@@ -1377,8 +1378,9 @@ inline void ClientImpl::Session::request_download_completion_notification()
     ++m_target_download_mark;
 
     // Since the deactivation process has not been initiated, the UNBIND message
-    // cannot have been sent unless an ERROR message was received.
-    REALM_ASSERT(m_error_message_received || !m_unbind_message_sent);
+    // cannot have been sent unless an ERROR message was received, or the
+    // session was suspended because of an error on this side.
+    REALM_ASSERT(m_suspended || m_error_message_received || !m_unbind_message_sent);
     if (m_ident_message_sent && !m_error_message_received)
         ensure_enlisted_to_send(); // Throws
 }

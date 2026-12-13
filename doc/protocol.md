@@ -924,9 +924,12 @@ if its Realm is. When it has all of them, it replaces the contents of its Realm
 with the state Realm, in one write transaction, and takes the download progress
 to be `<server version>`. It keeps the tables and columns of its own that the
 state Realm does not have, and uploads the changesets that added them. If the
-application has written to the Realm in the meantime, or the two schemas do not
-agree, or anything else fails, the client goes on without the state Realm, and
-downloads the history from the start. If the client sees blocks of another
+two schemas do not agree, the client reports a schema mismatch and stops, as it
+would when it downloaded the history. If the application has written to the
+Realm in the meantime, the client goes on without the state Realm and downloads
+the history from the start, which ends in a client reset if the server has
+trimmed its history. If anything else fails on the client, it drops what it has
+downloaded, and tries again later with a new [STATE_REQUEST](#state_request). If the client sees blocks of another
 state Realm than the one it has part of, starting at block 0, it drops the part
 it has.
 

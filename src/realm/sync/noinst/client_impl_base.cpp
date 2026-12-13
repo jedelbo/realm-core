@@ -1972,6 +1972,98 @@ get_schema_additions(const std::vector<ClientHistory::LocalChange>& local_change
     return changes;
 }
 
+// The schema of the application does not agree with that of the server
+struct SchemaMismatch : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Compare the schema of the application, which is all that the local Realm
+// has (see get_schema_additions()), with that of a state Realm, as the merge of
+// schema changes does (see transform.cpp), and with its messages. Returns the
+// first mismatch, if any.
+std::optional<std::string> find_schema_mismatch(const Group& local, const Group& state)
+{
+    auto collection_name = [](ColKey col) -> std::string_view {
+        if (col.is_list())
+            return "list";
+        if (col.is_set())
+            return "set";
+        if (col.is_dictionary())
+            return "dictionary";
+        return "single value";
+    };
+    for (TableKey key : local.get_table_keys()) {
+        ConstTableRef table = local.get_table(key);
+        StringData table_name = table->get_name();
+        if (!table_name.begins_with("class_"))
+            continue; // Not synchronized
+        ConstTableRef other = state.get_table(table_name);
+        if (!other)
+            continue; // An addition
+        StringData class_name = Group::table_name_to_class_name(table_name);
+        if (table->is_embedded() != other->is_embedded())
+            return util::format("Schema mismatch: '%1' is an embedded table on one side, but not the other.",
+                                class_name);
+        if (table->is_asymmetric() != other->is_asymmetric())
+            return util::format("Schema mismatch: '%1' is asymmetric on one side, but not on the other.", class_name);
+        ColKey pk = table->get_primary_key_column();
+        ColKey other_pk = other->get_primary_key_column();
+        if (bool(pk) != bool(other_pk))
+            return util::format("Schema mismatch: '%1' has a primary key on one side, but not on the other.",
+                                class_name);
+        if (pk) {
+            StringData pk_name = table->get_column_name(pk);
+            StringData other_pk_name = other->get_column_name(other_pk);
+            if (pk_name != other_pk_name)
+                return util::format(
+                    "Schema mismatch: '%1' has primary key '%2' on one side, but primary key '%3' on the other.",
+                    class_name, pk_name, other_pk_name);
+            if (table->get_column_type(pk) != other->get_column_type(other_pk))
+                return util::format("Schema mismatch: '%1' has primary key '%2', which is of type %3 on one side "
+                                    "and type %4 on the other.",
+                                    class_name, pk_name, get_data_type_name(table->get_column_type(pk)),
+                                    get_data_type_name(other->get_column_type(other_pk)));
+            if (pk.is_nullable() != other_pk.is_nullable())
+                return util::format("Schema mismatch: '%1' has primary key '%2', which is nullable on one side, "
+                                    "but not the other.",
+                                    class_name, pk_name);
+        }
+        for (ColKey col : table->get_column_keys()) {
+            if (col == pk)
+                continue;
+            StringData col_name = table->get_column_name(col);
+            ColKey other_col = other->get_column_key(col_name);
+            if (!other_col)
+                continue; // An addition
+            DataType type = table->get_column_type(col);
+            DataType other_type = other->get_column_type(other_col);
+            if (type != other_type)
+                return util::format(
+                    "Schema mismatch: Property '%1' in class '%2' is of type %3 on one side and type %4 on the "
+                    "other.",
+                    col_name, class_name, get_data_type_name(type), get_data_type_name(other_type));
+            if (col.is_nullable() != other_col.is_nullable())
+                return util::format(
+                    "Schema mismatch: Property '%1' in class '%2' is nullable on one side and not on the other.",
+                    col_name, class_name);
+            if (collection_name(col) != collection_name(other_col))
+                return util::format(
+                    "Schema mismatch: Property '%1' in class '%2' is a %3 on one side, and a %4 on the other.",
+                    col_name, class_name, collection_name(col), collection_name(other_col));
+            if (type == type_Link) {
+                StringData target = Group::table_name_to_class_name(table->get_link_target(col)->get_name());
+                StringData other_target =
+                    Group::table_name_to_class_name(other->get_link_target(other_col)->get_name());
+                if (target != other_target)
+                    return util::format("Schema mismatch: Link property '%1' in class '%2' points to class '%3' on "
+                                        "one side and to '%4' on the other.",
+                                        col_name, class_name, target, other_target);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 } // unnamed namespace
 
 
@@ -2052,6 +2144,8 @@ Status Session::receive_state_message(const StateMessage& message)
     if (REALM_UNLIKELY(!legal_at_this_time)) {
         return {ErrorCodes::SyncProtocolInvariantFailed, "Received STATE message when it was not legal"};
     }
+    if (m_suspended)
+        return Status::OK(); // Sent before the UNBIND, after a failure here
 
     if (message.server_version.version == 0) {
         // The server has no state Realm, so start from the beginning
@@ -2063,20 +2157,34 @@ Status Session::receive_state_message(const StateMessage& message)
 
     if (Status status = receive_state_block(message); !status.is_ok())
         return status;
+    if (m_suspended)
+        return Status::OK(); // To try again
 
     if (call_debug_hook(SyncClientHookEvent::StateBlockReceived) == SyncClientHookAction::EarlyReturn)
         return Status::OK();
 
-    if (m_state_bootstrap && m_state_bootstrap->next_block_index == m_state_bootstrap->num_blocks) {
-        try {
-            apply_state_bootstrap(); // Throws
-        }
-        catch (const std::exception& e) {
-            logger.error("Failed to start from state Realm: %1", e.what()); // Throws
-        }
-        end_state_bootstrap();
-        ensure_enlisted_to_send(); // Throws
+    if (m_state_bootstrap->next_block_index < m_state_bootstrap->num_blocks)
+        return Status::OK();
+    try {
+        apply_state_bootstrap(); // Throws
     }
+    catch (const SchemaMismatch& e) {
+        // Syncing from the start would end the same way, if the history still
+        // goes back that far, so this is it
+        std::string message = util::format("Failed to start from state Realm: %1", e.what());
+        logger.error(message.c_str()); // Throws
+        end_state_bootstrap();
+        SessionErrorInfo error_info{Status{ErrorCodes::BadChangeset, std::move(message)}, IsFatal{true}};
+        error_info.server_requests_action = ProtocolErrorInfo::Action::ApplicationBug;
+        suspend(error_info); // Throws
+        return Status::OK();
+    }
+    catch (const std::exception& e) {
+        retry_state_bootstrap(e); // Throws
+        return Status::OK();
+    }
+    end_state_bootstrap();
+    ensure_enlisted_to_send(); // Throws
     return Status::OK();
 }
 
@@ -2143,10 +2251,7 @@ Status Session::receive_state_block(const StateMessage& message)
         ++bootstrap->next_block_index;
     }
     catch (const std::exception& e) {
-        // Do without
-        logger.error("Failed to download state Realm: %1", e.what()); // Throws
-        end_state_bootstrap();
-        ensure_enlisted_to_send(); // Throws
+        retry_state_bootstrap(e); // Throws
         return Status::OK();
     }
     on_state_download_progress(std::min(bootstrap->next_block_index * bootstrap->block_size, bootstrap->realm_size),
@@ -2227,7 +2332,15 @@ void Session::apply_state_bootstrap()
     // does not have, and the changesets that added them, to be uploaded. For
     // what the server has, they change nothing. If the two schemas do not
     // agree, it fails.
-    _impl::client_reset::transfer_group(*rt, *wt, logger, true); // Throws
+    if (std::optional<std::string> mismatch = find_schema_mismatch(*wt, *rt)) // Throws
+        throw SchemaMismatch(*mismatch);
+    try {
+        _impl::client_reset::transfer_group(*rt, *wt, logger, true); // Throws
+    }
+    catch (const sync::ClientResetFailed& e) {
+        // Of the schema, which find_schema_mismatch() should have caught
+        throw SchemaMismatch(e.what());
+    }
     history.set_history_adjustments(logger, wt->get_version(), m_client_file_ident, bootstrap.server_version,
                                     *schema_additions);                                             // Throws
     version_type new_version = wt->commit();                                                        // Throws
@@ -2257,6 +2370,22 @@ void Session::end_state_bootstrap() noexcept
     }
     catch (...) {
     }
+}
+
+
+// After a failure on this side, such as a full disk, drop what has been
+// downloaded, and try again, after a while, as the session is resumed.
+// Syncing from the start instead would fail if the history no longer goes
+// back that far.
+void Session::retry_state_bootstrap(const std::exception& e)
+{
+    Status status = exception_to_status();
+    std::string message = util::format("Failed to start from state Realm: %1", e.what());
+    logger.error(message.c_str()); // Throws
+    discard_state_bootstrap();
+    SessionErrorInfo error_info{Status{status.code(), std::move(message)}, IsFatal{false}};
+    error_info.server_requests_action = ProtocolErrorInfo::Action::Transient;
+    suspend(error_info); // Throws
 }
 
 

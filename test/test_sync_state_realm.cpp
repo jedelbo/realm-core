@@ -4,6 +4,7 @@
 #include "util/crypt_key.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <future>
@@ -827,6 +828,175 @@ TEST(Sync_StateRealm_BootstrapWithSchema)
     session_1.wait_for_download_complete_or_client_stopped();
     CHECK(same_contents(test_context, db_1, db_2));
     CHECK_EQUAL(count_objects(db_1, "class_Extra"), 1);
+}
+
+
+namespace {
+
+// Catches the first error that a session reports
+class ErrorCatcher {
+public:
+    std::function<void(ConnectionState, std::optional<SessionErrorInfo>)> listener()
+    {
+        return [this](ConnectionState, std::optional<SessionErrorInfo> error) {
+            if (!error)
+                return;
+            std::lock_guard lock{m_mutex};
+            if (!m_error)
+                m_error = std::move(error);
+            m_cond.notify_all();
+        };
+    }
+
+    std::optional<SessionErrorInfo> wait(std::chrono::seconds timeout = 30s)
+    {
+        std::unique_lock lock{m_mutex};
+        m_cond.wait_for(lock, timeout, [&] {
+            return m_error.has_value();
+        });
+        return m_error;
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cond;
+    std::optional<SessionErrorInfo> m_error;
+};
+
+} // unnamed namespace
+
+
+// A client whose schema does not agree with that of the state Realm reports
+// it, as it would when it synced the history, instead of syncing the history,
+// which it may no longer be able to.
+TEST(Sync_StateRealm_SchemaMismatch)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+    fixture.start();
+
+    // Of the schema of fill()
+    Session session_1 = fixture.make_bound_session(db_1);
+    fill(db_1, 100);
+    session_1.nonsync_transact_notify(db_1->get_version_of_latest_snapshot());
+    session_1.wait_for_upload_complete_or_client_stopped();
+    CHECK(watcher.wait_for("/test", 1));
+
+    struct Case {
+        const char* what;
+        std::function<void(Group&)> make_schema;
+        std::string expected;
+    };
+    auto add_person = [](Group& g, DataType pk_type) {
+        return g.add_table_with_primary_key("class_Person", pk_type, "name");
+    };
+    Case cases[] = {
+        {"column type",
+         [&](Group& g) {
+             add_person(g, type_String)->add_column(type_String, "age");
+         },
+         "Property 'age' in class 'Person' is of type string on one side and type int on the other."},
+        {"nullability",
+         [&](Group& g) {
+             add_person(g, type_String)->add_column(type_String, "notes", false);
+         },
+         "Property 'notes' in class 'Person' is nullable on one side and not on the other."},
+        {"collection",
+         [&](Group& g) {
+             add_person(g, type_String)->add_column(type_String, "tags");
+         },
+         "Property 'tags' in class 'Person' is a single value on one side, and a list on the other."},
+        {"link target",
+         [&](Group& g) {
+             TableRef other = g.add_table_with_primary_key("class_Other", type_Int, "_id");
+             g.add_table_with_primary_key("class_Pet", type_ObjectId, "_id")->add_column(*other, "owner");
+         },
+         "Link property 'owner' in class 'Pet' points to class 'Other' on one side and to 'Person' on the other."},
+        {"primary key type",
+         [&](Group& g) {
+             add_person(g, type_Int);
+         },
+         "'Person' has primary key 'name', which is of type int on one side and type string on the other."},
+        {"embedded",
+         [&](Group& g) {
+             g.add_table("class_Pet", Table::Type::Embedded);
+         },
+         "'Pet' is an embedded table on one side, but not the other."},
+    };
+    for (const Case& c : cases) {
+        test_context.logger->info("Schema mismatch of %1", c.what);
+        SHARED_GROUP_TEST_PATH(db_2_path);
+        DBRef db_2 = DB::create(make_client_replication(), db_2_path);
+        {
+            WriteTransaction wt{db_2};
+            c.make_schema(wt.get_group());
+            wt.commit();
+        }
+        StateBlockCounter counter;
+        ErrorCatcher catcher;
+        Session::Config config;
+        config.on_sync_client_event_hook = counter.hook();
+        config.connection_state_change_listener = catcher.listener();
+        Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+        std::optional<SessionErrorInfo> error = catcher.wait();
+        CHECK(error);
+        if (!error)
+            continue;
+        CHECK_EQUAL(error->status, ErrorCodes::BadChangeset);
+        CHECK_EQUAL(error->status.reason(), "Failed to start from state Realm: Schema mismatch: " + c.expected);
+        CHECK(error->is_fatal);
+        CHECK(error->server_requests_action == ProtocolErrorInfo::Action::ApplicationBug);
+        CHECK_GREATER(counter.count(), 0);
+        CHECK_EQUAL(counter.applied(), 0);
+        // Did not go on to download the history
+        CHECK_EQUAL(count_objects(db_2, "class_Person"), 0);
+        CHECK_NOT(util::File::exists(std::string(db_2_path) + ".state"));
+    }
+}
+
+
+// After a failure on its side, a client tries again to start from a state
+// Realm, rather than downloading the history.
+TEST(Sync_StateRealm_RetryAfterLocalFailure)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    std::size_t num_blocks = make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+
+    // Where the downloaded state Realm goes, something that cannot be removed
+    std::string state_path = std::string(db_2_path) + ".state";
+    util::make_dir(state_path);
+    std::string blocker = util::File::resolve("blocker", state_path);
+    util::File{blocker, util::File::mode_Write};
+
+    StateBlockCounter counter;
+    ErrorCatcher catcher;
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    config.connection_state_change_listener = catcher.listener();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    std::optional<SessionErrorInfo> error = catcher.wait();
+    CHECK(error);
+    if (error) {
+        CHECK_NOT(error->is_fatal);
+        CHECK(error->server_requests_action == ProtocolErrorInfo::Action::Transient);
+        CHECK(StringData(error->status.reason()).begins_with("Failed to start from state Realm: "));
+    }
+    util::File::remove(blocker);
+    util::remove_dir(state_path);
+
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.applied(), 1);
+    CHECK_EQUAL(counter.count(), num_blocks); // Not the block that could not be written
+    CHECK(same_contents(test_context, db_1, db_2));
 }
 
 

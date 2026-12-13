@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 
 // New Realms start from a state Realm of the server, rather than from the
@@ -225,4 +226,77 @@ TEST_CASE("sync: client reset after history trimming", "[sync][pbs][state realm]
     else {
         CHECK(count_people(*realm_1) == 40);
     }
+}
+
+
+// An application that writes to a new Realm while it downloads a state Realm,
+// after the server has trimmed its history: the state Realm is not used, and
+// as the client cannot download the history from the start, it is reset. In
+// Recover mode, the writes are kept.
+TEST_CASE("sync: writes during the download of a state Realm after trimming",
+          "[sync][pbs][state realm][client reset]") {
+    StateRealmWatcher watcher;
+    SyncServer::Config server_config;
+    server_config.state_realm_interval = 0s;
+    server_config.state_realm_callback = watcher.callback();
+    server_config.history_ttl = 15s;
+    server_config.history_trim_interval = 1s;
+    TestSyncManager tsm({}, server_config);
+    auto& server = tsm.sync_server();
+
+    // The history is trimmed up to the newest state Realm, as the only client
+    // has all of it
+    SyncTestFile config_1(tsm, make_schema());
+    auto realm_1 = Realm::get_shared_realm(config_1);
+    for (int i = 0; i < 3; ++i) {
+        server.advance_history_clock(2s);
+        add_people_and_wait(*realm_1, watcher, i * 10, i * 10 + 10);
+    }
+
+    // The application writes after the first block has come in
+    struct State {
+        std::atomic<std::size_t> applied{0};
+        std::atomic<bool> first_block{false};
+        std::promise<void> first_block_received;
+        std::promise<void> written;
+    };
+    auto state = std::make_shared<State>();
+    std::future<void> written = state->written.get_future();
+    std::future<void> first_block_received = state->first_block_received.get_future();
+    SyncTestFile config_2(tsm, make_schema());
+    config_2.sync_config->client_resync_mode = ClientResyncMode::Recover;
+    config_2.sync_config->on_sync_client_event_hook =
+        [state, written = written.share()](std::weak_ptr<SyncSession>, const SyncClientHookData& data) {
+            if (data.event == SyncClientHookEvent::StateRealmApplied)
+                ++state->applied;
+            if (data.event == SyncClientHookEvent::StateBlockReceived && !state->first_block.exchange(true)) {
+                state->first_block_received.set_value();
+                written.wait();
+            }
+            return SyncClientHookAction::NoAction;
+        };
+    std::atomic<bool> did_reset{false};
+    std::atomic<bool> did_recover{false};
+    config_2.sync_config->notify_after_client_reset = [&](SharedRealm, ThreadSafeReference, bool recovered) {
+        did_recover = recovered;
+        did_reset = true;
+    };
+    auto realm_2 = Realm::get_shared_realm(config_2);
+    REQUIRE(first_block_received.wait_for(30s) == std::future_status::ready);
+    add_people(*realm_2, 1000, 1001);
+    state->written.set_value();
+
+    timed_wait_for(
+        [&] {
+            return did_reset.load();
+        },
+        30s);
+    REQUIRE(did_reset);
+    CHECK(did_recover);
+    CHECK(state->applied == 1); // By the fresh copy only
+    REQUIRE_FALSE(wait_for_download(*realm_2));
+    REQUIRE_FALSE(wait_for_upload(*realm_2));
+    CHECK(count_people(*realm_2) == 31);
+    REQUIRE_FALSE(wait_for_download(*realm_1));
+    CHECK(count_people(*realm_1) == 31);
 }
