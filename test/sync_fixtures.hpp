@@ -432,10 +432,10 @@ public:
 
         bool disable_upload_compaction = false;
 
-        bool disable_history_compaction = false;
-        std::chrono::seconds history_ttl = std::chrono::seconds::max();
-        std::chrono::seconds history_compaction_interval = std::chrono::seconds{3600};
-        const Clock* history_compaction_clock = nullptr;
+        // See Server::Config. Zero disables history trimming.
+        std::chrono::seconds history_ttl = std::chrono::seconds{0};
+        std::chrono::seconds history_trim_interval = std::chrono::seconds{3600};
+        Clock* history_clock = nullptr;
 
         size_t max_download_size = 0x1000000; // 16 MB as in Server::Config
 
@@ -527,6 +527,9 @@ public:
             config_2.connection_reaper_timeout = config.server_connection_reaper_timeout;
             config_2.connection_reaper_interval = config.server_connection_reaper_interval;
             config_2.max_download_size = config.max_download_size;
+            config_2.history_ttl = config.history_ttl;
+            config_2.history_trim_interval = config.history_trim_interval;
+            config_2.history_clock = config.history_clock;
             config_2.tcp_no_delay = true;
             config_2.authorization_header_name = config.authorization_header_name;
             config_2.encryption_key = config.server_encryption_key;

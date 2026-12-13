@@ -1,0 +1,602 @@
+#include "test.hpp"
+#include "sync_fixtures.hpp"
+#include "util/semaphore.hpp"
+
+#include <future>
+
+#include <realm/db.hpp>
+#include <realm/sync/noinst/client_history_impl.hpp>
+#include <realm/sync/noinst/server/server_history.hpp>
+
+// Tests of server-side history trimming (ServerHistory::trim_history()),
+// including the expiry of client files that have not been seen for too long.
+// Ported from the server history compaction tests of the old realm-sync
+// repository.
+
+using namespace realm;
+using namespace realm::sync;
+using namespace realm::fixtures;
+using namespace std::chrono_literals;
+
+#define TEST_CLIENT_DB(name)                                                                                         \
+    SHARED_GROUP_TEST_PATH(name##_path);                                                                             \
+    auto name = DB::create(make_client_replication(), name##_path);
+
+namespace {
+
+// Zero would mean "expired" as a last-seen timestamp, so start well after the
+// epoch.
+constexpr std::chrono::seconds g_start_time = 1'000'000'000s;
+
+class HistoryContext : public _impl::ServerHistory::Context {
+public:
+    HistoryContext(const Clock* clock = nullptr) noexcept
+        : m_clock{clock}
+    {
+    }
+
+    std::mt19937_64& server_history_get_random() noexcept override
+    {
+        return m_random;
+    }
+
+    Clock::time_point server_history_get_now() const noexcept override
+    {
+        return m_clock ? m_clock->now() : Context::server_history_get_now();
+    }
+
+private:
+    const Clock* m_clock;
+    std::mt19937_64 m_random;
+};
+
+ClientServerFixture::Config make_fixture_config(FakeClock& clock)
+{
+    ClientServerFixture::Config config;
+    config.history_ttl = 15s;
+    config.history_trim_interval = 1s;
+    config.history_clock = &clock;
+    config.disable_upload_activation_delay = true;
+    return config;
+}
+
+// Read the history of the server-side file, after verifying the file.
+_impl::ServerHistory::HistoryContents get_server_history(ClientServerFixture& fixture)
+{
+    std::string path = fixture.map_virtual_to_real_path("/test");
+    HistoryContext context;
+    _impl::ServerHistory history{context};
+    DBRef db = DB::create(history, path);
+    db->start_read()->verify();
+    return history.get_history_contents();
+}
+
+void write_object(DBRef db, Session& session, std::int64_t pk)
+{
+    WriteTransaction wt{db};
+    TableRef table = wt.get_group().get_or_add_table_with_primary_key("class_Foo", type_Int, "_id");
+    table->create_object_with_primary_key(pk);
+    version_type version = wt.commit();
+    session.nonsync_transact_notify(version);
+}
+
+SaltedFileIdent get_client_file_ident(DBRef db)
+{
+    auto& history = static_cast<ClientReplication&>(*db->get_replication()).get_history();
+    version_type current_client_version;
+    SaltedFileIdent client_file_ident;
+    SyncProgress progress;
+    history.get_status(current_client_version, client_file_ident, progress);
+    return client_file_ident;
+}
+
+version_type get_download_progress(DBRef db)
+{
+    auto& history = static_cast<ClientReplication&>(*db->get_replication()).get_history();
+    version_type current_client_version;
+    SaltedFileIdent client_file_ident;
+    SyncProgress progress;
+    history.get_status(current_client_version, client_file_ident, progress);
+    return progress.download.server_version;
+}
+
+std::size_t count_objects(DBRef db)
+{
+    ReadTransaction rt{db};
+    ConstTableRef table = rt.get_table("class_Foo");
+    return table ? table->size() : 0;
+}
+
+bool is_expired(const _impl::ServerHistory::HistoryContents& contents, file_ident_type client_file_ident)
+{
+    return contents.client_files.at(std::size_t(client_file_ident)).last_seen_timestamp == 0;
+}
+
+// Catches the error that disconnects a session, which is expected to be
+// `client_file_expired`, asking for a client reset.
+class ExpiryExpectation {
+public:
+    using ConnectionState = sync::ConnectionState;
+
+    std::function<void(ConnectionState, std::optional<SessionErrorInfo>)> listener()
+    {
+        auto promise = m_promise;
+        auto done = std::make_shared<bool>(false);
+        return [promise, done](ConnectionState state, std::optional<SessionErrorInfo> error) {
+            if (state != ConnectionState::disconnected || *done)
+                return;
+            *done = true;
+            promise->set_value(std::move(error));
+        };
+    }
+
+    // Fails instead of waiting forever if the session is not disconnected
+    void check(unit_test::TestContext& test_context)
+    {
+        bool disconnected = (m_future.wait_for(30s) == std::future_status::ready);
+        CHECK(disconnected);
+        if (!disconnected)
+            return;
+        std::optional<SessionErrorInfo> error = m_future.get();
+        CHECK(error);
+        if (!error)
+            return;
+        CHECK_EQUAL(error->status, ErrorCodes::SyncClientResetRequired);
+        CHECK_EQUAL(static_cast<ProtocolError>(error->raw_error_code), ProtocolError::client_file_expired);
+        CHECK(error->server_requests_action == ProtocolErrorInfo::Action::ClientReset);
+    }
+
+private:
+    std::shared_ptr<std::promise<std::optional<SessionErrorInfo>>> m_promise =
+        std::make_shared<std::promise<std::optional<SessionErrorInfo>>>();
+    std::future<std::optional<SessionErrorInfo>> m_future = m_promise->get_future();
+};
+
+} // unnamed namespace
+
+
+// A client that is offline for longer than the time-to-live is expired, and
+// the history is trimmed past it. It then gets `client_file_expired` when it
+// comes back, while the other client goes on synchronizing.
+TEST(Sync_HistoryTrimming_Basic)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    fixture.start();
+
+    file_ident_type client_2_file_ident;
+    {
+        Session session_1 = fixture.make_bound_session(db_1);
+        write_object(db_1, session_1, 1);
+        session_1.wait_for_upload_complete_or_client_stopped();
+        {
+            Session session_2 = fixture.make_bound_session(db_2);
+            write_object(db_2, session_2, 2);
+            session_2.wait_for_upload_complete_or_client_stopped();
+            session_2.wait_for_download_complete_or_client_stopped();
+        }
+        client_2_file_ident = get_client_file_ident(db_2).ident;
+        session_1.wait_for_download_complete_or_client_stopped();
+
+        // Client 2 is offline, but was seen recently enough to hold the
+        // history back.
+        clock.add_time(10s);
+        write_object(db_1, session_1, 3);
+        session_1.wait_for_upload_complete_or_client_stopped();
+        {
+            auto contents = get_server_history(fixture);
+            const auto& client_2 = contents.client_files.at(std::size_t(client_2_file_ident));
+            CHECK_LESS_EQUAL(contents.history_base_version,
+                             std::min(client_2.rh_base_version, client_2.locked_server_version));
+        }
+
+        // Now client 2 was last seen at least 20 seconds ago, which is too
+        // long. (Its server-side session may have outlived the client-side
+        // one, and been seen when client 1 uploaded 10 seconds ago.)
+        clock.add_time(20s);
+        write_object(db_1, session_1, 4);
+        session_1.wait_for_upload_complete_or_client_stopped();
+        session_1.wait_for_download_complete_or_client_stopped();
+        {
+            auto contents = get_server_history(fixture);
+            CHECK_GREATER(contents.history_base_version, 0);
+            CHECK(is_expired(contents, client_2_file_ident));
+        }
+    }
+
+    // Client 2 can only go on by a client reset
+    {
+        ExpiryExpectation expiry;
+        Session::Config config;
+        config.connection_state_change_listener = expiry.listener();
+        Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+        expiry.check(test_context);
+    }
+
+    // Client 1 goes on, also in a new session, whose IDENT names a server
+    // version at, or after the base of the trimmed history.
+    {
+        Session session_1 = fixture.make_bound_session(db_1);
+        write_object(db_1, session_1, 5);
+        session_1.wait_for_upload_complete_or_client_stopped();
+        session_1.wait_for_download_complete_or_client_stopped();
+    }
+    CHECK_EQUAL(count_objects(db_1), 5);
+    get_server_history(fixture); // Verifies the server-side file
+}
+
+
+// A client that is behind, but was seen within the time-to-live, keeps the
+// history from being trimmed past it, and can then resume synchronization.
+TEST(Sync_HistoryTrimming_RecentLaggardPostponesTrimming)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    write_object(db_1, session_1, 1);
+    session_1.wait_for_upload_complete_or_client_stopped();
+    {
+        Session session_2 = fixture.make_bound_session(db_2);
+        session_2.wait_for_download_complete_or_client_stopped();
+    }
+    file_ident_type client_2_file_ident = get_client_file_ident(db_2).ident;
+
+    // Client 1 makes changes while client 2 is offline
+    for (int i = 0; i < 3; ++i) {
+        clock.add_time(4s);
+        write_object(db_1, session_1, 10 + i);
+        session_1.wait_for_upload_complete_or_client_stopped();
+        session_1.wait_for_download_complete_or_client_stopped();
+    }
+    version_type base_version_1;
+    {
+        auto contents = get_server_history(fixture);
+        const auto& client_2 = contents.client_files.at(std::size_t(client_2_file_ident));
+        CHECK_NOT(is_expired(contents, client_2_file_ident));
+        CHECK_LESS_EQUAL(contents.history_base_version,
+                         std::min(client_2.rh_base_version, client_2.locked_server_version));
+        base_version_1 = version_type(contents.history_base_version);
+    }
+
+    // Client 2 comes back within the time-to-live, and catches up
+    {
+        Session session_2 = fixture.make_bound_session(db_2);
+        write_object(db_2, session_2, 2);
+        session_2.wait_for_upload_complete_or_client_stopped();
+        session_2.wait_for_download_complete_or_client_stopped();
+    }
+    CHECK_EQUAL(count_objects(db_2), 5);
+
+    // Now the history can be trimmed past where client 2 was
+    clock.add_time(4s);
+    write_object(db_1, session_1, 20);
+    session_1.wait_for_upload_complete_or_client_stopped();
+    session_1.wait_for_download_complete_or_client_stopped();
+    {
+        auto contents = get_server_history(fixture);
+        CHECK_NOT(is_expired(contents, client_2_file_ident));
+        CHECK_GREATER(contents.history_base_version, base_version_1);
+    }
+    CHECK_EQUAL(count_objects(db_1), 6);
+}
+
+
+// A connected client is seen all the time, so it is not expired, however long
+// it has been idle. It still gets the changes of the others, and can upload.
+TEST(Sync_HistoryTrimming_ConnectedClientIsNotExpired)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    write_object(db_1, session_1, 0);
+    session_1.wait_for_upload_complete_or_client_stopped();
+    session_1.wait_for_download_complete_or_client_stopped();
+    file_ident_type client_1_file_ident = get_client_file_ident(db_1).ident;
+    Session session_2 = fixture.make_bound_session(db_2);
+    session_2.wait_for_download_complete_or_client_stopped();
+
+    // Client 2 pushes changesets long after client 1 was last active, and
+    // the history is trimmed past where client 1 was.
+    clock.add_time(100s);
+    {
+        write_object(db_2, session_2, 1);
+        session_2.wait_for_upload_complete_or_client_stopped();
+        session_2.wait_for_download_complete_or_client_stopped();
+        session_1.wait_for_download_complete_or_client_stopped();
+        clock.add_time(100s);
+        write_object(db_2, session_2, 2);
+        session_2.wait_for_upload_complete_or_client_stopped();
+    }
+    session_1.wait_for_download_complete_or_client_stopped();
+    {
+        auto contents = get_server_history(fixture);
+        CHECK_NOT(is_expired(contents, client_1_file_ident));
+        CHECK_GREATER(contents.history_base_version, 0);
+    }
+    CHECK_EQUAL(count_objects(db_1), 3);
+
+    write_object(db_1, session_1, 3);
+    session_1.wait_for_upload_complete_or_client_stopped();
+    CHECK_NOT(is_expired(get_server_history(fixture), client_1_file_ident));
+}
+
+
+// When nobody uploads, a timer has the server record in the file that a
+// connected client was seen, so that the client is not expired after a
+// restart of the server, which forgets what was not recorded.
+TEST(Sync_HistoryTrimming_IdleClientIsSeenWithoutUploads)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+
+    // Waits until the server has recorded that the client was seen now
+    auto wait_until_seen = [&](ClientServerFixture& fixture, file_ident_type client_file_ident) {
+        auto now = std::chrono::duration_cast<std::chrono::seconds>(clock.now().time_since_epoch()).count();
+        auto deadline = std::chrono::steady_clock::now() + 30s;
+        for (;;) {
+            auto contents = get_server_history(fixture);
+            const auto& entry = contents.client_files.at(std::size_t(client_file_ident));
+            if (entry.last_seen_timestamp >= now)
+                return true;
+            if (std::chrono::steady_clock::now() > deadline)
+                return false;
+            std::this_thread::sleep_for(50ms);
+        }
+    };
+
+    file_ident_type client_1_file_ident;
+    {
+        ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+        fixture.start();
+        Session session_1 = fixture.make_bound_session(db_1);
+        write_object(db_1, session_1, 1);
+        session_1.wait_for_upload_complete_or_client_stopped();
+        session_1.wait_for_download_complete_or_client_stopped();
+        client_1_file_ident = get_client_file_ident(db_1).ident;
+        {
+            Session session_2 = fixture.make_bound_session(db_2);
+            session_2.wait_for_download_complete_or_client_stopped();
+        }
+
+        // Client 1 stays connected, while time passes
+        for (int i = 0; i < 3; ++i) {
+            clock.add_time(10s);
+            CHECK(wait_until_seen(fixture, client_1_file_ident));
+        }
+    }
+
+    // After a restart, client 2 makes changes, and the history is trimmed up to
+    // where client 1 is, but not past it.
+    clock.add_time(10s);
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    fixture.start();
+    {
+        Session session_2 = fixture.make_bound_session(db_2);
+        session_2.wait_for_download_complete_or_client_stopped();
+        write_object(db_2, session_2, 2);
+        session_2.wait_for_upload_complete_or_client_stopped();
+        session_2.wait_for_download_complete_or_client_stopped();
+        clock.add_time(2s);
+        write_object(db_2, session_2, 3);
+        session_2.wait_for_upload_complete_or_client_stopped();
+    }
+    {
+        auto contents = get_server_history(fixture);
+        const auto& client_1 = contents.client_files.at(std::size_t(client_1_file_ident));
+        CHECK_NOT(is_expired(contents, client_1_file_ident));
+        CHECK_GREATER(contents.history_base_version, 0);
+        CHECK_LESS_EQUAL(contents.history_base_version,
+                         std::min(client_1.rh_base_version, client_1.locked_server_version));
+    }
+
+    // Client 1 can go on
+    Session session_1 = fixture.make_bound_session(db_1);
+    session_1.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(count_objects(db_1), 3);
+}
+
+
+namespace {
+
+// Make "/test" with a client 2 that falls behind client 1, without trimming,
+// and return the path of the server-side file.
+std::string make_laggard(unit_test::TestContext& test_context, const std::string& dir, DBRef db_1, DBRef db_2,
+                         FakeClock& clock, file_ident_type& client_2_file_ident)
+{
+    ClientServerFixture::Config fixture_config = make_fixture_config(clock);
+    fixture_config.history_ttl = 0s;
+    ClientServerFixture fixture{dir, test_context, std::move(fixture_config)};
+    fixture.start();
+    Session session_1 = fixture.make_bound_session(db_1);
+    write_object(db_1, session_1, 1);
+    session_1.wait_for_upload_complete_or_client_stopped();
+    {
+        Session session_2 = fixture.make_bound_session(db_2);
+        session_2.wait_for_download_complete_or_client_stopped();
+    }
+    client_2_file_ident = get_client_file_ident(db_2).ident;
+    for (int i = 0; i < 2; ++i) {
+        write_object(db_1, session_1, 2 + i);
+        session_1.wait_for_upload_complete_or_client_stopped();
+    }
+    session_1.wait_for_download_complete_or_client_stopped();
+    return fixture.map_virtual_to_real_path("/test");
+}
+
+} // unnamed namespace
+
+
+// A client file that has not been seen for too long is only expired if it
+// keeps the history from being trimmed. So none is expired when nothing can be
+// trimmed.
+TEST(Sync_HistoryTrimming_NoExpiryWithoutTrimming)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    file_ident_type client_2_file_ident;
+    std::string path = make_laggard(test_context, dir, db_1, db_2, clock, client_2_file_ident);
+
+    clock.add_time(1000s);
+    HistoryContext context{&clock};
+    _impl::ServerHistory history{context};
+    DBRef db = DB::create(history, path);
+    VersionInfo version_info;
+    history.get_status(version_info);
+    version_type server_version = version_info.sync_version.version;
+    auto is_client_2_expired = [&] {
+        db->start_read()->verify();
+        return is_expired(history.get_history_contents(), client_2_file_ident);
+    };
+
+    // Nothing can be trimmed
+    auto result = history.trim_history({}, 15s, 0, version_info, *test_context.logger);
+    CHECK_EQUAL(result.num_expired_client_files, 0);
+    CHECK_EQUAL(result.base_version, 0);
+    CHECK_NOT(is_client_2_expired());
+
+    // Client 2 needs what can now be trimmed
+    result = history.trim_history({}, 15s, server_version, version_info, *test_context.logger);
+    CHECK_GREATER_EQUAL(result.num_expired_client_files, 1);
+    CHECK_GREATER(result.base_version, 0);
+    CHECK(is_client_2_expired());
+}
+
+
+// Before the history could be trimmed, the server did not record when clients
+// were seen, but wrote 1 (in 1970), so that files from then would have all
+// clients expired at once. The first trim takes such a client as seen then.
+TEST(Sync_HistoryTrimming_UnknownLastSeen)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    file_ident_type client_2_file_ident;
+    std::string path = make_laggard(test_context, dir, db_1, db_2, clock, client_2_file_ident);
+
+    HistoryContext context{&clock};
+    _impl::ServerHistory history{context};
+    DBRef db = DB::create(history, path);
+    history.set_last_seen_timestamp_for_testing(client_2_file_ident, 1);
+    VersionInfo version_info;
+    history.get_status(version_info);
+    version_type server_version = version_info.sync_version.version;
+    auto get_last_seen = [&] {
+        db->start_read()->verify();
+        return history.get_history_contents().client_files.at(std::size_t(client_2_file_ident)).last_seen_timestamp;
+    };
+
+    clock.add_time(1000s);
+    auto result = history.trim_history({}, 15s, server_version, version_info, *test_context.logger);
+    CHECK_EQUAL(result.num_expired_client_files, 0);
+    CHECK_EQUAL(get_last_seen(), std::chrono::duration_cast<std::chrono::seconds>(g_start_time + 1000s).count());
+
+    // Now it is known
+    clock.add_time(1000s);
+    result = history.trim_history({}, 15s, server_version, version_info, *test_context.logger);
+    CHECK_EQUAL(result.num_expired_client_files, 1);
+    CHECK_EQUAL(get_last_seen(), 0);
+}
+
+
+// A client that only downloads still reports its progress, so it does not hold
+// the history back.
+TEST(Sync_HistoryTrimming_ReadOnlyClient)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    ClientServerFixture::Config fixture_config = make_fixture_config(clock);
+    // Both sessions share a connection, so the empty UPLOAD message that
+    // reports the download progress of client 1 reaches the server before
+    // the next changeset from client 2.
+    fixture_config.one_connection_per_session = false;
+    ClientServerFixture fixture{dir, test_context, std::move(fixture_config)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1); // Downloads only
+    Session session_2 = fixture.make_bound_session(db_2); // Uploads
+    version_type prev_download_progress = 0;
+    for (int i = 0; i < 20; ++i) {
+        clock.add_time(2s);
+        write_object(db_2, session_2, i);
+        session_2.wait_for_upload_complete_or_client_stopped();
+        CHECK_GREATER_EQUAL(get_server_history(fixture).history_base_version, prev_download_progress);
+        session_1.wait_for_download_complete_or_client_stopped();
+        prev_download_progress = get_download_progress(db_1);
+    }
+    CHECK_GREATER(prev_download_progress, 0);
+    CHECK_EQUAL(count_objects(db_1), 20);
+}
+
+
+// A new client starts downloading from version zero, which a trimmed history no
+// longer has.
+TEST(Sync_HistoryTrimming_NewClientAfterTrimming)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    fixture.start();
+
+    {
+        Session session_1 = fixture.make_bound_session(db_1);
+        for (int i = 0; i < 2; ++i) {
+            clock.add_time(2s);
+            write_object(db_1, session_1, i);
+            session_1.wait_for_upload_complete_or_client_stopped();
+            session_1.wait_for_download_complete_or_client_stopped();
+        }
+    }
+    CHECK_GREATER(get_server_history(fixture).history_base_version, 0);
+
+    ExpiryExpectation expiry;
+    Session::Config config;
+    config.connection_state_change_listener = expiry.listener();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    expiry.check(test_context);
+}
+
+
+// Without a time-to-live, the history is never trimmed.
+TEST(Sync_HistoryTrimming_Disabled)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    FakeClock clock{g_start_time};
+    ClientServerFixture::Config fixture_config = make_fixture_config(clock);
+    fixture_config.history_ttl = 0s;
+    ClientServerFixture fixture{dir, test_context, std::move(fixture_config)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    for (int i = 0; i < 3; ++i) {
+        clock.add_time(100s);
+        write_object(db_1, session_1, i);
+        session_1.wait_for_upload_complete_or_client_stopped();
+        session_1.wait_for_download_complete_or_client_stopped();
+    }
+    auto contents = get_server_history(fixture);
+    CHECK_EQUAL(contents.history_base_version, 0);
+    CHECK_EQUAL(contents.sync_history.size(), 3);
+}

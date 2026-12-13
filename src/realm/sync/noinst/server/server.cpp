@@ -358,6 +358,11 @@ public:
     // Result of integration of changesets from downstream clients
     IntegrationResult integration_result;
 
+    // True if the history is to be trimmed (see ServerHistory::trim_history()).
+    bool trim_history = false;
+    std::vector<ServerHistory::ClientAccess> client_accesses;
+    ServerHistory::TrimResult trim_result;
+
     void reset() noexcept
     {
         has_primary_work = false;
@@ -375,6 +380,10 @@ public:
 
         version_info = {};
         integration_result = {};
+
+        trim_history = false;
+        client_accesses.clear();
+        trim_result = {};
     }
 };
 
@@ -740,6 +749,22 @@ private:
 
     DownloadCache m_download_cache;
 
+    // The last time each client was seen by this server since the accesses
+    // were last passed to the worker thread to be recorded in the history (see
+    // ServerHistory::trim_history()). Recording them on every access would
+    // take a write transaction, which IDENT and DOWNLOAD otherwise do not need.
+    //
+    // Only accessed by the network event loop thread.
+    std::map<file_ident_type, std::time_t> m_last_client_accesses;
+
+    // When the history of this file is next due to be trimmed. Only accessed by
+    // the network event loop thread.
+    Clock::time_point m_next_history_trim = {};
+
+    // Makes sure that the history is trimmed, and the accesses recorded, also
+    // when nobody uploads.
+    std::optional<network::DeadlineTimer> m_history_trim_timer;
+
     void on_changesets_from_downstream_added(std::size_t num_changesets, std::size_t num_bytes);
     void on_work_added();
     void group_unblock_work();
@@ -749,8 +774,12 @@ private:
     /// after a successfull integration of a changeset.
     void resume_download() noexcept;
 
+    void schedule_history_trim_if_due();
+    void arm_history_trim_timer();
+
     // NOTE: These functions are executed by the worker thread
     void worker_allocate_file_identifiers();
+    void worker_trim_history();
     bool worker_integrate_changes_from_downstream(WorkerState&);
     ServerHistory& get_client_file_history(WorkerState& state, std::unique_ptr<ServerHistory>& hist_ptr,
                                            DBRef& sg_ptr);
@@ -804,6 +833,7 @@ public:
 
     // Overriding members of ServerHistory::Context
     std::mt19937_64& server_history_get_random() noexcept override final;
+    Clock::time_point server_history_get_now() const noexcept override final;
 
 private:
     ServerImpl& m_server;
@@ -1131,6 +1161,7 @@ public:
 
     // Overriding member functions in _impl::ServerHistory::Context
     std::mt19937_64& server_history_get_random() noexcept override final;
+    Clock::time_point server_history_get_now() const noexcept override final;
 
 private:
     Server::Config m_config;
@@ -3481,13 +3512,75 @@ void ServerFile::initialize()
 }
 
 
-void ServerFile::activate() {}
+void ServerFile::activate()
+{
+    arm_history_trim_timer(); // Throws
+}
 
 
 // This function must be called only after a completed invocation of
 // initialize(). Both functinos must only ever be called by the network event
 // loop thread.
-void ServerFile::register_client_access(file_ident_type) {}
+void ServerFile::register_client_access(file_ident_type client_file_ident)
+{
+    // The accesses are only ever drained by trimming
+    if (m_server.get_config().history_ttl.count() == 0)
+        return;
+    std::time_t now = Clock::clock::to_time_t(m_server.server_history_get_now());
+    m_last_client_accesses[client_file_ident] = now; // Throws
+}
+
+
+void ServerFile::schedule_history_trim_if_due()
+{
+    const Server::Config& config = m_server.get_config();
+    if (config.history_ttl.count() == 0)
+        return;
+    Clock::time_point now = m_server.server_history_get_now();
+    if (now < m_next_history_trim)
+        return;
+
+    // A client that is connected is seen now
+    for (const auto& entry : m_identified_sessions)
+        register_client_access(entry.first); // Throws
+
+    m_work.trim_history = true;
+    m_work.has_primary_work = true;
+    m_work.client_accesses.reserve(m_last_client_accesses.size()); // Throws
+    for (const auto& [client_file_ident, timestamp] : m_last_client_accesses)
+        m_work.client_accesses.push_back({client_file_ident, timestamp}); // Throws
+    m_last_client_accesses.clear();
+
+    // The random delay makes it unlikely that many files are trimmed at the
+    // same time.
+    std::chrono::seconds interval = config.history_trim_interval;
+    auto delay = std::uniform_int_distribution<std::int_fast64_t>(0, interval.count() / 2)(m_server.get_random());
+    m_next_history_trim = now + interval + std::chrono::seconds(delay);
+}
+
+
+// Trimming rides along with the work that modifies the file, but when nobody
+// uploads, this timer has a trim done on its own, so that the times when the
+// clients were last seen are recorded in the file at least about once per
+// `history_trim_interval`. A restart of the server forgets those that were not.
+void ServerFile::arm_history_trim_timer()
+{
+    const Server::Config& config = m_server.get_config();
+    if (config.history_ttl.count() == 0)
+        return;
+    if (!m_history_trim_timer)
+        m_history_trim_timer.emplace(m_server.get_service()); // Throws
+    // Not a busy loop, if the interval is zero
+    std::chrono::milliseconds period =
+        std::max<std::chrono::milliseconds>(config.history_trim_interval, std::chrono::seconds(1));
+    m_history_trim_timer->async_wait(period, [this](Status status) {
+        if (status == ErrorCodes::OperationAborted)
+            return;
+        if (m_server.server_history_get_now() >= m_next_history_trim)
+            on_work_added();      // Throws
+        arm_history_trim_timer(); // Throws
+    });                           // Throws
+}
 
 
 auto ServerFile::request_file_ident(FileIdentReceiver& receiver) -> file_ident_request_type
@@ -3538,6 +3631,13 @@ void ServerFile::remove_identified_session(file_ident_type client_file_ident) no
 {
     REALM_ASSERT(m_identified_sessions.count(client_file_ident) == 1);
     m_identified_sessions.erase(client_file_ident);
+    // The client was seen until it went away. Failing to record that only
+    // makes it look older than it is, as it was recorded at its IDENT.
+    try {
+        register_client_access(client_file_ident); // Throws
+    }
+    catch (...) {
+    }
 }
 
 
@@ -3660,6 +3760,9 @@ void ServerFile::worker_process_work_unit(WorkerState& state)
 
         if (!m_work.changesets_from_downstream.empty())
             worker_integrate_changes_from_downstream(state); // Throws
+
+        if (m_work.trim_history)
+            worker_trim_history(); // Throws
     }
 
     wlogger.debug("Work unit execution completed"); // Throws
@@ -3765,6 +3868,10 @@ void ServerFile::unblock_work()
 
     m_num_changesets_from_downstream = 0;
     m_has_blocked_work = false;
+
+    // Trimming rides along with the work that modifies the file, or is the
+    // work, when it is due (see arm_history_trim_timer()).
+    schedule_history_trim_if_due(); // Throws
 }
 
 
@@ -3800,6 +3907,27 @@ void ServerFile::worker_allocate_file_identifiers()
     ServerHistory& hist = worker_access().history;                                      // Throws
     hist.allocate_file_identifiers(m_work.file_ident_alloc_slots, m_work.version_info); // Throws
     m_work.produced_new_realm_version = true;
+}
+
+
+// NOTE: This function is executed by the worker thread
+void ServerFile::worker_trim_history()
+{
+    const Server::Config& config = m_server.get_config();
+    ServerHistory& hist = worker_access().history; // Throws
+    // FIXME: Limit this to the version of the latest state Realm, once new
+    // clients can be bootstrapped from one.
+    version_type max_base_version = std::numeric_limits<version_type>::max();
+    VersionInfo version_info;
+    m_work.trim_result = hist.trim_history(m_work.client_accesses, config.history_ttl, max_base_version, version_info,
+                                           wlogger); // Throws
+    if (m_work.trim_result.changed) {
+        // Trimming adds no server version
+        REALM_ASSERT(m_work.version_info.realm_version == 0 ||
+                     version_info.sync_version.version == m_work.version_info.sync_version.version);
+        m_work.version_info = version_info;
+        m_work.produced_new_realm_version = true;
+    }
 }
 
 
@@ -3950,6 +4078,17 @@ void ServerFile::finalize_work_stage_2()
 
     bool resume_download_and_upload = m_work.produced_new_sync_version;
 
+    const ServerHistory::TrimResult& trim_result = m_work.trim_result;
+    if (trim_result.num_trimmed_entries > 0 || trim_result.num_expired_client_files > 0) {
+        logger.info("History trimmed: %1 entries removed, %2 client files expired, history now begins at version %3",
+                    trim_result.num_trimmed_entries, trim_result.num_expired_client_files,
+                    trim_result.base_version); // Throws
+    }
+    if (trim_result.num_trimmed_entries > 0) {
+        // The cached DOWNLOAD body for new clients may contain removed entries
+        m_download_cache.body = {};
+    }
+
     // Deliver allocated file identifiers to requesters
     REALM_ASSERT(m_file_ident_requests.size() >= m_work.file_ident_alloc_slots.size());
     auto begin = m_file_ident_requests.begin();
@@ -3994,6 +4133,12 @@ void Worker::enqueue(ServerFile* file)
 std::mt19937_64& Worker::server_history_get_random() noexcept
 {
     return m_random;
+}
+
+
+Clock::time_point Worker::server_history_get_now() const noexcept
+{
+    return m_server.server_history_get_now();
 }
 
 
@@ -4199,6 +4344,14 @@ void ServerImpl::dec_byte_size_for_pending_downstream_changesets(std::size_t byt
 std::mt19937_64& ServerImpl::server_history_get_random() noexcept
 {
     return get_random();
+}
+
+
+Clock::time_point ServerImpl::server_history_get_now() const noexcept
+{
+    if (const Clock* clock = m_config.history_clock)
+        return clock->now();
+    return Clock::clock::now();
 }
 
 

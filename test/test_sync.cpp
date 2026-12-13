@@ -4658,7 +4658,6 @@ TEST(Sync_UploadLogCompactionDisabled)
 
     ClientServerFixture::Config config;
     config.disable_upload_compaction = true;
-    config.disable_history_compaction = true;
     ClientServerFixture fixture{server_dir, test_context, std::move(config)};
     fixture.start();
 

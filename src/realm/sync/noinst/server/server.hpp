@@ -193,6 +193,37 @@ public:
         /// message(s) used for client bootstrapping.
         bool enable_download_bootstrap_cache = false;
 
+        /// History trimming. If `history_ttl` is nonzero, the server removes
+        /// the history entries that no client needs any longer. A client that
+        /// is behind, and has not been seen for longer than `history_ttl`,
+        /// stops holding the history back: its client file entry is expired,
+        /// and it can only continue by a client reset. A client is seen while
+        /// it is connected, once it has identified itself. One that was seen
+        /// recently, but is behind, postpones the trimming until it catches
+        /// up. One that is not behind is not expired, however long ago it was
+        /// seen, until the history moves on past it.
+        ///
+        /// Each file is considered for trimming at most once per
+        /// `history_trim_interval`, plus a random delay of up to half that
+        /// interval, along with the integration of changes, or else by a
+        /// timer, which also records in the file when the clients were last
+        /// seen. A restart of the server forgets the accesses since then. The
+        /// timer runs at least a second apart. Clients of a file that an older
+        /// version of the server wrote, which did not record when they were
+        /// seen, count as seen at the first trim.
+        ///
+        /// FIXME: A trimmed history cannot bootstrap a new client, because a
+        /// new client downloads from version zero. This is solved by
+        /// bootstrapping new clients from a state Realm. Until then, trimming
+        /// is only useful for tests.
+        std::chrono::seconds history_ttl{0};
+        std::chrono::seconds history_trim_interval{3600};
+
+        /// An optional custom clock for the "last seen" timestamps of clients
+        /// and for history trimming. If no clock is specified, the server will
+        /// use the system clock.
+        Clock* history_clock = nullptr;
+
         /// The accumulated size of changesets that are included in download
         /// messages. The size of the changesets is calculated before log
         /// compaction (if enabled). A larger value leads to more efficient

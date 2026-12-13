@@ -30,7 +30,8 @@ Client                 2+     YES         YES          YES            YES
    `client_version` and nonzero `rh_base_version`. The reciprocal history is
    absent in expired entries.
 
-2) A client entry has expired if and only if this timestamp is zero.
+2) A client entry has expired if and only if this timestamp is zero. Otherwise
+   it is the UNIX time (in seconds) at which the client was last seen.
 
 3) This entry only exists so that the index of an entry equals its client file
    identifier. A valid client file identifier is strictly greater than zero.
@@ -54,15 +55,11 @@ Abstract history schema
     int locked_server_version
 
   // Server version on which the first entry in `sync_history` is based. This
-  // will be zero unless the history has been trimmed (note, history trimming is
-  // not yet implemented, so for now, it is always zero).
+  // will be zero unless the history has been trimmed (see
+  // ServerHistory::trim_history()).
   //
   // `curr_server_version = history_base_version + sync_history.size()`
   int history_base_version
-
-  // Server version until which the history has been compacted. This can never
-  // decrease.
-  int compacted_until_version
 
   // Salt attached to `history_base_version`. This is required to be zero if
   // `history_base_version` is zero.
@@ -80,6 +77,9 @@ Abstract history schema
   // of a changeset received from a client, and `client_version` is the version
   // produced on that client by the received changeset.
   //
+  // `cumul_byte_size` is the combined size of the changesets of this entry
+  // and the entries before it, counted from `history_base_version`.
+  //
   // `history_entry_index = produced_server_version - history_base_version - 1`
   table sync_history:
     int version_salt (random) (formerly known as server_session_ident)
@@ -87,6 +87,7 @@ Abstract history schema
     int client_version
     int timestamp
     string changeset
+    int cumul_byte_size
 
 History representation
 ----------------------
@@ -119,9 +120,24 @@ History representation
         history_entry_index -> sync_history.timestamp
       4 -> binary_bptree_ref sh_changesets:
         history_entry_index -> sync_history.changeset
-    4 -> ref to ObjectIDHistoryState
-    5 -> tagged_int compacted_until_version
-    6 -> tagged_int last_compaction_at
+      5 -> int_bptree_ref sh_cumul_byte_sizes:
+        history_entry_index -> sync_history.cumul_byte_size
+
+
+History trimming
+----------------
+
+Trimming removes a prefix of `sync_history`, raising `history_base_version`.
+A client file entry that may still need a removed entry must have expired
+first: the server would have to transform the client's changesets against
+it, or send it to the client. The entries before `min(rh_base_version,
+locked_server_version)` are no longer needed by that client. A client that
+was not seen within the time-to-live is expired instead of holding the
+history back (see ServerHistory::trim_history()).
+
+A client with an expired entry, or whose download progress precedes
+`history_base_version`, gets `client_file_expired`, and can only continue by
+a client reset.
 */
 
 
@@ -234,6 +250,13 @@ bool ServerHistory::integrate_client_changesets(const IntegratableChangesets& in
                     // sender acts as a proxy for, and no client does that.
                     if (REALM_UNLIKELY(ic.origin_file_ident != 0))
                         goto error;
+                    // A changeset based on a server version that has been
+                    // trimmed away cannot be transformed. Only a client
+                    // reset can help that client.
+                    if (REALM_UNLIKELY(ic.upload_cursor.last_integrated_server_version < m_history_base_version)) {
+                        current_error_potential = ExtendedIntegrationError::client_file_expired;
+                        goto error;
+                    }
                     RemoteChangeset changeset{ic};
                     changesets.push_back(changeset);             // Throws
                     result.integrated_changesets.push_back(&ic); // Throws
@@ -402,7 +425,7 @@ void ServerHistory::add_client_file(salt_type file_ident_salt)
     std::int_fast64_t client_version = 0;
     std::int_fast64_t recip_hist_base_version = 0;
     ref_type recip_hist_ref = 0;
-    std::int_fast64_t last_seen_timestamp = 1;
+    std::int_fast64_t last_seen_timestamp = get_last_seen_timestamp_now();
     std::int_fast64_t locked_server_version = 0;
     m_acc->cf_ident_salts.insert(realm::npos, std::int_fast64_t(file_ident_salt)); // Throws
     m_acc->cf_client_versions.insert(realm::npos, client_version);                 // Throws
@@ -448,23 +471,29 @@ auto ServerHistory::do_bootstrap_client_session(SaltedFileIdent client_file_iden
         return BootstrapError::download_before_history_base;
     }
 
-    // If the main history has been trimmed or compacted to a point beyond the
-    // beginning of the reciprocal history, then the client file entry has
-    // expired.
-    //
-    // NOTE: History trimming (removal of leading history entries) is currently
-    // never done on server-side files.
-    //
-    // NOTE: For an overview of the in-place history compaction mechanism, see
-    // `/doc/history_compaction.md` in the `realm-sync` Git repository.
+    // The entry of a client that was not seen for too long is expired when
+    // the history is trimmed (see trim_history()).
     std::int_fast64_t last_seen_timestamp = m_acc->cf_last_seen_timestamps.get(client_file_index);
-    bool expired_due_to_compaction = (last_seen_timestamp == 0);
-    if (REALM_UNLIKELY(expired_due_to_compaction)) {
-        logger.debug("Client expired because history has been compacted");
+    bool expired = (last_seen_timestamp == 0);
+    if (REALM_UNLIKELY(expired)) {
+        logger.debug("Client file entry has expired");
         return BootstrapError::client_file_expired;
     }
 
-    REALM_ASSERT_RELEASE(recip_hist_base_version >= m_history_base_version);
+    // The client needs history entries that have been trimmed away. This
+    // happens to a client whose entry was created after the history was
+    // trimmed, since it starts downloading from version zero.
+    if (REALM_UNLIKELY(download_progress.server_version < m_history_base_version)) {
+        logger.debug("Download progress precedes the trimmed history: %1 < %2", download_progress.server_version,
+                     m_history_base_version);
+        return BootstrapError::client_file_expired;
+    }
+
+    // Trimming never passes the reciprocal history of an unexpired client
+    // file, except for those that have never uploaded anything.
+    REALM_ASSERT(recip_hist_base_version >= m_history_base_version ||
+                 (m_acc->cf_client_versions.get(client_file_index) == 0 &&
+                  m_acc->cf_recip_hist_refs.get(client_file_index) == 0));
 
     // Validate `download_progress`
     version_type current_server_version = get_server_version();
@@ -524,8 +553,6 @@ bool ServerHistory::fetch_download_info(file_ident_type client_file_ident, Downl
     const_cast<ServerHistory*>(this)->set_group(tr.get());
     ensure_updated(realm_version); // Throws
 
-    REALM_ASSERT(download_progress.server_version >= m_history_base_version);
-
     std::size_t client_file_index = std::size_t(client_file_ident);
     REALM_ASSERT_RELEASE(client_file_index < m_num_client_files);
     {
@@ -534,6 +561,11 @@ bool ServerHistory::fetch_download_info(file_ident_type client_file_ident, Downl
         if (REALM_UNLIKELY(expired))
             return false;
     }
+
+    // Only a session whose client file expired can be this far behind, but
+    // treat it the same way in any case.
+    if (REALM_UNLIKELY(download_progress.server_version < m_history_base_version))
+        return false;
 
     std::size_t accum_byte_size = 0;
     DownloadCursor download_progress_2 = download_progress;
@@ -590,6 +622,173 @@ bool ServerHistory::fetch_download_info(file_ident_type client_file_ident, Downl
     upload_progress = UploadCursor{upload_client_version, upload_server_version};
 
     return true;
+}
+
+
+auto ServerHistory::trim_history(const std::vector<ClientAccess>& accesses, std::chrono::seconds time_to_live,
+                                 version_type max_base_version, VersionInfo& version_info,
+                                 Logger& logger) -> TrimResult
+{
+    REALM_ASSERT(time_to_live.count() > 0);
+
+    TransactionRef tr = m_db->start_write(); // Throws
+    version_type realm_version = tr->get_version_of_current_transaction().version;
+    ensure_updated(realm_version); // Throws
+    prepare_for_write();           // Throws
+
+    TrimResult result;
+    bool dirty = false;
+
+    // Record the accesses that the server has seen since the last time
+    for (const ClientAccess& access : accesses) {
+        REALM_ASSERT(access.client_file_ident > g_root_node_file_ident);
+        std::size_t client_file_index = std::size_t(access.client_file_ident);
+        REALM_ASSERT_RELEASE(client_file_index < m_num_client_files);
+        std::int_fast64_t last_seen_timestamp = m_acc->cf_last_seen_timestamps.get(client_file_index);
+        bool expired = (last_seen_timestamp == 0);
+        if (REALM_UNLIKELY(expired))
+            continue; // Never bring an expired entry back
+        std::int_fast64_t timestamp = to_last_seen_timestamp(access.timestamp);
+        if (timestamp > last_seen_timestamp) {
+            m_acc->cf_last_seen_timestamps.set(client_file_index, timestamp); // Throws
+            dirty = true;
+        }
+    }
+
+    // Expire the client files that were not seen for too long, and find the
+    // lowest server version that one of the remaining ones may still need.
+    std::int_fast64_t now = get_last_seen_timestamp_now();
+    version_type target_version = std::min(max_base_version, get_server_version());
+    version_type new_base_version = target_version;
+    for (std::size_t i = std::size_t(g_root_node_file_ident) + 1; i < m_num_client_files; ++i) {
+        std::int_fast64_t last_seen_timestamp = m_acc->cf_last_seen_timestamps.get(i);
+        bool expired = (last_seen_timestamp == 0);
+        if (REALM_LIKELY(expired))
+            continue;
+        if (REALM_UNLIKELY(last_seen_timestamp == g_unknown_last_seen_timestamp)) {
+            // Written before the history could be trimmed, so the client
+            // counts as seen now
+            m_acc->cf_last_seen_timestamps.set(i, now); // Throws
+            last_seen_timestamp = now;
+            dirty = true;
+        }
+        auto rh_base_version = version_type(m_acc->cf_rh_base_versions.get(i));
+        auto locked_server_version = version_type(m_acc->cf_locked_server_versions.get(i));
+        version_type needed_version = std::min(rh_base_version, locked_server_version);
+        // Only a client file that holds the history back is expired
+        std::int_fast64_t age = now - last_seen_timestamp;
+        if (needed_version < target_version && age > std::int_fast64_t(time_to_live.count())) {
+            logger.debug("History trimming: Expiring client file %1, which was last seen %2 seconds ago", i,
+                         age);     // Throws
+            expire_client_file(i); // Throws
+            ++result.num_expired_client_files;
+            dirty = true;
+            continue;
+        }
+        if (needed_version < new_base_version) {
+            new_base_version = needed_version;
+            result.limiting_client_file = file_ident_type(i);
+        }
+    }
+
+    if (new_base_version > m_history_base_version) {
+        std::size_t num_entries = std::size_t(new_base_version - m_history_base_version);
+        logger.debug("History trimming: Removing %1 history entries, so that the history begins at version %2",
+                     num_entries, new_base_version); // Throws
+        trim_sync_history(new_base_version);         // Throws
+        result.num_trimmed_entries = num_entries;
+        dirty = true;
+    }
+    else if (result.limiting_client_file != 0) {
+        logger.debug("History trimming: Blocked by client file %1, which still needs the history from version %2",
+                     result.limiting_client_file, new_base_version); // Throws
+    }
+
+    if (dirty) {
+        version_info.realm_version = tr->commit(); // Throws
+        version_info.sync_version = get_salted_server_version();
+        result.changed = true;
+    }
+    result.base_version = m_history_base_version;
+    return result;
+}
+
+
+void ServerHistory::set_last_seen_timestamp_for_testing(file_ident_type client_file_ident, std::int_fast64_t value)
+{
+    TransactionRef tr = m_db->start_write();                          // Throws
+    ensure_updated(tr->get_version_of_current_transaction().version); // Throws
+    prepare_for_write();                                              // Throws
+    REALM_ASSERT(std::size_t(client_file_ident) < m_num_client_files);
+    m_acc->cf_last_seen_timestamps.set(std::size_t(client_file_ident), value); // Throws
+    tr->commit();                                                              // Throws
+}
+
+
+void ServerHistory::expire_client_file(std::size_t client_file_index)
+{
+    m_acc->cf_last_seen_timestamps.set(client_file_index, 0); // Throws
+    // Discard the reciprocal history
+    ref_type recip_hist_ref = to_ref(m_acc->cf_recip_hist_refs.get(client_file_index));
+    if (recip_hist_ref != 0) {
+        Allocator& alloc = m_acc->cf_recip_hist_refs.get_alloc();
+        Array::destroy_deep(recip_hist_ref, alloc);
+        m_acc->cf_recip_hist_refs.set(client_file_index, 0); // Throws
+    }
+}
+
+
+void ServerHistory::trim_sync_history(version_type new_base_version)
+{
+    REALM_ASSERT(new_base_version > m_history_base_version);
+    REALM_ASSERT(new_base_version <= get_server_version());
+    std::size_t num_entries = std::size_t(new_base_version - m_history_base_version);
+    std::size_t last_trimmed_ndx = num_entries - 1;
+    auto new_base_version_salt = std::uint_fast64_t(m_acc->sh_version_salts.get(last_trimmed_ndx));
+    std::int_fast64_t trimmed_byte_size = m_acc->sh_cumul_byte_sizes.get(last_trimmed_ndx);
+
+    for (std::size_t i = 0; i < num_entries; ++i) {
+        m_acc->sh_version_salts.erase(0);    // Throws
+        m_acc->sh_origin_files.erase(0);     // Throws
+        m_acc->sh_client_versions.erase(0);  // Throws
+        m_acc->sh_timestamps.erase(0);       // Throws
+        m_acc->sh_changesets.erase(0);       // Throws
+        m_acc->sh_cumul_byte_sizes.erase(0); // Throws
+    }
+    m_history_size -= num_entries;
+
+    // The cumulative byte sizes count from the base version
+    for (std::size_t i = 0; i < m_history_size; ++i) {
+        std::int_fast64_t cumul_byte_size = m_acc->sh_cumul_byte_sizes.get(i);
+        REALM_ASSERT(cumul_byte_size >= trimmed_byte_size);
+        m_acc->sh_cumul_byte_sizes.set(i, cumul_byte_size - trimmed_byte_size); // Throws
+    }
+
+    m_acc->root.set(s_history_base_version_iip, RefOrTagged::make_tagged(new_base_version));   // Throws
+    m_acc->root.set(s_base_version_salt_iip, RefOrTagged::make_tagged(new_base_version_salt)); // Throws
+    m_history_base_version = new_base_version;
+    // The salt of the current server version does not change
+    REALM_ASSERT(m_history_size > 0 || m_server_version_salt == salt_type(new_base_version_salt));
+}
+
+
+std::int_fast64_t ServerHistory::get_last_seen_timestamp_now() const noexcept
+{
+    return to_last_seen_timestamp(sync::Clock::clock::to_time_t(m_context.server_history_get_now()));
+}
+
+
+std::int_fast64_t ServerHistory::to_last_seen_timestamp(std::time_t timestamp) noexcept
+{
+    // Zero means "expired", and one "unknown", so a timestamp is never allowed
+    // to be either.
+    return std::max(std::int_fast64_t(timestamp), g_unknown_last_seen_timestamp + 1);
+}
+
+
+sync::Clock::time_point ServerHistory::Context::server_history_get_now() const noexcept
+{
+    return sync::Clock::clock::now();
 }
 
 
@@ -729,12 +928,12 @@ public:
             return;
         }
         REALM_ASSERT(m_changesets);
+        m_base_version = new_base_version;
+        m_size -= n;
         while (n) {
             m_changesets->erase(0);
             --n;
         }
-        m_base_version = new_base_version;
-        m_size -= n;
     }
 
     void update_child_ref(std::size_t child_ndx, ref_type new_ref) override final
@@ -889,7 +1088,7 @@ bool ServerHistory::integrate_remote_changesets(file_ident_type remote_file_iden
     }
 
     if (dirty) {
-        m_acc->cf_last_seen_timestamps.set(remote_file_index, 1);
+        m_acc->cf_last_seen_timestamps.set(remote_file_index, get_last_seen_timestamp_now()); // Throws
     }
 
     return dirty;
@@ -1142,10 +1341,15 @@ void ServerHistory::verify() const
         else {
             // A client
             bool expired = (last_seen_timestamp == 0);
+            REALM_ASSERT(last_seen_timestamp >= 0);
             REALM_ASSERT(ident_salt > 0 && ident_salt <= 0x0'7FFF'FFFF'FFFF'FFFF);
             REALM_ASSERT(client_version_2 >= last_integrated_client_version);
             REALM_ASSERT(!expired || (recip_hist_ref == 0));
             REALM_ASSERT(locked_server_version_2 <= current_server_version);
+            // Trimming never passes an unexpired client file, except one that
+            // has never uploaded anything
+            REALM_ASSERT(expired || version_type(rh_base_version) >= m_history_base_version ||
+                         (client_version_2 == 0 && recip_hist_ref == 0));
         }
     }
 #endif // REALM_DEBUG
@@ -1321,7 +1525,7 @@ auto ServerHistory::get_server_version_salt(version_type server_version) const n
 {
     REALM_ASSERT(server_version >= m_history_base_version);
     if (server_version == m_history_base_version)
-        return salt_type(m_acc->root.get(s_base_version_salt_iip));
+        return salt_type(m_acc->root.get_as_ref_or_tagged(s_base_version_salt_iip).get_as_int());
     std::size_t history_entry_index = to_size_t(server_version - m_history_base_version) - 1;
     REALM_ASSERT(history_entry_index < m_history_size);
     return salt_type(m_acc->sh_version_salts.get(history_entry_index));
@@ -1452,12 +1656,13 @@ auto ServerHistory::get_history_contents() const -> HistoryContents
         cf.client_version = m_acc->cf_client_versions.get(i);
         cf.rh_base_version = m_acc->cf_rh_base_versions.get(i);
         cf.locked_server_version = m_acc->cf_locked_server_versions.get(i);
+        cf.last_seen_timestamp = m_acc->cf_last_seen_timestamps.get(i);
         cf.reciprocal_history = {};
         version_type recip_hist_base_version = version_type(cf.rh_base_version);
         ReciprocalHistory recip_hist(m_acc->cf_recip_hist_refs, i, recip_hist_base_version); // Throws
         std::size_t recip_hist_size = recip_hist.size();
         for (std::size_t j = 0; j < recip_hist_size; ++j) {
-            version_type version = recip_hist_base_version + i + 1;
+            version_type version = recip_hist_base_version + j + 1;
             ChunkedBinaryData transform;
             if (recip_hist.get(version, transform)) {
                 transform.copy_to(buffer);
@@ -1503,6 +1708,7 @@ std::ostream& _impl::operator<<(std::ostream& out, const ServerHistory::HistoryC
         out << "  client_version = " << hc.client_files[i].client_version << "\n";
         out << "  rh_base_version = " << hc.client_files[i].rh_base_version << "\n";
         out << "  locked_server_version = " << hc.client_files[i].locked_server_version << "\n";
+        out << "  last_seen_timestamp = " << hc.client_files[i].last_seen_timestamp << "\n";
         out << "  reciprocal history:\n";
         for (const util::Optional<std::string>& transform : hc.client_files[i].reciprocal_history) {
             if (transform) {

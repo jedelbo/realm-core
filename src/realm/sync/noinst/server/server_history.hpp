@@ -2,7 +2,9 @@
 #ifndef REALM_NOINST_SERVER_HISTORY_HPP
 #define REALM_NOINST_SERVER_HISTORY_HPP
 
+#include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -112,12 +114,25 @@ namespace _impl {
 //     only ever written, never read, and recorded migrations but not the
 //     creation it was documented to record.
 //
+//     The unused slots `object_id_history_state`, `compacted_until_version`
+//     and `last_compaction_at` were removed from the root array.
+//
 //     The slots after each removed one moved down.
+//
+//     The history can now be trimmed: `history_base_version` and
+//     `base_version_salt` can be nonzero, and the cumulative byte sizes count
+//     from the base version. `last_seen` holds real UNIX timestamps. Entries
+//     written before that have 1 there, which means "unknown", and the first
+//     trim replaces it with the time of the trim (see trim_history()).
 
 constexpr int get_server_history_schema_version() noexcept
 {
     return 21;
 }
+
+// The `last_seen` value of a client file entry that was written before the
+// history could be trimmed: zero means "expired", and this, "unknown".
+constexpr std::int_fast64_t g_unknown_last_seen_timestamp = 1;
 
 
 class ServerHistory : public sync::SyncReplication,
@@ -224,6 +239,28 @@ public:
         sync::VersionInfo version_info;
     };
 
+    /// An access by a client that was seen by the server, but not yet recorded
+    /// in the client's entry in the "client files" table.
+    struct ClientAccess {
+        file_ident_type client_file_ident;
+        std::time_t timestamp; // Seconds since the UNIX epoch
+    };
+
+    struct TrimResult {
+        /// True if a new Realm version was produced. When false, the version
+        /// info passed to trim_history() is left unmodified.
+        bool changed = false;
+        /// The base version of the history after the call.
+        version_type base_version = 0;
+        /// The number of history entries that were removed.
+        std::size_t num_trimmed_entries = 0;
+        /// The number of client file entries that were expired.
+        std::size_t num_expired_client_files = 0;
+        /// The client file that kept the history from being trimmed further,
+        /// or zero if none did.
+        file_ident_type limiting_client_file = 0;
+    };
+
     class IntegrationReporter;
     class Context;
 
@@ -238,18 +275,10 @@ public:
     /// specified client file.
     ///
     /// The validation step in this function will fail if `server_version`
-    /// refers to an earlier server version than `download_progress`, and it
-    /// will fail if the server history has been trimmed, and
-    /// `download_progress` refers to an earlier server version than the base
-    /// version of the history.
-    ///
-    /// On entry, the download progress (`download_progress`) should be as
-    /// specified by the client in the IDENT message. If
-    /// `download_progress.server_version` is zero, and the history base version
-    /// is not zero, and the history was not trimmed, then
-    /// `download_progress.server_version` will be set to the base version of
-    /// the history before being checked as described above. In all other cases,
-    /// `download_progress` will be checked as specified.
+    /// refers to an earlier server version than `download_progress`. It fails
+    /// with `client_file_expired` if the client file entry has expired, or if
+    /// the history has been trimmed and `download_progress` refers to an
+    /// earlier server version than the base version of the history.
     ///
     /// \param upload_progress Will be set to the position in the client-side
     /// history corresponding to the last client version that has been
@@ -336,6 +365,30 @@ public:
                              std::uint_fast64_t& cumulative_byte_size_total,
                              std::size_t accum_byte_size_soft_limit = 0x20000) const;
 
+    /// Remove the history entries that no client file needs any longer, up to
+    /// \a max_base_version (or the current server version, if that is lower),
+    /// expiring the client files that hold the history back, but have not been
+    /// seen for longer than \a time_to_live.
+    ///
+    /// First, the accesses in \a accesses are recorded as the time that each
+    /// client was last seen. An expired client file is never brought back.
+    ///
+    /// A client file may still need the history from `min(rh_base_version,
+    /// locked_server_version)`. One that needs it from before the target
+    /// version, and was not seen for longer than the time-to-live, is expired.
+    /// Others keep the history from being trimmed past what they need. So no
+    /// client file is expired when nothing could be trimmed anyway, as when \a
+    /// max_base_version is no later than the current base version.
+    ///
+    /// A client whose file was expired, or whose download progress precedes
+    /// the new base version, can only continue by a client reset: it gets
+    /// `client_file_expired` at its next IDENT, download or upload.
+    ///
+    /// A trimmed history can no longer bootstrap a new client, because a new
+    /// client downloads from version zero.
+    TrimResult trim_history(const std::vector<ClientAccess>& accesses, std::chrono::seconds time_to_live,
+                            version_type max_base_version, sync::VersionInfo&, util::Logger&);
+
     /// Perform a transaction on the shared group associated with this
     /// history. If the handler returns true, the transaction will be comitted,
     /// and the version info will be set accordingly. If the handler returns
@@ -357,6 +410,8 @@ public:
             std::uint_fast64_t client_version;
             std::uint_fast64_t rh_base_version;
             std::uint_fast64_t locked_server_version;
+            // Zero if the entry has expired. Not compared by operator==().
+            std::int_fast64_t last_seen_timestamp;
             std::vector<util::Optional<std::string>> reciprocal_history;
         };
 
@@ -382,6 +437,10 @@ public:
     // The contents of the entire Realm is returned in a HistoryContents object.
     // This function is used for testing the backup and for debugging.
     HistoryContents get_history_contents() const;
+
+    // For testing: set the `last_seen` value of a client file entry, such as
+    // to what an older version of the server wrote.
+    void set_last_seen_timestamp_for_testing(file_ident_type client_file_ident, std::int_fast64_t value);
 
     // FIXME: This function was not designed to be public. At least document the
     // special conditions under which it can be called!
@@ -432,7 +491,7 @@ private:
     // clang-format off
 
     // Sizes of fixed-size arrays
-    static constexpr int s_root_size = 7;
+    static constexpr int s_root_size = 4;
     static constexpr int s_client_files_size = 6;
     static constexpr int s_sync_history_size = 6;
 
@@ -441,9 +500,6 @@ private:
     static constexpr int s_history_base_version_iip = 1;      // version
     static constexpr int s_base_version_salt_iip = 2;         // salt
     static constexpr int s_sync_history_iip = 3;              // table ref
-    static constexpr int s_object_id_history_state_iip = 4;   // ref
-    static constexpr int s_compacted_until_version_iip = 5;   // version
-    static constexpr int s_last_compaction_timestamp_iip = 6; // UNIX timestamp (in seconds)
 
     // Slots in root array of `client_files` table
     static constexpr int s_cf_ident_salts_iip = 0;            // column ref
@@ -550,6 +606,10 @@ private:
 
     SaltedFileIdent allocate_file_ident();
     void add_client_file(salt_type file_ident_salt);
+    void expire_client_file(std::size_t client_file_index);
+    void trim_sync_history(version_type new_base_version);
+    std::int_fast64_t get_last_seen_timestamp_now() const noexcept;
+    static std::int_fast64_t to_last_seen_timestamp(std::time_t) noexcept;
 
     BootstrapError do_bootstrap_client_session(SaltedFileIdent client_file_ident, DownloadCursor download_progress,
                                                SaltedVersion server_version, UploadCursor& upload_progress,
@@ -594,6 +654,10 @@ private:
 class ServerHistory::Context {
 public:
     virtual std::mt19937_64& server_history_get_random() noexcept = 0;
+
+    /// The time used for the "last seen" timestamps of client files. The
+    /// default implementation returns the current time of the system clock.
+    virtual sync::Clock::time_point server_history_get_now() const noexcept;
 
 protected:
     Context() noexcept = default;
