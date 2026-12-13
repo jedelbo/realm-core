@@ -126,7 +126,8 @@ bool is_valid_path_segment(std::string_view segment)
 {
     if (segment.empty() || segment.front() == '.')
         return false;
-    if (ends_with(segment, ".realm") || ends_with(segment, ".realm.lock") || ends_with(segment, ".realm.management"))
+    if (ends_with(segment, ".realm") || ends_with(segment, ".realm.lock") ||
+        ends_with(segment, ".realm.management") || ends_with(segment, ".realm.state"))
         return false;
     for (char c : segment) {
         if (!is_name_char(c))

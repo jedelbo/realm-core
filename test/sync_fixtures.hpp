@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <condition_variable>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -406,6 +409,39 @@ private:
 };
 
 
+// Keeps track of the newest state Realm of each Realm of a server, by way of
+// Server::Config::state_realm_callback. Must outlive the server.
+class StateRealmWatcher {
+public:
+    std::function<Server::StateRealmCallback> callback()
+    {
+        return [this](std::string_view virt_path, sync::version_type server_version) {
+            std::lock_guard lock{m_mutex};
+            m_versions[std::string(virt_path)] = server_version;
+            m_cond.notify_all();
+        };
+    }
+
+    // Wait until the newest state Realm of the specified Realm is at the
+    // specified server version or later. Returns false if it did not happen
+    // within the timeout.
+    bool wait_for(const std::string& virt_path, sync::version_type server_version,
+                  std::chrono::milliseconds timeout = std::chrono::seconds(30))
+    {
+        std::unique_lock lock{m_mutex};
+        return m_cond.wait_for(lock, timeout, [&] {
+            auto i = m_versions.find(virt_path);
+            return i != m_versions.end() && i->second >= server_version;
+        });
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cond;
+    std::map<std::string, sync::version_type> m_versions;
+};
+
+
 class MultiClientServerFixture {
 public:
     enum class ClusterTopology { separate_nodes, two_tiers, one_node_per_tier };
@@ -436,6 +472,10 @@ public:
         std::chrono::seconds history_ttl = std::chrono::seconds{0};
         std::chrono::seconds history_trim_interval = std::chrono::seconds{3600};
         Clock* history_clock = nullptr;
+
+        // See Server::Config
+        std::chrono::milliseconds server_state_realm_interval = std::chrono::seconds(10);
+        std::function<Server::StateRealmCallback> server_state_realm_callback;
 
         size_t max_download_size = 0x1000000; // 16 MB as in Server::Config
 
@@ -530,6 +570,8 @@ public:
             config_2.history_ttl = config.history_ttl;
             config_2.history_trim_interval = config.history_trim_interval;
             config_2.history_clock = config.history_clock;
+            config_2.state_realm_interval = config.server_state_realm_interval;
+            config_2.state_realm_callback = config.server_state_realm_callback;
             config_2.tcp_no_delay = true;
             config_2.authorization_header_name = config.authorization_header_name;
             config_2.encryption_key = config.server_encryption_key;

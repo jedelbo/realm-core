@@ -87,7 +87,7 @@ bool verify_password(std::string_view password, std::string_view encoded_hash);
 ///
 /// App ids follow the sync server's rules for a path segment: characters
 /// from [A-Za-z0-9._-], not starting with "." and not ending with ".realm",
-/// ".realm.lock" or ".realm.management". An app's default path is
+/// ".realm.lock", ".realm.management" or ".realm.state". An app's default path is
 /// "/<app id>", and a path it is mapped to is a single segment too: the
 /// Realms below an app's path are its partitions, so an app mapped below
 /// another app's path would have its Realms among the other app's.

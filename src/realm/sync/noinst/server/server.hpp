@@ -53,6 +53,7 @@ private:
 class Server {
 public:
     using SessionBootstrapCallback = void(std::string_view virt_path, file_ident_type client_file_ident);
+    using StateRealmCallback = void(std::string_view virt_path, version_type server_version);
 
     // FIXME: The default values for `http_request_timeout`,
     // `http_response_timeout`, `connection_reaper_timeout`, and
@@ -212,12 +213,35 @@ public:
         /// version of the server wrote, which did not record when they were
         /// seen, count as seen at the first trim.
         ///
-        /// FIXME: A trimmed history cannot bootstrap a new client, because a
-        /// new client downloads from version zero. This is solved by
-        /// bootstrapping new clients from a state Realm. Until then, trimming
-        /// is only useful for tests.
+        /// The history is never trimmed beyond the newest state Realm (see
+        /// `state_realm_interval`), so that a new client can always start
+        /// from one. Without state Realms, as when
+        /// `encryption_key` is set, it is not trimmed at all.
+        ///
+        /// FIXME: Clients cannot download state Realms yet, so a trimmed
+        /// history still cannot bootstrap a new client, which downloads from
+        /// version zero. Until they can, trimming is only useful for tests.
         std::chrono::seconds history_ttl{0};
         std::chrono::seconds history_trim_interval{3600};
+
+        /// State Realms. The server keeps, next to each Realm file, a copy of
+        /// its state at a recent server version, without the history, from
+        /// which a client with an empty Realm can start (see
+        /// _impl::StateRealmFile). It makes a new one once the Realm has moved
+        /// on, but no sooner than `state_realm_interval` after the previous
+        /// one, nor sooner than 20 times the time it took to make it, so that
+        /// making state Realms takes no more than a small part of the time. It
+        /// keeps the newest one, and the one before it, so that downloads of
+        /// that one can finish.
+        ///
+        /// State Realms are not encrypted, so the server makes none when
+        /// `encryption_key` is set.
+        std::chrono::milliseconds state_realm_interval = std::chrono::seconds(10);
+
+        /// Called by the network event loop thread when a Realm has a new
+        /// state Realm, made by the server, or left by an earlier run of it.
+        /// For testing.
+        std::function<StateRealmCallback> state_realm_callback;
 
         /// An optional custom clock for the "last seen" timestamps of clients
         /// and for history trimming. If no clock is specified, the server will
@@ -249,7 +273,9 @@ public:
         /// sure to research the subject before you enable this option.
         bool tcp_no_delay = false;
 
-        /// An optional 64 byte key to encrypt all files with.
+        /// An optional 64 byte key to encrypt all Realm files with. State
+        /// Realms cannot be encrypted, so with a key, the server makes none
+        /// (see `state_realm_interval`).
         std::optional<std::array<char, 64>> encryption_key;
 
         /// Sets a limit on the allowed accumulated size in bytes of buffered

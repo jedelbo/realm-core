@@ -162,6 +162,26 @@ void ServerHistory::get_status(VersionInfo& version_info) const
 }
 
 
+TransactionRef ServerHistory::start_read(SaltedVersion& server_version) const
+{
+    TransactionRef rt = m_db->start_read(); // Throws
+    const_cast<ServerHistory*>(this)->set_group(rt.get());
+    ensure_updated(rt->get_version()); // Throws
+    server_version = get_salted_server_version();
+    return rt;
+}
+
+
+bool ServerHistory::has_server_version(SaltedVersion server_version) const noexcept
+{
+    if (server_version.version < m_history_base_version || server_version.version > get_server_version())
+        return false;
+    if (!m_acc)
+        return (server_version.salt == 0); // Empty history
+    return (get_server_version_salt(server_version.version) == server_version.salt);
+}
+
+
 void ServerHistory::allocate_file_identifiers(FileIdentAllocSlots& slots, VersionInfo& version_info)
 {
     TransactionRef tr = m_db->start_write(); // Throws

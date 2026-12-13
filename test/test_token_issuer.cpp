@@ -279,6 +279,7 @@ TEST(TokenIssuer_Validation)
     CHECK_NOT(is_valid_app_id("my app"));
     CHECK_NOT(is_valid_app_id("a/b"));
     CHECK_NOT(is_valid_app_id(".notes"));
+    CHECK_NOT(is_valid_app_id("notes.realm.state"));
     CHECK_NOT(is_valid_app_id("notes.realm"));
     CHECK_NOT(is_valid_app_id("notes.realm.lock"));
     CHECK_NOT(is_valid_app_id(g_all_apps));

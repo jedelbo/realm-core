@@ -5,6 +5,7 @@ set(SERVER_SOURCES
     server_dir.cpp
     server_file_access_cache.cpp
     server_history.cpp
+    state_realm.cpp
 )
 
 set(SERVER_HEADERS
@@ -18,6 +19,7 @@ set(SERVER_HEADERS
     server_file_access_cache.hpp
     server_history.hpp
     server_impl_base.hpp
+    state_realm.hpp
 )
 
 

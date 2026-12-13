@@ -50,12 +50,17 @@ private:
     std::mt19937_64 m_random;
 };
 
-ClientServerFixture::Config make_fixture_config(FakeClock& clock)
+// The history is only trimmed up to the newest state Realm, so tests that
+// expect it to be trimmed up to some version wait for a state Realm there
+// first.
+ClientServerFixture::Config make_fixture_config(FakeClock& clock, StateRealmWatcher& watcher)
 {
     ClientServerFixture::Config config;
     config.history_ttl = 15s;
     config.history_trim_interval = 1s;
     config.history_clock = &clock;
+    config.server_state_realm_interval = 0s;
+    config.server_state_realm_callback = watcher.callback();
     config.disable_upload_activation_delay = true;
     return config;
 }
@@ -164,7 +169,8 @@ TEST(Sync_HistoryTrimming_Basic)
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);
     FakeClock clock{g_start_time};
-    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
     fixture.start();
 
     file_ident_type client_2_file_ident;
@@ -196,6 +202,7 @@ TEST(Sync_HistoryTrimming_Basic)
         // Now client 2 was last seen at least 20 seconds ago, which is too
         // long. (Its server-side session may have outlived the client-side
         // one, and been seen when client 1 uploaded 10 seconds ago.)
+        CHECK(watcher.wait_for("/test", 3));
         clock.add_time(20s);
         write_object(db_1, session_1, 4);
         session_1.wait_for_upload_complete_or_client_stopped();
@@ -237,7 +244,8 @@ TEST(Sync_HistoryTrimming_RecentLaggardPostponesTrimming)
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);
     FakeClock clock{g_start_time};
-    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
     fixture.start();
 
     Session session_1 = fixture.make_bound_session(db_1);
@@ -276,6 +284,7 @@ TEST(Sync_HistoryTrimming_RecentLaggardPostponesTrimming)
     CHECK_EQUAL(count_objects(db_2), 5);
 
     // Now the history can be trimmed past where client 2 was
+    CHECK(watcher.wait_for("/test", 5));
     clock.add_time(4s);
     write_object(db_1, session_1, 20);
     session_1.wait_for_upload_complete_or_client_stopped();
@@ -297,7 +306,8 @@ TEST(Sync_HistoryTrimming_ConnectedClientIsNotExpired)
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);
     FakeClock clock{g_start_time};
-    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
     fixture.start();
 
     Session session_1 = fixture.make_bound_session(db_1);
@@ -315,7 +325,9 @@ TEST(Sync_HistoryTrimming_ConnectedClientIsNotExpired)
         write_object(db_2, session_2, 1);
         session_2.wait_for_upload_complete_or_client_stopped();
         session_2.wait_for_download_complete_or_client_stopped();
+        version_type version = get_download_progress(db_2);
         session_1.wait_for_download_complete_or_client_stopped();
+        CHECK(watcher.wait_for("/test", version));
         clock.add_time(100s);
         write_object(db_2, session_2, 2);
         session_2.wait_for_upload_complete_or_client_stopped();
@@ -343,6 +355,7 @@ TEST(Sync_HistoryTrimming_IdleClientIsSeenWithoutUploads)
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);
     FakeClock clock{g_start_time};
+    StateRealmWatcher watcher;
 
     // Waits until the server has recorded that the client was seen now
     auto wait_until_seen = [&](ClientServerFixture& fixture, file_ident_type client_file_ident) {
@@ -361,7 +374,7 @@ TEST(Sync_HistoryTrimming_IdleClientIsSeenWithoutUploads)
 
     file_ident_type client_1_file_ident;
     {
-        ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+        ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
         fixture.start();
         Session session_1 = fixture.make_bound_session(db_1);
         write_object(db_1, session_1, 1);
@@ -383,7 +396,7 @@ TEST(Sync_HistoryTrimming_IdleClientIsSeenWithoutUploads)
     // After a restart, client 2 makes changes, and the history is trimmed up to
     // where client 1 is, but not past it.
     clock.add_time(10s);
-    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
     fixture.start();
     {
         Session session_2 = fixture.make_bound_session(db_2);
@@ -391,6 +404,7 @@ TEST(Sync_HistoryTrimming_IdleClientIsSeenWithoutUploads)
         write_object(db_2, session_2, 2);
         session_2.wait_for_upload_complete_or_client_stopped();
         session_2.wait_for_download_complete_or_client_stopped();
+        CHECK(watcher.wait_for("/test", get_download_progress(db_2)));
         clock.add_time(2s);
         write_object(db_2, session_2, 3);
         session_2.wait_for_upload_complete_or_client_stopped();
@@ -416,9 +430,9 @@ namespace {
 // Make "/test" with a client 2 that falls behind client 1, without trimming,
 // and return the path of the server-side file.
 std::string make_laggard(unit_test::TestContext& test_context, const std::string& dir, DBRef db_1, DBRef db_2,
-                         FakeClock& clock, file_ident_type& client_2_file_ident)
+                         FakeClock& clock, StateRealmWatcher& watcher, file_ident_type& client_2_file_ident)
 {
-    ClientServerFixture::Config fixture_config = make_fixture_config(clock);
+    ClientServerFixture::Config fixture_config = make_fixture_config(clock, watcher);
     fixture_config.history_ttl = 0s;
     ClientServerFixture fixture{dir, test_context, std::move(fixture_config)};
     fixture.start();
@@ -443,15 +457,16 @@ std::string make_laggard(unit_test::TestContext& test_context, const std::string
 
 // A client file that has not been seen for too long is only expired if it
 // keeps the history from being trimmed. So none is expired when nothing can be
-// trimmed.
+// trimmed, as before the first state Realm.
 TEST(Sync_HistoryTrimming_NoExpiryWithoutTrimming)
 {
     TEST_DIR(dir);
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);
     FakeClock clock{g_start_time};
+    StateRealmWatcher watcher;
     file_ident_type client_2_file_ident;
-    std::string path = make_laggard(test_context, dir, db_1, db_2, clock, client_2_file_ident);
+    std::string path = make_laggard(test_context, dir, db_1, db_2, clock, watcher, client_2_file_ident);
 
     clock.add_time(1000s);
     HistoryContext context{&clock};
@@ -488,8 +503,9 @@ TEST(Sync_HistoryTrimming_UnknownLastSeen)
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);
     FakeClock clock{g_start_time};
+    StateRealmWatcher watcher;
     file_ident_type client_2_file_ident;
-    std::string path = make_laggard(test_context, dir, db_1, db_2, clock, client_2_file_ident);
+    std::string path = make_laggard(test_context, dir, db_1, db_2, clock, watcher, client_2_file_ident);
 
     HistoryContext context{&clock};
     _impl::ServerHistory history{context};
@@ -524,7 +540,8 @@ TEST(Sync_HistoryTrimming_ReadOnlyClient)
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);
     FakeClock clock{g_start_time};
-    ClientServerFixture::Config fixture_config = make_fixture_config(clock);
+    StateRealmWatcher watcher;
+    ClientServerFixture::Config fixture_config = make_fixture_config(clock, watcher);
     // Both sessions share a connection, so the empty UPLOAD message that
     // reports the download progress of client 1 reaches the server before
     // the next changeset from client 2.
@@ -536,6 +553,9 @@ TEST(Sync_HistoryTrimming_ReadOnlyClient)
     Session session_2 = fixture.make_bound_session(db_2); // Uploads
     version_type prev_download_progress = 0;
     for (int i = 0; i < 20; ++i) {
+        // Each changeset adds one server version
+        if (i > 0)
+            CHECK(watcher.wait_for("/test", version_type(i)));
         clock.add_time(2s);
         write_object(db_2, session_2, i);
         session_2.wait_for_upload_complete_or_client_stopped();
@@ -556,12 +576,15 @@ TEST(Sync_HistoryTrimming_NewClientAfterTrimming)
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);
     FakeClock clock{g_start_time};
-    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock)};
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
     fixture.start();
 
     {
         Session session_1 = fixture.make_bound_session(db_1);
         for (int i = 0; i < 2; ++i) {
+            if (i > 0)
+                CHECK(watcher.wait_for("/test", 1));
             clock.add_time(2s);
             write_object(db_1, session_1, i);
             session_1.wait_for_upload_complete_or_client_stopped();
@@ -584,7 +607,8 @@ TEST(Sync_HistoryTrimming_Disabled)
     TEST_DIR(dir);
     TEST_CLIENT_DB(db_1);
     FakeClock clock{g_start_time};
-    ClientServerFixture::Config fixture_config = make_fixture_config(clock);
+    StateRealmWatcher watcher;
+    ClientServerFixture::Config fixture_config = make_fixture_config(clock, watcher);
     fixture_config.history_ttl = 0s;
     ClientServerFixture fixture{dir, test_context, std::move(fixture_config)};
     fixture.start();

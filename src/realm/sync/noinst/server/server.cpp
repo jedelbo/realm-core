@@ -18,6 +18,7 @@
 #include <realm/util/ascii_case.hpp>
 #include <realm/sync/noinst/server/server_file_access_cache.hpp>
 #include <realm/sync/noinst/server/server_impl_base.hpp>
+#include <realm/sync/noinst/server/state_realm.hpp>
 #include <realm/sync/transform.hpp>
 #include <realm/util/base64.hpp>
 #include <realm/util/bind_ptr.hpp>
@@ -358,8 +359,10 @@ public:
     // Result of integration of changesets from downstream clients
     IntegrationResult integration_result;
 
-    // True if the history is to be trimmed (see ServerHistory::trim_history()).
+    // True if the history is to be trimmed (see ServerHistory::trim_history()),
+    // but not beyond `max_trimmed_version`.
     bool trim_history = false;
+    version_type max_trimmed_version = 0;
     std::vector<ServerHistory::ClientAccess> client_accesses;
     ServerHistory::TrimResult trim_result;
 
@@ -382,6 +385,7 @@ public:
         integration_result = {};
 
         trim_history = false;
+        max_trimmed_version = 0;
         client_accesses.clear();
         trim_result = {};
     }
@@ -528,6 +532,48 @@ private:
 };
 
 
+// ============================ StateRealm ============================
+
+// A state Realm of a server file (see _impl::StateRealmFile), as known by the
+// network event loop thread, which is the only thread that accesses these
+// objects. A state Realm that the server no longer keeps is marked as
+// obsolete, and its file is removed once nobody holds on to it any longer.
+class StateRealm {
+public:
+    const std::string path;
+    const _impl::StateRealmInfo info;
+
+    StateRealm(std::string path, const _impl::StateRealmInfo& info, util::Logger& logger)
+        : path{std::move(path)}
+        , info{info}
+        , m_logger{logger}
+    {
+    }
+
+    ~StateRealm() noexcept
+    {
+        if (!m_obsolete)
+            return;
+        try {
+            m_logger.debug("Removing state Realm '%1'", path); // Throws
+            util::File::try_remove(path);                      // Throws
+        }
+        catch (const std::exception& e) {
+            m_logger.error("Failed to remove state Realm '%1': %2", path, e.what());
+        }
+    }
+
+    void set_obsolete() noexcept
+    {
+        m_obsolete = true;
+    }
+
+private:
+    util::Logger& m_logger;
+    bool m_obsolete = false;
+};
+
+
 // ============================ ServerFile ============================
 
 class ServerFile : public util::RefCountBase {
@@ -585,6 +631,14 @@ public:
     }
 
     DownloadCache& get_download_cache() noexcept;
+
+    // The newest state Realm of this file, or null if there is none (yet).
+    // Hold on to it while it is in use, as it is removed once the server no
+    // longer keeps it, and nobody else holds on to it.
+    std::shared_ptr<const StateRealm> get_state_realm() const noexcept
+    {
+        return m_state_realm;
+    }
 
     void register_client_access(file_ident_type client_file_ident);
 
@@ -764,6 +818,24 @@ private:
     // Makes sure that the history is trimmed, and the accesses recorded, also
     // when nobody uploads.
     std::optional<network::DeadlineTimer> m_history_trim_timer;
+    // The newest state Realm, and the one before it, which is kept so that
+    // downloads of it can finish. Null if there is none. Only accessed by the
+    // network event loop thread, as are the other members for state Realms.
+    std::shared_ptr<StateRealm> m_state_realm;
+    std::shared_ptr<StateRealm> m_previous_state_realm;
+
+    // True once the state Realms left by an earlier run of the server have
+    // been looked for.
+    bool m_state_realms_scanned = false;
+
+    // True while the StateRealmMaker has a job for this file.
+    bool m_state_realm_job_in_progress = false;
+
+    // No new state Realm is made before this time.
+    SteadyTimePoint m_next_state_realm = {};
+
+    std::optional<network::DeadlineTimer> m_state_realm_timer;
+    bool m_state_realm_timer_armed = false;
 
     void on_changesets_from_downstream_added(std::size_t num_changesets, std::size_t num_bytes);
     void on_work_added();
@@ -776,6 +848,10 @@ private:
 
     void schedule_history_trim_if_due();
     void arm_history_trim_timer();
+
+    void update_state_realm();
+    void on_state_realm_job_done(_impl::StateRealmMaker::Result);
+    version_type get_history_trim_limit() const noexcept;
 
     // NOTE: These functions are executed by the worker thread
     void worker_allocate_file_identifiers();
@@ -1015,6 +1091,12 @@ public:
         return m_scratch_memory;
     }
 
+    // Null if the server makes no state Realms
+    _impl::StateRealmMaker* get_state_realm_maker() noexcept
+    {
+        return m_state_realm_maker ? &*m_state_realm_maker : nullptr;
+    }
+
     Worker& get_worker() noexcept
     {
         return m_worker;
@@ -1189,6 +1271,7 @@ private:
     std::unique_ptr<network::ssl::Context> m_ssl_context;
     ServerFileAccessCache m_file_access_cache;
     Worker m_worker;
+    std::optional<_impl::StateRealmMaker> m_state_realm_maker;
     std::map<std::string, util::bind_ptr<ServerFile>> m_files; // Key is virtual path
     network::Acceptor m_acceptor;
     std::int_fast64_t m_next_conn_id = 0;
@@ -3514,6 +3597,7 @@ void ServerFile::initialize()
 
 void ServerFile::activate()
 {
+    update_state_realm();     // Throws
     arm_history_trim_timer(); // Throws
 }
 
@@ -3524,17 +3608,19 @@ void ServerFile::activate()
 void ServerFile::register_client_access(file_ident_type client_file_ident)
 {
     // The accesses are only ever drained by trimming
-    if (m_server.get_config().history_ttl.count() == 0)
+    if (m_server.get_config().history_ttl.count() == 0 || !m_server.get_state_realm_maker())
         return;
     std::time_t now = Clock::clock::to_time_t(m_server.server_history_get_now());
     m_last_client_accesses[client_file_ident] = now; // Throws
 }
 
 
+// Without state Realms, the history is never trimmed, so neither are clients
+// expired, nor their accesses recorded.
 void ServerFile::schedule_history_trim_if_due()
 {
     const Server::Config& config = m_server.get_config();
-    if (config.history_ttl.count() == 0)
+    if (config.history_ttl.count() == 0 || !m_server.get_state_realm_maker())
         return;
     Clock::time_point now = m_server.server_history_get_now();
     if (now < m_next_history_trim)
@@ -3546,6 +3632,7 @@ void ServerFile::schedule_history_trim_if_due()
 
     m_work.trim_history = true;
     m_work.has_primary_work = true;
+    m_work.max_trimmed_version = get_history_trim_limit();
     m_work.client_accesses.reserve(m_last_client_accesses.size()); // Throws
     for (const auto& [client_file_ident, timestamp] : m_last_client_accesses)
         m_work.client_accesses.push_back({client_file_ident, timestamp}); // Throws
@@ -3566,7 +3653,7 @@ void ServerFile::schedule_history_trim_if_due()
 void ServerFile::arm_history_trim_timer()
 {
     const Server::Config& config = m_server.get_config();
-    if (config.history_ttl.count() == 0)
+    if (config.history_ttl.count() == 0 || !m_server.get_state_realm_maker())
         return;
     if (!m_history_trim_timer)
         m_history_trim_timer.emplace(m_server.get_service()); // Throws
@@ -3580,6 +3667,120 @@ void ServerFile::arm_history_trim_timer()
             on_work_added();      // Throws
         arm_history_trim_timer(); // Throws
     });                           // Throws
+}
+
+
+// Make a new state Realm if one is due, and the StateRealmMaker is not
+// already busy with this file. Otherwise, if one will be due, check again
+// then.
+void ServerFile::update_state_realm()
+{
+    _impl::StateRealmMaker* maker = m_server.get_state_realm_maker();
+    if (!maker || m_state_realm_job_in_progress)
+        return;
+
+    if (m_state_realms_scanned) {
+        version_type latest_version = (m_state_realm ? m_state_realm->info.server_version.version : 0);
+        if (get_sync_version() == latest_version)
+            return; // Up to date
+    }
+
+    // Also the first job waits, if it is a retry after a failure
+    SteadyTimePoint now = steady_clock_now();
+    if (now < m_next_state_realm) {
+        if (!m_state_realm_timer_armed) {
+            if (!m_state_realm_timer)
+                m_state_realm_timer.emplace(m_server.get_service()); // Throws
+            m_state_realm_timer->async_wait(m_next_state_realm - now, [this](Status status) {
+                if (status == ErrorCodes::OperationAborted)
+                    return;
+                m_state_realm_timer_armed = false;
+                update_state_realm(); // Throws
+            });                       // Throws
+            m_state_realm_timer_armed = true;
+        }
+        return;
+    }
+
+    _impl::StateRealmMaker::Job job;
+    job.scan = !m_state_realms_scanned;
+    if (m_state_realm)
+        job.latest = m_state_realm->info.server_version;
+    job.realm_path = get_real_path(); // Throws
+    job.virt_path = get_virt_path();  // Throws
+    job.disable_sync_to_disk = m_server.get_config().disable_sync_to_disk;
+    m_state_realm_job_in_progress = true;
+    network::Service& service = m_server.get_service();
+    maker->enqueue(std::move(job), [this, &service](_impl::StateRealmMaker::Result result) {
+        // FIXME: The safety of capturing `this` here, relies on the fact
+        // that ServerFile objects currently are not destroyed until the
+        // server object is destroyed.
+        service.post([this, result = std::move(result)](Status) mutable {
+            on_state_realm_job_done(std::move(result)); // Throws
+        });                                             // Throws
+    });                                                 // Throws
+}
+
+
+void ServerFile::on_state_realm_job_done(_impl::StateRealmMaker::Result result)
+{
+    REALM_ASSERT(m_state_realm_job_in_progress);
+    m_state_realm_job_in_progress = false;
+    std::chrono::milliseconds interval = m_server.get_config().state_realm_interval;
+
+    // A job that failed may still have found one left by an earlier run
+    if (result.scanned)
+        m_state_realms_scanned = true;
+    if (result.error) {
+        try {
+            std::rethrow_exception(result.error);
+        }
+        catch (const std::exception& e) {
+            logger.error("Failed to make state Realm: %1", e.what()); // Throws
+        }
+        // Try again later
+        m_next_state_realm = steady_clock_now() + std::max<SteadyClock::duration>(interval, std::chrono::seconds(10));
+    }
+
+    if (result.latest) {
+        std::string path = util::File::resolve(_impl::get_state_realm_file_name(result.latest->server_version),
+                                               _impl::get_state_realm_dir(get_real_path()));      // Throws
+        auto state_realm = std::make_shared<StateRealm>(std::move(path), *result.latest, logger); // Throws
+        REALM_ASSERT(!m_state_realm ||
+                     m_state_realm->info.server_version.version < state_realm->info.server_version.version);
+        // The one before the previous one is no longer kept
+        if (m_state_realm) {
+            if (m_previous_state_realm)
+                m_previous_state_realm->set_obsolete();
+            m_previous_state_realm = std::move(m_state_realm);
+        }
+        m_state_realm = std::move(state_realm);
+        version_type version = m_state_realm->info.server_version.version;
+        logger.debug("State Realm at server version %1", version); // Throws
+        if (const auto& callback = m_server.get_config().state_realm_callback)
+            callback(get_virt_path(), version); // Throws
+    }
+    if (result.made) {
+        // Making state Realms should take no more than a small part of the
+        // time
+        constexpr int max_share = 20;
+        m_next_state_realm =
+            steady_clock_now() + std::max<SteadyClock::duration>(interval, max_share * result.duration);
+    }
+
+    update_state_realm(); // Throws
+}
+
+
+// The history can be trimmed up to the newest state Realm, as that is what a
+// new client starts from. A client that is downloading an older one has a
+// client file entry, which holds the history back by itself until the client
+// has caught up, or its entry has expired.
+auto ServerFile::get_history_trim_limit() const noexcept -> version_type
+{
+    if (m_state_realm)
+        return m_state_realm->info.server_version.version;
+    return 0;
 }
 
 
@@ -3915,9 +4116,7 @@ void ServerFile::worker_trim_history()
 {
     const Server::Config& config = m_server.get_config();
     ServerHistory& hist = worker_access().history; // Throws
-    // FIXME: Limit this to the version of the latest state Realm, once new
-    // clients can be bootstrapped from one.
-    version_type max_base_version = std::numeric_limits<version_type>::max();
+    version_type max_base_version = m_work.max_trimmed_version;
     VersionInfo version_info;
     m_work.trim_result = hist.trim_history(m_work.client_accesses, config.history_ttl, max_base_version, version_info,
                                            wlogger); // Throws
@@ -4077,6 +4276,8 @@ void ServerFile::finalize_work_stage_2()
     }
 
     bool resume_download_and_upload = m_work.produced_new_sync_version;
+    if (m_work.produced_new_sync_version)
+        update_state_realm(); // Throws
 
     const ServerHistory::TrimResult& trim_result = m_work.trim_result;
     if (trim_result.num_trimmed_entries > 0 || trim_result.num_expired_client_files > 0) {
@@ -4189,6 +4390,9 @@ ServerImpl::ServerImpl(const std::string& root_dir, util::Optional<sync::PKey> p
     , m_server_protocol{}       // Throws
     , m_compress_memory_arena{} // Throws
 {
+    // State Realms cannot be encrypted
+    if (!m_config.encryption_key)
+        m_state_realm_maker.emplace(logger_ptr); // Throws
     if (m_config.ssl) {
         m_ssl_context = std::make_unique<network::ssl::Context>();                // Throws
         m_ssl_context->use_certificate_chain_file(m_config.ssl_certificate_path); // Throws
@@ -4239,6 +4443,20 @@ void ServerImpl::start()
         else {
             logger.info("%1: No", lead_text); // Throws
         }
+    }
+    if (m_state_realm_maker) {
+        logger.info("State Realms: Yes, at most one per %1 ms", m_config.state_realm_interval.count()); // Throws
+    }
+    else {
+        logger.info("State Realms: No, as they cannot be encrypted"); // Throws
+    }
+    if (m_config.history_ttl.count() != 0) {
+        logger.info("History trimming: Yes, client files expire after %1 seconds, trimmed at most once per %2 "
+                    "seconds",
+                    m_config.history_ttl.count(), m_config.history_trim_interval.count()); // Throws
+    }
+    else {
+        logger.info("History trimming: No"); // Throws
     }
     logger.info("Log level: %1", logger.get_level_threshold()); // Throws
     {
@@ -4300,9 +4518,23 @@ void ServerImpl::run()
             worker_thread.start_with_signals_blocked(); // Throws
         }
 
+        std::optional<util::ThreadExecGuardWithParent<_impl::StateRealmMaker, ServerImpl>> state_realm_thread;
+        if (m_state_realm_maker) {
+            state_realm_thread.emplace(*m_state_realm_maker, *this); // Throws
+            std::string state_name;
+            if (util::Thread::get_name(state_name)) {
+                state_realm_thread->start_with_signals_blocked(state_name + "-state"); // Throws
+            }
+            else {
+                state_realm_thread->start_with_signals_blocked(); // Throws
+            }
+        }
+
         m_service.run(); // Throws
 
-        worker_thread.stop_and_rethrow(); // Throws
+        if (state_realm_thread)
+            state_realm_thread->stop_and_rethrow(); // Throws
+        worker_thread.stop_and_rethrow();           // Throws
     }
 
     logger.info("Realm sync server stopped");

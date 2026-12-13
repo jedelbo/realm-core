@@ -1013,6 +1013,15 @@ void Group::write(const std::string& path, const char* encryption_key, uint64_t 
 }
 
 
+void Group::write(std::ostream& out, uint64_t version_number, bool write_history) const
+{
+    REALM_ASSERT(version_number != 0);
+    DefaultTableWriter table_writer(write_history);
+    bool pad_for_encryption = false;
+    write(out, pad_for_encryption, version_number, table_writer); // Throws
+}
+
+
 BinaryData Group::write_to_mem() const
 {
     REALM_ASSERT(is_attached());

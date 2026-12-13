@@ -269,6 +269,18 @@ public:
     /// Get the current Realm version and server version.
     void get_status(sync::VersionInfo&) const;
 
+    /// Start a read transaction, and get the server version that it is at. The
+    /// history stays bound to the transaction, so the functions that read the
+    /// history without starting one, such as has_server_version(), can be used
+    /// while it lasts.
+    TransactionRef start_read(SaltedVersion& server_version) const;
+
+    /// Whether the history still holds the specified server version with that
+    /// salt: it is no earlier than the base version of the history, no later
+    /// than the current server version, and its salt matches. The history
+    /// must be up to date, as after start_read().
+    bool has_server_version(SaltedVersion) const noexcept;
+
     /// Validate the specified client file identifier, download progress, and
     /// server version as received in an IDENT message. If they are valid, fetch
     /// the upload progress representing the last integrated changeset from the

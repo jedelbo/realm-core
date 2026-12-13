@@ -371,6 +371,13 @@ public:
     void write(const std::string& path, const char* encryption_key = nullptr, uint64_t version = 0,
                bool write_history = true) const;
 
+    /// Write this database to the specified output stream, as a full fledged
+    /// Realm file like the overload above with a nonzero version does. The
+    /// file is written in streaming form, without encryption, and from start
+    /// to end without seeking back, so the stream may compress or send it as it
+    /// goes.
+    void write(std::ostream& out, uint64_t version, bool write_history) const;
+
     /// Write this database to a memory buffer.
     ///
     /// Ownership of the returned buffer is transferred to the

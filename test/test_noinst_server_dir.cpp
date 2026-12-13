@@ -30,6 +30,8 @@ TEST(ServerDir_InvalidVirtualPath)
         "/db.realm",
         "/abc/db.realm.lock",
         "/abc/db.realm.management",
+        "/abc/db.realm.state",
+        "/db.realm.state/abc",
         " ",
         "/ abc",
         "/abc/*",
