@@ -501,8 +501,9 @@ Since protocol version 15. A STATE_REQUEST message asks the server for a state
 Realm: a copy of the server-side Realm at some server version, which a new
 client can start from instead of downloading the history from the start. The
 server answers with one or more [STATE](#state) messages. A client sends it
-when its Realm is empty: it has never downloaded anything, and holds no local
-changes, not even schema changes, as the state Realm would replace them.
+when its Realm is empty: it has never downloaded anything, and its local
+changes, if any, only add tables and columns, as when an application opens a
+Realm with its schema.
 
 The client sends the STATE_REQUEST message after the [BIND](#bind) message,
 once it has a client file identifier (from an [IDENT](#ident-1) message of the
@@ -921,7 +922,10 @@ zlib.
 The client writes the blocks to a temporary file next to its Realm, encrypted
 if its Realm is. When it has all of them, it replaces the contents of its Realm
 with the state Realm, in one write transaction, and takes the download progress
-to be `<server version>`. Should it fail to do so, it goes on without, and
+to be `<server version>`. It keeps the tables and columns of its own that the
+state Realm does not have, and uploads the changesets that added them. If the
+application has written to the Realm in the meantime, or the two schemas do not
+agree, or anything else fails, the client goes on without the state Realm, and
 downloads the history from the start. If the client sees blocks of another
 state Realm than the one it has part of, starting at block 0, it drops the part
 it has.

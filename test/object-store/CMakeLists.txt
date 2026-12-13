@@ -59,6 +59,7 @@ if(REALM_ENABLE_SYNC)
         sync/session/progress_notifications.cpp
         sync/session/session.cpp
         sync/session/wait_for_completion.cpp
+        sync/state_realm.cpp
         sync/sync_manager.cpp
         util/sync/sync_test_utils.cpp
     )

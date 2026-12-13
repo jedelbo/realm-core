@@ -207,6 +207,12 @@ private:
     // the download progress is likely completely out of date.
     bool m_reliable_download_progress = false;
 
+    // Bytes of the Realm file received so far, and in all, while the session
+    // downloads a state Realm to start from, and zero otherwise. Added to the
+    // download progress.
+    std::uint_fast64_t m_state_downloaded = 0;
+    std::uint_fast64_t m_state_downloadable = 0;
+
     // Set to point to an activated session object during actualization of the
     // session wrapper. Set to null during finalization of the session
     // wrapper. Both modifications are guaranteed to be performed by the event
@@ -1013,6 +1019,16 @@ void SessionImpl::enable_progress_notifications()
     m_wrapper.m_reliable_download_progress = true;
 }
 
+void SessionImpl::on_state_download_progress(std::uint_fast64_t downloaded, std::uint_fast64_t downloadable)
+{
+    m_wrapper.m_state_downloaded = downloaded;
+    m_wrapper.m_state_downloadable = downloadable;
+    if (downloadable == 0)
+        return; // Done, and the progress of the history takes over
+    m_wrapper.m_reliable_download_progress = true;
+    m_wrapper.check_progress(); // Throws
+}
+
 util::Future<std::string> SessionImpl::send_test_command(std::string body)
 {
     if (m_state != State::Active) {
@@ -1591,6 +1607,12 @@ void SessionWrapper::report_progress(ReportedProgress& p, DownloadableProgress d
         // is only the remaining to download. This is confusing, so make them use
         // the same units.
         p.downloadable = downloadable.as_bytes() + p.downloaded;
+        if (m_state_downloadable > 0) {
+            // Downloading a state Realm, before the history
+            p.downloaded += m_state_downloaded;
+            p.downloadable += m_state_downloadable;
+            download_completed = false;
+        }
         if (!download_completed)
             p.download_estimate = calculate_progress(p.downloaded, p.downloadable, m_final_downloaded);
     }

@@ -204,6 +204,11 @@ SyncServer::SyncServer(const SyncServer::Config& config)
                    c.allow_unauthenticated = true;
                    c.listen_address = "127.0.0.1";
                    c.disable_sync_to_disk = true;
+                   c.state_realm_interval = config.state_realm_interval;
+                   c.state_realm_callback = config.state_realm_callback;
+                   c.history_ttl = config.history_ttl;
+                   c.history_trim_interval = config.history_trim_interval;
+                   c.history_clock = &m_history_clock;
                    c.ssl = config.ssl;
                    if (c.ssl) {
                        c.ssl_certificate_path = test_util::get_test_resource_path() + "test_util_network_ssl_ca.pem";

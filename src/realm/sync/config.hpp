@@ -136,7 +136,8 @@ enum class ClientResyncMode : unsigned char {
     X(ClientResetMergeComplete),                 \
     X(BootstrapBatchAboutToProcess),             \
     X(UploadMessageSent),                        \
-    X(StateBlockReceived)
+    X(StateBlockReceived),                       \
+    X(StateRealmApplied)
 // clang-format on
 
 enum class SyncClientHookEvent {

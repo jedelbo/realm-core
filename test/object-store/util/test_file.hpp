@@ -111,6 +111,13 @@ public:
         StartImmediately start_immediately = true;
         EnableSSL ssl = false;
         std::string local_dir;
+
+        // See realm::sync::Server::Config. The history is trimmed by a clock
+        // of its own, which advance_history_clock() moves.
+        std::chrono::milliseconds state_realm_interval = std::chrono::seconds(10);
+        std::function<realm::sync::Server::StateRealmCallback> state_realm_callback;
+        std::chrono::seconds history_ttl{0};
+        std::chrono::seconds history_trim_interval{1};
     };
 
     SyncServer(const Config& config);
@@ -136,9 +143,32 @@ public:
         m_now += std::chrono::duration_cast<time_point::duration>(duration).count();
     }
 
+    void advance_history_clock(std::chrono::seconds duration) noexcept
+    {
+        m_history_clock.advance(duration);
+    }
+
 private:
+    class HistoryClock : public realm::sync::Clock {
+    public:
+        void advance(std::chrono::seconds amount) noexcept
+        {
+            m_now += std::chrono::duration_cast<duration>(amount).count();
+        }
+        time_point now() const noexcept override
+        {
+            return time_point{duration{m_now}};
+        }
+
+    private:
+        // Zero would mean "expired" as a last-seen time
+        std::atomic<duration::rep> m_now{
+            std::chrono::duration_cast<duration>(std::chrono::seconds(1'000'000'000)).count()};
+    };
+
     std::string m_local_root_dir;
     std::shared_ptr<realm::util::Logger> m_logger;
+    HistoryClock m_history_clock;
     realm::sync::Server m_server;
     std::thread m_thread;
     std::string m_url;

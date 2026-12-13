@@ -1,5 +1,6 @@
 #include <realm/sync/noinst/client_impl_base.hpp>
 
+#include <realm/chunked_binary.hpp>
 #include <realm/impl/simulated_failure.hpp>
 #include <realm/sync/changeset_parser.hpp>
 #include <realm/sync/impl/clock.hpp>
@@ -1937,6 +1938,43 @@ void Session::send_bind_message()
 
 // Whether to download a state Realm before the IDENT message. Decided once for
 // the session, as soon as the connection allows it.
+namespace {
+
+// The changes that a client has made of its own, uncompressed, if they only
+// add tables and columns, as when an application opens a Realm with its
+// schema. A state Realm can be started from without losing those.
+std::optional<std::vector<_impl::client_reset::RecoveredChange>>
+get_schema_additions(const std::vector<ClientHistory::LocalChange>& local_changes)
+{
+    std::vector<_impl::client_reset::RecoveredChange> changes;
+    for (const ClientHistory::LocalChange& local_change : local_changes) {
+        util::AppendBuffer<char> buffer;
+        ChunkedBinaryInputStream in{local_change.changeset};
+        if (util::compression::decompress_nonportable(in, buffer)) // Throws
+            return std::nullopt;
+        Changeset changeset;
+        util::SimpleInputStream changeset_in{Span<const char>(buffer.data(), buffer.size())};
+        try {
+            parse_changeset(changeset_in, changeset); // Throws
+        }
+        catch (const BadChangesetError&) {
+            return std::nullopt; // Not for this to report
+        }
+        for (const sync::Instruction* instr : changeset) {
+            if (!instr)
+                continue;
+            sync::Instruction::Type type = instr->type();
+            if (type != sync::Instruction::Type::AddTable && type != sync::Instruction::Type::AddColumn)
+                return std::nullopt;
+        }
+        changes.push_back({std::move(buffer), local_change.version});
+    }
+    return changes;
+}
+
+} // unnamed namespace
+
+
 bool Session::should_bootstrap_from_state_realm()
 {
     if (m_state_bootstrap_done)
@@ -1952,13 +1990,12 @@ bool Session::should_bootstrap_from_state_realm()
             return false;
         if (m_progress.download.server_version != 0)
             return false; // Has synchronized before
-        // Not even schema changes, as the state Realm would replace them
+        // Changes to objects would be lost, but the schema can be replayed
         TransactionRef rt = get_db()->start_read(); // Throws
-        if (auto history = rt->get_history()) {
-            if (!history->no_pending_local_changes(rt->get_version())) // Throws
-                return false;
-        }
-        return true;
+        auto history = static_cast<ClientHistory*>(rt->get_history());
+        if (!history)
+            return true;
+        return get_schema_additions(history->get_local_changes(rt->get_version())).has_value(); // Throws
     }();
     if (!wanted)
         end_state_bootstrap();
@@ -2110,7 +2147,10 @@ Status Session::receive_state_block(const StateMessage& message)
         logger.error("Failed to download state Realm: %1", e.what()); // Throws
         end_state_bootstrap();
         ensure_enlisted_to_send(); // Throws
+        return Status::OK();
     }
+    on_state_download_progress(std::min(bootstrap->next_block_index * bootstrap->block_size, bootstrap->realm_size),
+                               bootstrap->realm_size); // Throws
     return Status::OK();
 }
 
@@ -2145,9 +2185,9 @@ void Session::write_state_block(StateBootstrap& bootstrap, std::uint_fast64_t of
 }
 
 
-// Replace the contents of the local Realm, which is still empty, by those of
-// the downloaded state Realm, and set the progress to its server version, all
-// in one write transaction.
+// Replace the contents of the local Realm, which is still empty but for its
+// schema, by those of the downloaded state Realm, and set the progress to its
+// server version, all in one write transaction.
 void Session::apply_state_bootstrap()
 {
     StateBootstrap& bootstrap = *m_state_bootstrap;
@@ -2169,23 +2209,27 @@ void Session::apply_state_bootstrap()
     history.ensure_updated(wt->get_version()); // Throws
 
     // The application may have written to the Realm while it downloaded
+    std::optional<std::vector<_impl::client_reset::RecoveredChange>> schema_additions;
     {
         version_type current_version;
         SaltedFileIdent client_file_ident;
         SyncProgress progress;
         history.get_status(current_version, client_file_ident, progress); // Throws
-        auto read_history = wt->get_history();
-        bool still_empty = (progress.download.server_version == 0 &&
-                            (!read_history || read_history->no_pending_local_changes(wt->get_version()))); // Throws
-        if (!still_empty) {
+        if (progress.download.server_version == 0)
+            schema_additions = get_schema_additions(history.get_local_changes(wt->get_version())); // Throws
+        if (!schema_additions) {
             logger.info("Not starting from state Realm, as the Realm has local changes now"); // Throws
             return;
         }
     }
 
-    _impl::client_reset::transfer_group(*rt, *wt, logger, false); // Throws
+    // Keep the tables and columns of the application that the state Realm
+    // does not have, and the changesets that added them, to be uploaded. For
+    // what the server has, they change nothing. If the two schemas do not
+    // agree, it fails.
+    _impl::client_reset::transfer_group(*rt, *wt, logger, true); // Throws
     history.set_history_adjustments(logger, wt->get_version(), m_client_file_ident, bootstrap.server_version,
-                                    {});                                                            // Throws
+                                    *schema_additions);                                             // Throws
     version_type new_version = wt->commit();                                                        // Throws
     logger.info("Started from state Realm at server version %1", bootstrap.server_version.version); // Throws
 
@@ -2195,6 +2239,7 @@ void Session::apply_state_bootstrap()
     history.get_status(current_version, client_file_ident, progress); // Throws
     REALM_ASSERT(progress.download.server_version == bootstrap.server_version.version);
     on_changesets_integrated(new_version, progress); // Throws
+    call_debug_hook(SyncClientHookEvent::StateRealmApplied);
 }
 
 
@@ -2219,6 +2264,7 @@ void Session::discard_state_bootstrap() noexcept
 {
     if (!m_state_bootstrap)
         return;
+    on_state_download_progress(0, 0);
     std::string path = std::move(m_state_bootstrap->path);
     m_state_bootstrap.reset();
     remove_state_realm_files(path);

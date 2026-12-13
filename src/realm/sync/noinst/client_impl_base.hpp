@@ -1163,6 +1163,9 @@ private:
 
     void init_progress_handler();
     void enable_progress_notifications();
+    // Progress of the download of a state Realm, in bytes of the Realm file;
+    // zero downloadable when it is over.
+    void on_state_download_progress(std::uint_fast64_t downloaded, std::uint_fast64_t downloadable);
 
     friend class Connection;
 };

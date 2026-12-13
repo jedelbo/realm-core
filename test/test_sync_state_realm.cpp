@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <future>
 
 #include <realm/db.hpp>
@@ -523,8 +524,8 @@ TEST(Sync_StateRealm_NoneWithEncryption)
 
 namespace {
 
-// Counts the STATE blocks that a client session receives, and can make it
-// reconnect after the first one.
+// Counts the STATE blocks that a client session receives, and the state Realms
+// it starts from, and can make it reconnect after the first block.
 class StateBlockCounter {
 public:
     bool reconnect_after_first = false;
@@ -534,6 +535,8 @@ public:
     std::function<SyncClientHookAction(const SyncClientHookData&)> hook()
     {
         return [this](const SyncClientHookData& data) {
+            if (data.event == SyncClientHookEvent::StateRealmApplied)
+                ++m_applied;
             if (data.event != SyncClientHookEvent::StateBlockReceived)
                 return SyncClientHookAction::NoAction;
             std::size_t n = ++m_count;
@@ -550,8 +553,15 @@ public:
         return m_count;
     }
 
+    // Times a downloaded state Realm was started from
+    std::size_t applied() const noexcept
+    {
+        return m_applied;
+    }
+
 private:
     std::atomic<std::size_t> m_count{0};
+    std::atomic<std::size_t> m_applied{0};
 };
 
 std::size_t count_objects(DBRef db, StringData table_name)
@@ -617,9 +627,38 @@ TEST(Sync_StateRealm_Bootstrap)
     StateBlockCounter counter;
     Session::Config config;
     config.on_sync_client_event_hook = counter.hook();
+    std::mutex progress_mutex;
+    std::vector<std::pair<std::uint_fast64_t, std::uint_fast64_t>> progress; // Downloaded, downloadable
+    std::vector<double> estimates;
+    config.progress_handler = [&](std::uint_fast64_t downloaded, std::uint_fast64_t downloadable, std::uint_fast64_t,
+                                  std::uint_fast64_t, std::uint_fast64_t, double download_estimate, double,
+                                  std::int64_t) {
+        std::lock_guard lock{progress_mutex};
+        progress.emplace_back(downloaded, downloadable);
+        estimates.push_back(download_estimate);
+    };
     Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
     session_2.wait_for_download_complete_or_client_stopped();
     CHECK_EQUAL(counter.count(), num_blocks);
+    CHECK_EQUAL(counter.applied(), 1);
+
+    // Progress is reported as the blocks come in, in bytes of the Realm file
+    {
+        std::lock_guard lock{progress_mutex};
+        std::size_t num_state_reports = 0;
+        double last_estimate = 0;
+        for (std::size_t i = 0; i < progress.size(); ++i) {
+            auto [downloaded, downloadable] = progress[i];
+            CHECK_LESS_EQUAL(downloaded, downloadable);
+            if (downloadable < 256 * 1024)
+                break; // The history after the state Realm
+            ++num_state_reports;
+            CHECK_GREATER_EQUAL(estimates[i], last_estimate);
+            last_estimate = estimates[i];
+        }
+        CHECK_EQUAL(num_state_reports, num_blocks);
+        CHECK_EQUAL(last_estimate, 1.0);
+    }
     session_1.wait_for_download_complete_or_client_stopped();
     CHECK(same_contents(test_context, db_1, db_2));
     CHECK_EQUAL(count_objects(db_2, "class_Person"), 10000);
@@ -660,6 +699,45 @@ TEST(Sync_StateRealm_BootstrapResume)
     session_2.wait_for_download_complete_or_client_stopped();
     // No block twice
     CHECK_EQUAL(counter.count(), num_blocks);
+    CHECK_EQUAL(counter.applied(), 1);
+    CHECK(same_contents(test_context, db_1, db_2));
+}
+
+
+// When the application writes to the Realm during the download, the state
+// Realm is not used, and the client downloads the history from the start.
+TEST(Sync_StateRealm_AppWritesDuringDownload)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    std::size_t num_blocks = make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+
+    StateBlockCounter counter;
+    counter.on_first_block = [&] {
+        WriteTransaction wt{db_2};
+        wt.get_group().add_table_with_primary_key("class_Bar", type_Int, "_id")->create_object_with_primary_key(1);
+        wt.commit();
+    };
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.count(), num_blocks);
+    CHECK_EQUAL(counter.applied(), 0);
+    CHECK_EQUAL(count_objects(db_2, "class_Person"), 10000);
+    CHECK_EQUAL(count_objects(db_2, "class_Bar"), 1);
+    CHECK_NOT(util::File::exists(std::string(db_2_path) + ".state"));
+
+    session_2.nonsync_transact_notify(db_2->get_version_of_latest_snapshot());
+    session_2.wait_for_upload_complete_or_client_stopped();
+    session_1.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(count_objects(db_1, "class_Bar"), 1);
     CHECK(same_contents(test_context, db_1, db_2));
 }
 
@@ -690,9 +768,65 @@ TEST(Sync_StateRealm_NoBootstrapWithLocalChanges)
     session_2.wait_for_upload_complete_or_client_stopped();
     session_2.wait_for_download_complete_or_client_stopped();
     CHECK_EQUAL(counter.count(), 0);
+    CHECK_EQUAL(counter.applied(), 0);
     CHECK_EQUAL(count_objects(db_2, "class_Person"), 10000);
     session_1.wait_for_download_complete_or_client_stopped();
     CHECK_EQUAL(count_objects(db_1, "class_Bar"), 1);
+}
+
+
+// A client whose only changes of its own are to the schema, as when an
+// application opens a Realm with its schema, starts from a state Realm, and
+// keeps the tables and columns that the state Realm does not have.
+TEST(Sync_StateRealm_BootstrapWithSchema)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    std::size_t num_blocks = make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+
+    // Some of what the state Realm has, and some more
+    {
+        WriteTransaction wt{db_2};
+        TableRef persons = wt.get_group().add_table_with_primary_key("class_Person", type_String, "name");
+        persons->add_column(type_Int, "age");
+        persons->add_column(type_String, "nickname", true);
+        wt.get_group().add_table_with_primary_key("class_Extra", type_Int, "_id");
+        wt.commit();
+    }
+    StateBlockCounter counter;
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.count(), num_blocks);
+    CHECK_EQUAL(counter.applied(), 1);
+    CHECK_EQUAL(count_objects(db_2, "class_Person"), 10000);
+    CHECK_EQUAL(count_objects(db_2, "class_Pet"), 10000);
+    {
+        ReadTransaction rt{db_2};
+        CHECK(rt.get_table("class_Person")->get_column_key("nickname"));
+        CHECK(rt.get_table("class_Person")->get_column_key("tags"));
+        CHECK(rt.get_table("class_Extra"));
+    }
+
+    // The additions are uploaded
+    {
+        WriteTransaction wt{db_2};
+        wt.get_table("class_Extra")->create_object_with_primary_key(1);
+        TableRef persons = wt.get_table("class_Person");
+        persons->get_object_with_primary_key("person 1").set("nickname", "one");
+        session_2.nonsync_transact_notify(wt.commit());
+    }
+    session_2.wait_for_upload_complete_or_client_stopped();
+    session_1.wait_for_download_complete_or_client_stopped();
+    CHECK(same_contents(test_context, db_1, db_2));
+    CHECK_EQUAL(count_objects(db_1, "class_Extra"), 1);
 }
 
 
@@ -717,6 +851,7 @@ TEST(Sync_StateRealm_NoBootstrapWithOldProtocol)
     Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
     session_2.wait_for_download_complete_or_client_stopped();
     CHECK_EQUAL(counter.count(), 0);
+    CHECK_EQUAL(counter.applied(), 0);
     CHECK(same_contents(test_context, db_1, db_2));
 }
 
@@ -744,6 +879,7 @@ TEST(Sync_StateRealm_BootstrapEncryptedClient)
         Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
         session_2.wait_for_download_complete_or_client_stopped();
         CHECK_EQUAL(counter.count(), num_blocks);
+        CHECK_EQUAL(counter.applied(), 1);
         CHECK(same_contents(test_context, db_1, db_2));
         CHECK_NOT(util::File::exists(std::string(db_2_path) + ".state"));
     }
@@ -805,6 +941,7 @@ TEST(Sync_StateRealm_EncryptedClientFooterAcrossBlocks)
         Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(session_config));
         session_2.wait_for_download_complete_or_client_stopped();
         CHECK_EQUAL(counter.count(), 3);
+        CHECK_EQUAL(counter.applied(), 1);
         CHECK(same_contents(test_context, db_1, db_2));
     }
     {
@@ -1031,6 +1168,7 @@ TEST(Sync_StateRealm_MissingIsMadeAgain)
     Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
     session_2.wait_for_download_complete_or_client_stopped();
     CHECK_EQUAL(counter.count(), num_blocks);
+    CHECK_EQUAL(counter.applied(), 1);
     CHECK(same_contents(test_context, db_1, db_2));
     std::vector<SaltedVersion> versions_2 = list_state_realms(realm_path);
     CHECK(versions_2.size() == 1 && versions_2.back().version == 1); // At the same version
@@ -1070,6 +1208,7 @@ TEST(Sync_StateRealm_UnreadableBlockStartsOver)
     session_2.wait_for_download_complete_or_client_stopped();
     CHECK(truncated);
     CHECK_EQUAL(counter.count(), 2 + num_blocks); // Blocks 0 and 1 twice
+    CHECK_EQUAL(counter.applied(), 1);
     CHECK(same_contents(test_context, db_1, db_2));
 }
 
@@ -1157,6 +1296,7 @@ TEST(Sync_StateRealm_NotOfferedBeforeExposed)
     // Now it is known
     fixture.inform_server_about_external_change("/test");
     session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.applied(), 1);
     session_1.wait_for_download_complete_or_client_stopped();
     CHECK(same_contents(test_context, db_1, db_2));
     CHECK_EQUAL(count_objects(db_2, "class_Person"), 10001);
