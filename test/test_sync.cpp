@@ -3443,6 +3443,7 @@ TEST(Sync_UploadDownloadProgress_4)
 
     ClientServerFixture::Config config;
     config.max_download_size = size_t(1e5);
+    config.disable_state_realm_bootstrap = true; // Download the changesets
     ClientServerFixture fixture(server_dir, test_context, std::move(config));
     fixture.start();
 
@@ -4603,6 +4604,7 @@ TEST(Sync_UploadLogCompactionEnabled)
 
     ClientServerFixture::Config config;
     config.disable_upload_compaction = false;
+    config.disable_state_realm_bootstrap = true; // Download the changesets
     ClientServerFixture fixture(server_dir, test_context, std::move(config));
     fixture.start();
 
@@ -4658,6 +4660,7 @@ TEST(Sync_UploadLogCompactionDisabled)
 
     ClientServerFixture::Config config;
     config.disable_upload_compaction = true;
+    config.disable_state_realm_bootstrap = true; // Download the changesets
     ClientServerFixture fixture{server_dir, test_context, std::move(config)};
     fixture.start();
 

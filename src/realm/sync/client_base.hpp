@@ -190,6 +190,16 @@ struct ClientConfig {
     /// For testing purposes only.
     bool disable_upload_activation_delay = false;
 
+    /// A session for a Realm that has never synchronized and has no local
+    /// changes starts by downloading a state Realm, the state of the server
+    /// side Realm at a recent version, if the server has one (see
+    /// `doc/protocol.md`), and synchronizes on from there. Set to true to
+    /// download the whole history instead, as before protocol version 15.
+    /// That fails once the server has trimmed its history.
+    ///
+    /// For testing purposes only.
+    bool disable_state_realm_bootstrap = false;
+
     /// The specified function will be called whenever a PONG message is
     /// received on any connection. The round-trip time in milliseconds will
     /// be pased to the function. The specified function will always be

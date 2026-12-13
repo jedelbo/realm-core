@@ -54,6 +54,8 @@ class Server {
 public:
     using SessionBootstrapCallback = void(std::string_view virt_path, file_ident_type client_file_ident);
     using StateRealmCallback = void(std::string_view virt_path, version_type server_version);
+    using StateBlockCallback = void(std::string_view virt_path, const std::string& state_realm_path,
+                                    std::uint_fast64_t block_index);
 
     // FIXME: The default values for `http_request_timeout`,
     // `http_response_timeout`, `connection_reaper_timeout`, and
@@ -199,10 +201,11 @@ public:
         /// is behind, and has not been seen for longer than `history_ttl`,
         /// stops holding the history back: its client file entry is expired,
         /// and it can only continue by a client reset. A client is seen while
-        /// it is connected, once it has identified itself. One that was seen
-        /// recently, but is behind, postpones the trimming until it catches
-        /// up. One that is not behind is not expired, however long ago it was
-        /// seen, until the history moves on past it.
+        /// it is connected, once it has identified itself (not while it only
+        /// downloads a state Realm). One that was seen recently, but is behind,
+        /// postpones the trimming until it catches up. One that is not behind
+        /// is not expired, however long ago it was seen, until the history
+        /// moves on past it.
         ///
         /// Each file is considered for trimming at most once per
         /// `history_trim_interval`, plus a random delay of up to half that
@@ -231,17 +234,26 @@ public:
         /// on, but no sooner than `state_realm_interval` after the previous
         /// one, nor sooner than 20 times the time it took to make it, so that
         /// making state Realms takes no more than a small part of the time. It
-        /// keeps the newest one, and the one before it, so that downloads of
-        /// that one can finish.
+        /// keeps the newest one, and the one before it, and also any that is
+        /// being downloaded, until the download is done. Only the newest one is
+        /// offered. One that cannot be read is made again.
         ///
         /// State Realms are not encrypted, so the server makes none when
         /// `encryption_key` is set.
         std::chrono::milliseconds state_realm_interval = std::chrono::seconds(10);
 
+        /// The size of the blocks that state Realms are sent in, before
+        /// compression. Zero means the default. For testing.
+        std::size_t state_realm_block_size = 0;
+
         /// Called by the network event loop thread when a Realm has a new
         /// state Realm, made by the server, or left by an earlier run of it.
         /// For testing.
         std::function<StateRealmCallback> state_realm_callback;
+
+        /// Called by the network event loop thread before it reads a block of
+        /// a state Realm to send it. For testing.
+        std::function<StateBlockCallback> state_block_callback;
 
         /// An optional custom clock for the "last seen" timestamps of clients
         /// and for history trimming. If no clock is specified, the server will

@@ -172,6 +172,15 @@ TransactionRef ServerHistory::start_read(SaltedVersion& server_version) const
 }
 
 
+auto ServerHistory::get_history_base_version() const -> version_type
+{
+    TransactionRef rt = m_db->start_read(); // Throws
+    const_cast<ServerHistory*>(this)->set_group(rt.get());
+    ensure_updated(rt->get_version()); // Throws
+    return m_history_base_version;
+}
+
+
 bool ServerHistory::has_server_version(SaltedVersion server_version) const noexcept
 {
     if (server_version.version < m_history_base_version || server_version.version > get_server_version())
@@ -1036,6 +1045,23 @@ bool ServerHistory::integrate_remote_changesets(file_ident_type remote_file_iden
     }
     version_type orig_client_version = version_type(m_acc->cf_client_versions.get(remote_file_index));
     version_type recip_hist_base_version = version_type(m_acc->cf_rh_base_versions.get(remote_file_index));
+
+    // A client file that has not uploaded anything yet, such as one that
+    // started from a state Realm, has an empty reciprocal history based at
+    // zero. Base it at the version that the client starts uploading from
+    // instead, so that it is not padded with empty entries from zero, nor
+    // based before the base of a trimmed history. No later changeset from the
+    // client can be based on an earlier version.
+    if (orig_client_version == 0 && m_acc->cf_recip_hist_refs.get(remote_file_index) == 0) {
+        version_type version = upload_progress.last_integrated_server_version;
+        if (num_changesets > 0)
+            version = std::min(version, changesets[0].last_integrated_local_version);
+        if (version > recip_hist_base_version) {
+            recip_hist_base_version = version;
+            m_acc->cf_rh_base_versions.set(remote_file_index, std::int_fast64_t(version)); // Throws
+        }
+    }
+
     ReciprocalHistory recip_hist(m_acc->cf_recip_hist_refs, remote_file_index,
                                  recip_hist_base_version); // Throws
 

@@ -543,6 +543,12 @@ public:
     const std::string path;
     const _impl::StateRealmInfo info;
 
+    // False for one made again at the same server version as one that could
+    // not be read. Their bytes may differ (as Realm versions without changes
+    // to sync may have come between), so a client that downloaded part of
+    // the old one must start over.
+    bool resumable = true;
+
     StateRealm(std::string path, const _impl::StateRealmInfo& info, util::Logger& logger)
         : path{std::move(path)}
         , info{info}
@@ -638,6 +644,22 @@ public:
     std::shared_ptr<const StateRealm> get_state_realm() const noexcept
     {
         return m_state_realm;
+    }
+
+    // A session failed to open or read the specified state Realm. If it is
+    // the newest one, it is dropped, and a new one is made.
+    void on_state_realm_unreadable(const StateRealm&);
+
+    // False until it is known whether there is a state Realm, that is, until
+    // the ones left by an earlier run of the server have been looked for.
+    // Always true if the server makes no state Realms.
+    bool state_realms_known() const noexcept;
+
+    // The base version of the history, which is nonzero once it has been
+    // trimmed.
+    version_type get_history_base_version() const noexcept
+    {
+        return m_history_base_version;
     }
 
     void register_client_access(file_ident_type client_file_ident);
@@ -818,15 +840,36 @@ private:
     // Makes sure that the history is trimmed, and the accesses recorded, also
     // when nobody uploads.
     std::optional<network::DeadlineTimer> m_history_trim_timer;
-    // The newest state Realm, and the one before it, which is kept so that
-    // downloads of it can finish. Null if there is none. Only accessed by the
-    // network event loop thread, as are the other members for state Realms.
+
+    // Only accessed by the network event loop thread
+    version_type m_history_base_version = 0;
+
+    // The newest state Realm, and the one before it, which is no longer
+    // offered. Null if there is none. Only accessed by the network event loop
+    // thread, as are the other members for state Realms. A session that
+    // downloads one holds on to it, so it is kept until the download is done.
     std::shared_ptr<StateRealm> m_state_realm;
     std::shared_ptr<StateRealm> m_previous_state_realm;
+
+    // A state Realm at a server version that the network event loop thread
+    // has not seen yet, as the StateRealmMaker reads the latest version that
+    // the worker thread has committed. It is adopted once the new version is
+    // exposed (see finalize_work_stage_2()), as a client that started from it
+    // would otherwise name a server version that is unknown here.
+    std::shared_ptr<StateRealm> m_pending_state_realm;
+
+    // The server version of the last state Realm that could not be read (see
+    // StateRealm::resumable).
+    std::optional<SaltedVersion> m_unreadable_state_realm_version;
 
     // True once the state Realms left by an earlier run of the server have
     // been looked for.
     bool m_state_realms_scanned = false;
+
+    // True if the last attempt to look for, or make a state Realm failed.
+    // Sessions that wait for one are then told that there is none, as long
+    // as the history has not been trimmed (see start_state_download()).
+    bool m_state_realm_failed = false;
 
     // True while the StateRealmMaker has a job for this file.
     bool m_state_realm_job_in_progress = false;
@@ -851,6 +894,9 @@ private:
 
     void update_state_realm();
     void on_state_realm_job_done(_impl::StateRealmMaker::Result);
+    void adopt_state_realm(std::shared_ptr<StateRealm>);
+    void adopt_pending_state_realm();
+    void notify_state_realm_waiters();
     version_type get_history_trim_limit() const noexcept;
 
     // NOTE: These functions are executed by the worker thread
@@ -1578,6 +1624,9 @@ public:
     void receive_bind_message(session_ident_type, std::string path, std::string signed_user_token,
                               bool need_client_file_ident, bool is_subserver);
 
+    void receive_state_request_message(session_ident_type, SaltedVersion resume_server_version,
+                                       std::uint_fast64_t resume_block_index, int min_file_format_version,
+                                       int max_file_format_version);
     void receive_ident_message(session_ident_type, file_ident_type client_file_ident,
                                salt_type client_file_ident_salt, version_type scan_server_version,
                                version_type scan_client_version, version_type latest_server_version,
@@ -2581,8 +2630,13 @@ public:
                     send_alloc_message(); // Throws
                     return;
                 }
-                // State is SendIdent
-                send_ident_message(); // Throws
+                if (m_send_ident_message) {
+                    // State is SendIdent
+                    send_ident_message(); // Throws
+                    return;
+                }
+                // State is SendState
+                send_state_message(); // Throws
                 return;
             }
             // State is SendError
@@ -2660,6 +2714,48 @@ public:
         // Protocol state is now AllocatingIdent
 
         return true;
+    }
+
+    bool state_request_received() const noexcept
+    {
+        return m_state_request_received;
+    }
+
+    bool receive_state_request_message(SaltedVersion resume_server_version, std::uint_fast64_t resume_block_index,
+                                       int min_file_format_version, int max_file_format_version, ProtocolError& error)
+    {
+        // Protocol state must be WaitForIdent
+        REALM_ASSERT(!need_client_file_ident());
+        REALM_ASSERT(!m_send_ident_message);
+        REALM_ASSERT(!ident_message_received());
+        REALM_ASSERT(!unbind_message_received());
+        REALM_ASSERT(!error_occurred());
+
+        logger.debug("Received: STATE_REQUEST(resume_server_version=%1, resume_server_version_salt=%2, "
+                     "resume_block_index=%3, min_file_format_version=%4, max_file_format_version=%5)",
+                     resume_server_version.version, resume_server_version.salt, resume_block_index,
+                     min_file_format_version, max_file_format_version); // Throws
+
+        if (REALM_UNLIKELY(m_state_request_received)) {
+            logger.error("Received second STATE_REQUEST message for session"); // Throws
+            error = ProtocolError::bad_message_order;
+            return false;
+        }
+        m_state_request_received = true;
+        m_state_download.emplace();
+        m_state_download->resume_server_version = resume_server_version;
+        m_state_download->resume_block_index = resume_block_index;
+        m_state_download->min_file_format_version = min_file_format_version;
+        m_state_download->max_file_format_version = std::max(min_file_format_version, max_file_format_version);
+        start_state_download(); // Throws
+        return true;
+    }
+
+    // Called by the ServerFile when its state Realms change, or become known.
+    void on_state_realm_update()
+    {
+        if (m_state_download && !m_state_download->chosen && !error_occurred() && !unbind_message_received())
+            start_state_download(); // Throws
     }
 
     bool receive_ident_message(file_ident_type client_file_ident, salt_type client_file_ident_salt,
@@ -2787,8 +2883,12 @@ public:
                                               client_file_ident); // Throws
         }
 
+        // A client may give up a download of a state Realm, and sync from
+        // where it is
+        m_state_download.reset();
+
         // Protocol  state is now WaitForUnbind
-        enlist_to_send();
+        ensure_enlisted_to_send();
         return true;
     }
 
@@ -3183,6 +3283,27 @@ private:
     bool m_unbind_message_received = false;
     bool m_error_message_sent = false;
 
+    // The download of a state Realm that was asked for by a STATE_REQUEST
+    // message. It goes from the STATE_REQUEST message until the last STATE
+    // message for it has been sent.
+    struct StateDownload {
+        SaltedVersion resume_server_version;
+        std::uint_fast64_t resume_block_index = 0;
+        int min_file_format_version = 0;
+        int max_file_format_version = 0;
+
+        // True once it is known what to send: a state Realm, or the news that
+        // there is none (if `state_realm` is null).
+        bool chosen = false;
+
+        std::shared_ptr<const StateRealm> state_realm;
+        std::optional<_impl::StateRealmFile> file;
+        std::uint_fast64_t next_block_index = 0;
+        std::vector<char> buffer;
+    };
+    std::optional<StateDownload> m_state_download;
+    bool m_state_request_received = false;
+
     /// m_one_download_message_sent denotes whether at least one DOWNLOAD message
     /// has been sent in the current session. The variable is used to ensure
     /// that a DOWNLOAD message is always sent in a session. The received
@@ -3364,6 +3485,121 @@ private:
         }
     }
 
+    // Choose what to send in response to the STATE_REQUEST message, if it can
+    // be known yet: the newest state Realm, or, if there is none, the news
+    // that there is none. That is only allowed while the history has not been
+    // trimmed, as the client then downloads everything from version zero.
+    // Otherwise, wait for one (see on_state_realm_update()).
+    void start_state_download()
+    {
+        REALM_ASSERT(m_state_download && !m_state_download->chosen);
+        StateDownload& download = *m_state_download;
+        ServerFile& file = *m_server_file;
+        if (!file.state_realms_known())
+            return; // Wait
+
+        std::shared_ptr<const StateRealm> state_realm = file.get_state_realm();
+        if (state_realm) {
+            int format = state_realm->info.realm_file_format;
+            if (format < download.min_file_format_version || format > download.max_file_format_version) {
+                logger.warn("State Realm at server version %1 has a file format (%2) that the client cannot read "
+                            "(%3 to %4)",
+                            state_realm->info.server_version.version, format, download.min_file_format_version,
+                            download.max_file_format_version); // Throws
+                state_realm.reset();
+            }
+        }
+        if (!state_realm && file.get_history_base_version() > 0) {
+            if (file.get_state_realm()) {
+                // The client cannot read it, and cannot do without it
+                initiate_deactivation(ProtocolError::unsupported_session_feature,
+                                      ProtocolErrorInfo::Action::NoAction); // Throws
+            }
+            return; // Wait for a state Realm
+        }
+
+        if (state_realm) {
+            try {
+                download.file.emplace(state_realm->path); // Throws
+            }
+            catch (const std::exception& e) {
+                logger.error("Failed to open state Realm '%1': %2", state_realm->path, e.what()); // Throws
+                download.file.reset();
+                // Choose again, now without it
+                file.on_state_realm_unreadable(*state_realm); // Throws
+                start_state_download();                       // Throws
+                return;
+            }
+            const _impl::StateRealmInfo& info = state_realm->info;
+            bool resume =
+                (state_realm->resumable && download.resume_server_version.version == info.server_version.version &&
+                 download.resume_server_version.salt == info.server_version.salt &&
+                 download.resume_block_index < info.num_blocks);
+            download.next_block_index = (resume ? download.resume_block_index : 0);
+            download.state_realm = std::move(state_realm);
+        }
+        download.chosen = true;
+        if (!is_enlisted_to_send())
+            enlist_to_send();
+    }
+
+    // Send the next block of the state Realm, or the news that there is none.
+    void send_state_message()
+    {
+        // Protocol state must be SendState
+        REALM_ASSERT(!m_send_ident_message);
+        REALM_ASSERT(!ident_message_received());
+        REALM_ASSERT(!unbind_message_received());
+        REALM_ASSERT(!error_occurred());
+        if (!m_state_download || !m_state_download->chosen)
+            return; // Nothing to send yet
+
+        StateDownload& download = *m_state_download;
+        ServerProtocol& protocol = get_server_protocol();
+        OutputBuffer& out = m_connection.get_output_buffer();
+        if (!download.state_realm) {
+            logger.debug("Sending: STATE(server_version=0), as there is no state Realm"); // Throws
+            protocol.make_state_message(out, m_session_ident, SaltedVersion{0, 0}, 0, 0, 0, 0, 0, nullptr,
+                                        0);              // Throws
+            m_connection.initiate_write_output_buffer(); // Throws
+            m_state_download.reset();
+            return;
+        }
+
+        const _impl::StateRealmInfo& info = download.state_realm->info;
+        std::uint_fast64_t block_index = download.next_block_index;
+        REALM_ASSERT(block_index < info.num_blocks);
+        if (const auto& callback = m_connection.get_server().get_config().state_block_callback)
+            callback(m_server_file->get_virt_path(), download.state_realm->path, block_index); // Throws
+        try {
+            download.file->read_compressed_block(std::size_t(block_index), download.buffer); // Throws
+        }
+        catch (const std::exception& e) {
+            logger.error("Failed to read state Realm '%1': %2", download.state_realm->path, e.what()); // Throws
+            // The client tries again later, with a new one
+            m_server_file->on_state_realm_unreadable(*download.state_realm); // Throws
+            initiate_deactivation(ProtocolError::other_session_error,
+                                  ProtocolErrorInfo::Action::Transient); // Throws
+            return;
+        }
+        logger.debug("Sending: STATE(server_version=%1, server_version_salt=%2, block_index=%3, num_blocks=%4, "
+                     "block_size=%5, realm_size=%6, file_format_version=%7, body_size=%8)",
+                     info.server_version.version, info.server_version.salt, block_index, info.num_blocks,
+                     info.block_size, info.realm_size, info.realm_file_format, download.buffer.size()); // Throws
+        protocol.make_state_message(out, m_session_ident, info.server_version, block_index, info.num_blocks,
+                                    info.block_size, info.realm_size, info.realm_file_format, download.buffer.data(),
+                                    download.buffer.size()); // Throws
+        m_connection.initiate_write_output_buffer();         // Throws
+
+        ++download.next_block_index;
+        if (download.next_block_index < info.num_blocks) {
+            enlist_to_send(); // Throws
+            return;
+        }
+        // All sent. The client goes on with an IDENT message.
+        m_state_download.reset();
+    }
+
     void send_ident_message()
     {
         // Protocol state must be SendIdent
@@ -3464,8 +3700,10 @@ private:
         ProtocolError error_code = m_error_code;
         const char* message = get_protocol_error_message(int(error_code));
         std::size_t message_size = std::strlen(message);
-        bool try_again = determine_try_again(error_code);
         ProtocolErrorInfo::Action action = m_error_action;
+        // A transient error is one that the client recovers from by trying
+        // again
+        bool try_again = (determine_try_again(error_code) || action == ProtocolErrorInfo::Action::Transient);
 
         ServerProtocol& protocol = get_server_protocol();
         OutputBuffer& out = m_connection.get_output_buffer();
@@ -3512,6 +3750,7 @@ private:
         }
         if (m_file_ident_request != 0)
             file.cancel_file_ident_request(m_file_ident_request);
+        m_state_download.reset();
         m_server_file.reset();
     }
 
@@ -3590,8 +3829,15 @@ ServerFile::~ServerFile() noexcept
 
 void ServerFile::initialize()
 {
-    const ServerHistory& history = access().history; // Throws
-    history.get_status(m_version_info);              // Throws
+    const ServerHistory& history = access().history;             // Throws
+    history.get_status(m_version_info);                          // Throws
+    m_history_base_version = history.get_history_base_version(); // Throws
+}
+
+
+bool ServerFile::state_realms_known() const noexcept
+{
+    return m_state_realms_scanned || m_state_realm_failed || !m_server.get_state_realm_maker();
 }
 
 
@@ -3679,6 +3925,8 @@ void ServerFile::update_state_realm()
     if (!maker || m_state_realm_job_in_progress)
         return;
 
+    if (m_pending_state_realm)
+        return; // Up to date, once it is adopted
     if (m_state_realms_scanned) {
         version_type latest_version = (m_state_realm ? m_state_realm->info.server_version.version : 0);
         if (get_sync_version() == latest_version)
@@ -3731,6 +3979,7 @@ void ServerFile::on_state_realm_job_done(_impl::StateRealmMaker::Result result)
     // A job that failed may still have found one left by an earlier run
     if (result.scanned)
         m_state_realms_scanned = true;
+    m_state_realm_failed = bool(result.error);
     if (result.error) {
         try {
             std::rethrow_exception(result.error);
@@ -3746,19 +3995,14 @@ void ServerFile::on_state_realm_job_done(_impl::StateRealmMaker::Result result)
         std::string path = util::File::resolve(_impl::get_state_realm_file_name(result.latest->server_version),
                                                _impl::get_state_realm_dir(get_real_path()));      // Throws
         auto state_realm = std::make_shared<StateRealm>(std::move(path), *result.latest, logger); // Throws
-        REALM_ASSERT(!m_state_realm ||
-                     m_state_realm->info.server_version.version < state_realm->info.server_version.version);
-        // The one before the previous one is no longer kept
-        if (m_state_realm) {
-            if (m_previous_state_realm)
-                m_previous_state_realm->set_obsolete();
-            m_previous_state_realm = std::move(m_state_realm);
+        if (state_realm->info.server_version.version > get_sync_version()) {
+            logger.debug("State Realm at server version %1, which is not exposed yet",
+                         state_realm->info.server_version.version); // Throws
+            m_pending_state_realm = std::move(state_realm);
         }
-        m_state_realm = std::move(state_realm);
-        version_type version = m_state_realm->info.server_version.version;
-        logger.debug("State Realm at server version %1", version); // Throws
-        if (const auto& callback = m_server.get_config().state_realm_callback)
-            callback(get_virt_path(), version); // Throws
+        else {
+            adopt_state_realm(std::move(state_realm)); // Throws
+        }
     }
     if (result.made) {
         // Making state Realms should take no more than a small part of the
@@ -3768,6 +4012,73 @@ void ServerFile::on_state_realm_job_done(_impl::StateRealmMaker::Result result)
             steady_clock_now() + std::max<SteadyClock::duration>(interval, max_share * result.duration);
     }
 
+    notify_state_realm_waiters(); // Throws
+    update_state_realm();         // Throws
+}
+
+
+void ServerFile::adopt_state_realm(std::shared_ptr<StateRealm> state_realm)
+{
+    REALM_ASSERT(state_realm->info.server_version.version <= get_sync_version());
+    REALM_ASSERT(!m_state_realm ||
+                 m_state_realm->info.server_version.version < state_realm->info.server_version.version);
+    if (m_unreadable_state_realm_version) {
+        const SaltedVersion& unreadable = *m_unreadable_state_realm_version;
+        if (unreadable.version == state_realm->info.server_version.version &&
+            unreadable.salt == state_realm->info.server_version.salt) {
+            state_realm->resumable = false;
+        }
+    }
+    // The one before the previous one is no longer kept
+    if (m_state_realm) {
+        if (m_previous_state_realm)
+            m_previous_state_realm->set_obsolete();
+        m_previous_state_realm = std::move(m_state_realm);
+    }
+    m_state_realm = std::move(state_realm);
+    version_type version = m_state_realm->info.server_version.version;
+    logger.debug("State Realm at server version %1", version); // Throws
+    if (const auto& callback = m_server.get_config().state_realm_callback)
+        callback(get_virt_path(), version); // Throws
+}
+
+
+// Once the network event loop thread has seen its server version
+void ServerFile::adopt_pending_state_realm()
+{
+    if (!m_pending_state_realm || m_pending_state_realm->info.server_version.version > get_sync_version())
+        return;
+    adopt_state_realm(std::move(m_pending_state_realm)); // Throws
+    m_pending_state_realm.reset();
+    notify_state_realm_waiters(); // Throws
+    update_state_realm();         // Throws
+}
+
+
+// Sessions download state Realms before they are identified
+void ServerFile::notify_state_realm_waiters()
+{
+    std::vector<Session*> sessions(m_unidentified_sessions.begin(), m_unidentified_sessions.end()); // Throws
+    for (Session* sess : sessions) {
+        if (m_unidentified_sessions.count(sess) != 0)
+            sess->on_state_realm_update(); // Throws
+    }
+}
+
+
+// The file is gone or damaged, so a new one is made at once. The old one is not
+// removed, as the new one may take its place, at the same server version, but
+// it is not resumed (see StateRealm::resumable). Sessions that wait meanwhile
+// are served when it is there.
+void ServerFile::on_state_realm_unreadable(const StateRealm& state_realm)
+{
+    if (m_state_realm.get() != &state_realm)
+        return; // Already dropped
+    logger.warn("State Realm at server version %1 cannot be read, so a new one is made",
+                state_realm.info.server_version.version); // Throws
+    m_unreadable_state_realm_version = state_realm.info.server_version;
+    m_state_realm.reset();
+    m_next_state_realm = {};
     update_state_realm(); // Throws
 }
 
@@ -4095,6 +4406,8 @@ void ServerFile::recognize_external_change()
     REALM_ASSERT(m_version_info.sync_version.version >= prev_version_info.sync_version.version);
     if (m_version_info.sync_version.version > prev_version_info.sync_version.version) {
         REALM_ASSERT(m_version_info.realm_version > prev_version_info.realm_version);
+        adopt_pending_state_realm(); // Throws
+        update_state_realm();        // Throws
         resume_download();
     }
 }
@@ -4274,6 +4587,7 @@ void ServerFile::finalize_work_stage_2()
         REALM_ASSERT(m_work.version_info.sync_version.version >= m_version_info.sync_version.version);
         m_version_info = m_work.version_info;
     }
+    adopt_pending_state_realm(); // Throws
 
     bool resume_download_and_upload = m_work.produced_new_sync_version;
     if (m_work.produced_new_sync_version)
@@ -4288,6 +4602,7 @@ void ServerFile::finalize_work_stage_2()
     if (trim_result.num_trimmed_entries > 0) {
         // The cached DOWNLOAD body for new clients may contain removed entries
         m_download_cache.body = {};
+        m_history_base_version = trim_result.base_version;
     }
 
     // Deliver allocated file identifiers to requesters
@@ -4391,8 +4706,12 @@ ServerImpl::ServerImpl(const std::string& root_dir, util::Optional<sync::PKey> p
     , m_compress_memory_arena{} // Throws
 {
     // State Realms cannot be encrypted
-    if (!m_config.encryption_key)
-        m_state_realm_maker.emplace(logger_ptr); // Throws
+    if (!m_config.encryption_key) {
+        std::size_t block_size = m_config.state_realm_block_size;
+        if (block_size == 0)
+            block_size = _impl::state_realm_default_block_size;
+        m_state_realm_maker.emplace(logger_ptr, block_size); // Throws
+    }
     if (m_config.ssl) {
         m_ssl_context = std::make_unique<network::ssl::Context>();                // Throws
         m_ssl_context->use_certificate_chain_file(m_config.ssl_certificate_path); // Throws
@@ -4972,6 +5291,56 @@ void SyncConnection::receive_bind_message(session_ident_type session_ident, std:
                                   error); // Throws
     if (REALM_UNLIKELY(!success))         // Throws
         protocol_error(error, &sess);     // Throws
+}
+
+
+void SyncConnection::receive_state_request_message(session_ident_type session_ident,
+                                                   SaltedVersion resume_server_version,
+                                                   std::uint_fast64_t resume_block_index, int min_file_format_version,
+                                                   int max_file_format_version)
+{
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
+    if (REALM_UNLIKELY(m_client_protocol_version < get_state_realm_protocol_version())) {
+        logger.error("STATE_REQUEST message is not allowed in protocol version %1",
+                     m_client_protocol_version);        // Throws
+        protocol_error(ProtocolError::unknown_message); // Throws
+        return;
+    }
+    auto i = m_sessions.find(session_ident);
+    if (REALM_UNLIKELY(i == m_sessions.end())) {
+        bad_session_ident("STATE_REQUEST", session_ident); // Throws
+        return;
+    }
+    Session& sess = *i->second;
+    if (REALM_UNLIKELY(sess.unbind_message_received())) {
+        message_after_unbind("STATE_REQUEST", session_ident); // Throws
+        return;
+    }
+    if (REALM_UNLIKELY(sess.error_occurred())) {
+        // Protocol state is SendError or WaitForUnbindErr. In these states, all
+        // messages, other than UNBIND, must be ignored.
+        return;
+    }
+    // The client must have its client file identifier, and must not have
+    // sent the IDENT message yet.
+    if (REALM_UNLIKELY(sess.must_send_ident_message() || sess.need_client_file_ident())) {
+        logger.error("Received STATE_REQUEST message before IDENT message was sent"); // Throws
+        protocol_error(ProtocolError::bad_message_order);                             // Throws
+        return;
+    }
+    if (REALM_UNLIKELY(sess.ident_message_received())) {
+        logger.error("Received STATE_REQUEST message after IDENT message"); // Throws
+        protocol_error(ProtocolError::bad_message_order);                   // Throws
+        return;
+    }
+
+    ProtocolError error = {};
+    bool success = sess.receive_state_request_message(resume_server_version, resume_block_index,
+                                                      min_file_format_version, max_file_format_version,
+                                                      error); // Throws
+    if (REALM_UNLIKELY(!success))
+        protocol_error(error, &sess); // Throws
 }
 
 

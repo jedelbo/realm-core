@@ -185,6 +185,13 @@ public:
     void make_pbs_ident_message(OutputBuffer&, session_ident_type session_ident, SaltedFileIdent client_file_ident,
                                 const SyncProgress& progress);
 
+    // `resume_server_version` and `resume_block_index` name the state Realm,
+    // and the block of it, to resume an interrupted download from, or are
+    // zero.
+    void make_state_request_message(OutputBuffer&, session_ident_type session_ident,
+                                    SaltedVersion resume_server_version, std::uint_fast64_t resume_block_index,
+                                    int min_file_format_version, int max_file_format_version);
+
     void make_flx_ident_message(OutputBuffer&, session_ident_type session_ident, SaltedFileIdent client_file_ident,
                                 const SyncProgress& progress, int64_t query_version, std::string_view query_body);
 
@@ -250,6 +257,20 @@ public:
         try {
             if (message_type == "download") {
                 parse_download_message(connection, msg);
+            }
+            else if (message_type == "state") { // introduced in protocol version 15
+                auto session_ident = msg.read_next<session_ident_type>();
+                StateMessage message;
+                message.server_version.version = msg.read_next<version_type>();
+                message.server_version.salt = msg.read_next<salt_type>();
+                message.block_index = msg.read_next<std::uint_fast64_t>();
+                message.num_blocks = msg.read_next<std::uint_fast64_t>();
+                message.block_size = msg.read_next<std::uint_fast64_t>();
+                message.realm_size = msg.read_next<std::uint_fast64_t>();
+                message.file_format_version = msg.read_next<int>();
+                auto body_size = msg.read_next<std::size_t>('\n');
+                message.compressed_block = msg.read_sized_data<std::string_view>(body_size);
+                connection.receive_state_message(session_ident, message); // Throws
             }
             else if (message_type == "pong") {
                 auto timestamp = msg.read_next<milliseconds_type>('\n');
@@ -392,6 +413,18 @@ public:
             return report_error("wire protocol message had leftover data after being parsed");
         }
     }
+
+    // A block of a state Realm (see _impl::StateRealmFile), or, if
+    // `server_version.version` is zero, the news that there is none.
+    struct StateMessage {
+        SaltedVersion server_version;
+        std::uint_fast64_t block_index = 0;
+        std::uint_fast64_t num_blocks = 0;
+        std::uint_fast64_t block_size = 0;
+        std::uint_fast64_t realm_size = 0;
+        int file_format_version = 0;
+        std::string_view compressed_block;
+    };
 
     struct DownloadMessage {
         SyncProgress progress;
@@ -647,6 +680,13 @@ public:
 
     void make_alloc_message(OutputBuffer&, session_ident_type session_ident, file_ident_type file_ident);
 
+    // A block of the state Realm at `server_version`, or, if that is zero,
+    // the news that there is none (and then the other values are zero too).
+    void make_state_message(OutputBuffer&, session_ident_type session_ident, SaltedVersion server_version,
+                            std::uint_fast64_t block_index, std::uint_fast64_t num_blocks,
+                            std::uint_fast64_t block_size, std::uint_fast64_t realm_size, int file_format_version,
+                            const char* compressed_block, std::size_t compressed_block_size);
+
     void make_unbound_message(OutputBuffer&, session_ident_type session_ident);
 
 
@@ -875,6 +915,19 @@ public:
                 auto session_ident = msg.read_next<session_ident_type>('\n');
 
                 connection.receive_unbind_message(session_ident); // Throws
+            }
+            else if (message_type == "state_request") { // introduced in protocol version 15
+                auto session_ident = msg.read_next<session_ident_type>();
+                SaltedVersion resume_server_version;
+                resume_server_version.version = msg.read_next<version_type>();
+                resume_server_version.salt = msg.read_next<salt_type>();
+                auto resume_block_index = msg.read_next<std::uint_fast64_t>();
+                auto min_file_format_version = msg.read_next<int>();
+                auto max_file_format_version = msg.read_next<int>('\n');
+
+                connection.receive_state_request_message(session_ident, resume_server_version, resume_block_index,
+                                                         min_file_format_version,
+                                                         max_file_format_version); // Throws
             }
             else if (message_type == "json_error") {
                 auto error_code = msg.read_next<int>();

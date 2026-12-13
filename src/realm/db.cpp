@@ -1728,6 +1728,19 @@ bool DB::compact(bool bump_version_number, std::optional<const char*> output_enc
     return true;
 }
 
+std::optional<std::array<char, 64>> DB::get_encryption_key() const
+{
+#if REALM_ENABLE_ENCRYPTION
+    if (auto encryption = const_cast<SlabAlloc&>(m_alloc).get_file().get_encryption()) {
+        std::array<char, 64> key;
+        std::memcpy(key.data(), encryption->get_key(), key.size());
+        return key;
+    }
+#endif
+    return std::nullopt;
+}
+
+
 void DB::write_copy(std::string_view path, const char* output_encryption_key)
 {
     auto tr = start_read();

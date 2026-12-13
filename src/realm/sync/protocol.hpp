@@ -63,6 +63,10 @@ namespace sync {
 //   14 Support for server initiated bootstraps, including bootstraps for role/
 //      permissions changes instead of performing a client reset when changed.
 //
+//   15 STATE_REQUEST and STATE messages: a client with an empty Realm can
+//      download the state of the server-side Realm at a recent server version,
+//      and sync on from there (PBS only).
+//
 //  XX Changes:
 //     - TBD
 //
@@ -70,7 +74,13 @@ constexpr int get_current_protocol_version() noexcept
 {
     // Also update the "flx: verify websocket protocol number and prefixes" test
     // in flx_sync.cpp when updating this value
-    return 14;
+    return 15;
+}
+
+// The first protocol version with STATE_REQUEST and STATE messages
+constexpr int get_state_realm_protocol_version() noexcept
+{
+    return 15;
 }
 
 constexpr std::string_view get_pbs_websocket_protocol_prefix() noexcept

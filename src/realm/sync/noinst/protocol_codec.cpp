@@ -52,6 +52,17 @@ void ClientProtocol::make_pbs_ident_message(OutputBuffer& out, session_ident_typ
     REALM_ASSERT(!out.fail());
 }
 
+void ClientProtocol::make_state_request_message(OutputBuffer& out, session_ident_type session_ident,
+                                                SaltedVersion resume_server_version,
+                                                std::uint_fast64_t resume_block_index, int min_file_format_version,
+                                                int max_file_format_version)
+{
+    out << "state_request " << session_ident << " " << resume_server_version.version << " "
+        << resume_server_version.salt << " " << resume_block_index << " " << min_file_format_version << " "
+        << max_file_format_version << "\n"; // Throws
+    REALM_ASSERT(!out.fail());
+}
+
 void ClientProtocol::make_flx_ident_message(OutputBuffer& out, session_ident_type session_ident,
                                             SaltedFileIdent client_file_ident, const SyncProgress& progress,
                                             int64_t query_version, std::string_view query_body)
@@ -194,6 +205,18 @@ void ServerProtocol::make_alloc_message(OutputBuffer& out, session_ident_type se
                                         file_ident_type file_ident)
 {
     out << "alloc " << session_ident << " " << file_ident << "\n"; // Throws
+}
+
+void ServerProtocol::make_state_message(OutputBuffer& out, session_ident_type session_ident,
+                                        SaltedVersion server_version, std::uint_fast64_t block_index,
+                                        std::uint_fast64_t num_blocks, std::uint_fast64_t block_size,
+                                        std::uint_fast64_t realm_size, int file_format_version,
+                                        const char* compressed_block, std::size_t compressed_block_size)
+{
+    out << "state " << session_ident << " " << server_version.version << " " << server_version.salt << " "
+        << block_index << " " << num_blocks << " " << block_size << " " << realm_size << " " << file_format_version
+        << " " << compressed_block_size << "\n";        // Throws
+    out.write(compressed_block, compressed_block_size); // Throws
 }
 
 

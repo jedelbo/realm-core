@@ -315,13 +315,12 @@ TEST(Sync_HistoryTrimming_ConnectedClientIsNotExpired)
     session_1.wait_for_upload_complete_or_client_stopped();
     session_1.wait_for_download_complete_or_client_stopped();
     file_ident_type client_1_file_ident = get_client_file_ident(db_1).ident;
-    Session session_2 = fixture.make_bound_session(db_2);
-    session_2.wait_for_download_complete_or_client_stopped();
 
     // Client 2 pushes changesets long after client 1 was last active, and
     // the history is trimmed past where client 1 was.
     clock.add_time(100s);
     {
+        Session session_2 = fixture.make_bound_session(db_2);
         write_object(db_2, session_2, 1);
         session_2.wait_for_upload_complete_or_client_stopped();
         session_2.wait_for_download_complete_or_client_stopped();
@@ -381,10 +380,6 @@ TEST(Sync_HistoryTrimming_IdleClientIsSeenWithoutUploads)
         session_1.wait_for_upload_complete_or_client_stopped();
         session_1.wait_for_download_complete_or_client_stopped();
         client_1_file_ident = get_client_file_ident(db_1).ident;
-        {
-            Session session_2 = fixture.make_bound_session(db_2);
-            session_2.wait_for_download_complete_or_client_stopped();
-        }
 
         // Client 1 stays connected, while time passes
         for (int i = 0; i < 3; ++i) {
@@ -568,8 +563,30 @@ TEST(Sync_HistoryTrimming_ReadOnlyClient)
 }
 
 
-// A new client starts downloading from version zero, which a trimmed history no
-// longer has.
+namespace {
+
+// Trim away the start of the history of "/test", by way of a client that
+// writes two objects.
+void make_trimmed_history(unit_test::TestContext& test_context, ClientServerFixture& fixture, DBRef db,
+                          FakeClock& clock, StateRealmWatcher& watcher)
+{
+    Session session = fixture.make_bound_session(db);
+    for (int i = 0; i < 2; ++i) {
+        if (i > 0)
+            CHECK(watcher.wait_for("/test", 1));
+        clock.add_time(2s);
+        write_object(db, session, i);
+        session.wait_for_upload_complete_or_client_stopped();
+        session.wait_for_download_complete_or_client_stopped();
+    }
+    CHECK_GREATER(get_server_history(fixture).history_base_version, 0);
+}
+
+} // unnamed namespace
+
+
+// A new client starts from a state Realm when the history no longer goes back
+// to version zero, and then syncs as usual.
 TEST(Sync_HistoryTrimming_NewClientAfterTrimming)
 {
     TEST_DIR(dir);
@@ -579,24 +596,43 @@ TEST(Sync_HistoryTrimming_NewClientAfterTrimming)
     StateRealmWatcher watcher;
     ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
     fixture.start();
+    make_trimmed_history(test_context, fixture, db_1, clock, watcher);
 
     {
-        Session session_1 = fixture.make_bound_session(db_1);
-        for (int i = 0; i < 2; ++i) {
-            if (i > 0)
-                CHECK(watcher.wait_for("/test", 1));
-            clock.add_time(2s);
-            write_object(db_1, session_1, i);
-            session_1.wait_for_upload_complete_or_client_stopped();
-            session_1.wait_for_download_complete_or_client_stopped();
-        }
+        Session session_2 = fixture.make_bound_session(db_2);
+        session_2.wait_for_download_complete_or_client_stopped();
+        CHECK_EQUAL(count_objects(db_2), 2);
+        CHECK_NOT_EQUAL(get_client_file_ident(db_2).ident, 0);
+        CHECK_GREATER(get_download_progress(db_2), 0);
+        write_object(db_2, session_2, 2);
+        session_2.wait_for_upload_complete_or_client_stopped();
     }
-    CHECK_GREATER(get_server_history(fixture).history_base_version, 0);
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    session_1.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(count_objects(db_1), 3);
+}
+
+
+// Without a state Realm to start from, a new client downloads from version
+// zero, which a trimmed history no longer has.
+TEST(Sync_HistoryTrimming_NewClientAfterTrimmingWithoutStateRealm)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    StateRealmWatcher watcher;
+    ClientServerFixture::Config config = make_fixture_config(clock, watcher);
+    config.disable_state_realm_bootstrap = true;
+    ClientServerFixture fixture{dir, test_context, std::move(config)};
+    fixture.start();
+    make_trimmed_history(test_context, fixture, db_1, clock, watcher);
 
     ExpiryExpectation expiry;
-    Session::Config config;
-    config.connection_state_change_listener = expiry.listener();
-    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    Session::Config session_config;
+    session_config.connection_state_change_listener = expiry.listener();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(session_config));
     expiry.check(test_context);
 }
 

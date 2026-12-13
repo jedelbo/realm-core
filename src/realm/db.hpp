@@ -332,6 +332,9 @@ public:
 
     void write_copy(std::string_view path, const char* output_encryption_key) REQUIRES(!m_mutex);
 
+    /// The 64 byte key that the file is encrypted with, if it is encrypted.
+    std::optional<std::array<char, 64>> get_encryption_key() const;
+
 #ifdef REALM_DEBUG
     void test_ringbuf();
 #endif

@@ -476,6 +476,8 @@ public:
         // See Server::Config
         std::chrono::milliseconds server_state_realm_interval = std::chrono::seconds(10);
         std::function<Server::StateRealmCallback> server_state_realm_callback;
+        std::size_t server_state_realm_block_size = 0;
+        std::function<Server::StateBlockCallback> server_state_block_callback;
 
         size_t max_download_size = 0x1000000; // 16 MB as in Server::Config
 
@@ -486,6 +488,9 @@ public:
 #endif
 
         bool disable_upload_activation_delay = false;
+
+        // See Client::Config
+        bool disable_state_realm_bootstrap = false;
 
         ClusterTopology cluster_topology = ClusterTopology::separate_nodes;
 
@@ -572,6 +577,8 @@ public:
             config_2.history_clock = config.history_clock;
             config_2.state_realm_interval = config.server_state_realm_interval;
             config_2.state_realm_callback = config.server_state_realm_callback;
+            config_2.state_realm_block_size = config.server_state_realm_block_size;
+            config_2.state_block_callback = config.server_state_block_callback;
             config_2.tcp_no_delay = true;
             config_2.authorization_header_name = config.authorization_header_name;
             config_2.encryption_key = config.server_encryption_key;
@@ -597,6 +604,7 @@ public:
             config_2.pong_keepalive_timeout = config.client_pong_timeout;
             config_2.one_connection_per_session = config.one_connection_per_session;
             config_2.disable_upload_activation_delay = config.disable_upload_activation_delay;
+            config_2.disable_state_realm_bootstrap = config.disable_state_realm_bootstrap;
             m_clients[i] = std::make_unique<Client>(std::move(config_2));
         }
 

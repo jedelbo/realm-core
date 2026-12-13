@@ -281,6 +281,10 @@ public:
     /// must be up to date, as after start_read().
     bool has_server_version(SaltedVersion) const noexcept;
 
+    /// The base version of the history, which is nonzero once the history has
+    /// been trimmed (see trim_history()).
+    version_type get_history_base_version() const;
+
     /// Validate the specified client file identifier, download progress, and
     /// server version as received in an IDENT message. If they are valid, fetch
     /// the upload progress representing the last integrated changeset from the
@@ -394,10 +398,9 @@ public:
     ///
     /// A client whose file was expired, or whose download progress precedes
     /// the new base version, can only continue by a client reset: it gets
-    /// `client_file_expired` at its next IDENT, download or upload.
-    ///
-    /// A trimmed history can no longer bootstrap a new client, because a new
-    /// client downloads from version zero.
+    /// `client_file_expired` at its next IDENT, download or upload. A new
+    /// client starts from a state Realm, which must therefore be at
+    /// \a max_base_version or later.
     TrimResult trim_history(const std::vector<ClientAccess>& accesses, std::chrono::seconds time_to_live,
                             version_type max_base_version, sync::VersionInfo&, util::Logger&);
 

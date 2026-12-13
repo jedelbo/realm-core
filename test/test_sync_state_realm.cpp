@@ -13,8 +13,8 @@
 #include <realm/sync/noinst/server/server_history.hpp>
 #include <realm/sync/noinst/server/state_realm.hpp>
 
-// Tests of state Realms (_impl::StateRealmFile): the file format, and how the
-// server makes and keeps them.
+// Tests of state Realms (_impl::StateRealmFile): the file format, how the
+// server makes and keeps them, and how new clients start from them.
 
 using namespace realm;
 using namespace realm::sync;
@@ -491,7 +491,7 @@ TEST(Sync_StateRealm_LimitsTrimming)
 
 #if REALM_ENABLE_ENCRYPTION
 // State Realms cannot be encrypted, so a server that encrypts its Realms makes
-// none.
+// none, and new clients download the history from the start.
 TEST(Sync_StateRealm_NoneWithEncryption)
 {
     TEST_DIR(dir);
@@ -510,8 +510,318 @@ TEST(Sync_StateRealm_NoneWithEncryption)
     session.wait_for_upload_complete_or_client_stopped();
     session.wait_for_download_complete_or_client_stopped();
     CHECK_NOT(util::File::exists(_impl::get_state_realm_dir(realm_path)));
+
+    // So a new client downloads the history from the start
+    TEST_CLIENT_DB(db_2);
+    Session session_2 = fixture.make_bound_session(db_2);
+    session_2.wait_for_download_complete_or_client_stopped();
+    ReadTransaction rt{db_2};
+    CHECK(rt.get_table("class_Foo") && rt.get_table("class_Foo")->size() == 1);
 }
 #endif
+
+
+namespace {
+
+// Counts the STATE blocks that a client session receives, and can make it
+// reconnect after the first one.
+class StateBlockCounter {
+public:
+    bool reconnect_after_first = false;
+    // Called after the first block
+    std::function<void()> on_first_block;
+
+    std::function<SyncClientHookAction(const SyncClientHookData&)> hook()
+    {
+        return [this](const SyncClientHookData& data) {
+            if (data.event != SyncClientHookEvent::StateBlockReceived)
+                return SyncClientHookAction::NoAction;
+            std::size_t n = ++m_count;
+            if (on_first_block && n == 1)
+                on_first_block();
+            if (reconnect_after_first && n == 1)
+                return SyncClientHookAction::TriggerReconnect;
+            return SyncClientHookAction::NoAction;
+        };
+    }
+
+    std::size_t count() const noexcept
+    {
+        return m_count;
+    }
+
+private:
+    std::atomic<std::size_t> m_count{0};
+};
+
+std::size_t count_objects(DBRef db, StringData table_name)
+{
+    ReadTransaction rt{db};
+    ConstTableRef table = rt.get_table(table_name);
+    return table ? table->size() : 0;
+}
+
+bool same_contents(unit_test::TestContext& test_context, DBRef db_1, DBRef db_2)
+{
+    TransactionRef rt_1 = db_1->start_read();
+    TransactionRef rt_2 = db_2->start_read();
+    return compare_groups(*rt_1, *rt_2, *test_context.logger);
+}
+
+// Fill "/test" through a client with enough data for a state Realm of several
+// blocks, and wait for the server to make it. Returns the number of blocks.
+std::size_t make_big_state_realm(unit_test::TestContext& test_context, ClientServerFixture& fixture,
+                                 StateRealmWatcher& watcher, DBRef db, Session& session)
+{
+    fill(db, 10000);
+    session.nonsync_transact_notify(db->get_version_of_latest_snapshot());
+    session.wait_for_upload_complete_or_client_stopped();
+    CHECK(watcher.wait_for("/test", 1));
+    std::vector<SaltedVersion> versions = list_state_realms(fixture.map_virtual_to_real_path("/test"));
+    CHECK_EQUAL(versions.size(), 1);
+    if (versions.empty())
+        return 0;
+    StateRealmFile file{get_state_realm_path(fixture.map_virtual_to_real_path("/test"), versions.back())};
+    std::size_t num_blocks = file.get_info().num_blocks;
+    CHECK_GREATER_EQUAL(num_blocks, 3);
+    return num_blocks;
+}
+
+ClientServerFixture::Config make_bootstrap_fixture_config(StateRealmWatcher& watcher)
+{
+    ClientServerFixture::Config config;
+    config.server_state_realm_interval = 1h; // Only the first one
+    config.server_state_realm_callback = watcher.callback();
+    return config;
+}
+
+} // unnamed namespace
+
+
+// A new client starts from the newest state Realm, then downloads what came
+// after it, and syncs as usual.
+TEST(Sync_StateRealm_Bootstrap)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    std::size_t num_blocks = make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+    write_object(db_1, session_1, 1); // After the state Realm
+    session_1.wait_for_upload_complete_or_client_stopped();
+
+    StateBlockCounter counter;
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.count(), num_blocks);
+    session_1.wait_for_download_complete_or_client_stopped();
+    CHECK(same_contents(test_context, db_1, db_2));
+    CHECK_EQUAL(count_objects(db_2, "class_Person"), 10000);
+    CHECK_EQUAL(count_objects(db_2, "class_Foo"), 1);
+
+    write_object(db_2, session_2, 2);
+    session_2.wait_for_upload_complete_or_client_stopped();
+    session_1.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(count_objects(db_1, "class_Foo"), 2);
+    CHECK(same_contents(test_context, db_1, db_2));
+}
+
+
+// After a reconnect, a client goes on with the download of a state Realm where
+// it left off.
+TEST(Sync_StateRealm_BootstrapResume)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+    fixture.start();
+
+    // Both sessions are on the connection that is closed
+    auto ignore_disconnect = [](ConnectionState, std::optional<SessionErrorInfo>) {};
+    Session::Config config_1;
+    config_1.connection_state_change_listener = ignore_disconnect;
+    Session session_1 = fixture.make_bound_session(db_1, "/test", std::move(config_1));
+    std::size_t num_blocks = make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+
+    StateBlockCounter counter;
+    counter.reconnect_after_first = true;
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    config.connection_state_change_listener = ignore_disconnect;
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    // No block twice
+    CHECK_EQUAL(counter.count(), num_blocks);
+    CHECK(same_contents(test_context, db_1, db_2));
+}
+
+
+// A client that has made changes of its own does not start from a state Realm,
+// which would replace them.
+TEST(Sync_StateRealm_NoBootstrapWithLocalChanges)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+
+    {
+        WriteTransaction wt{db_2};
+        wt.get_group().add_table_with_primary_key("class_Bar", type_Int, "_id")->create_object_with_primary_key(1);
+        wt.commit();
+    }
+    StateBlockCounter counter;
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    session_2.wait_for_upload_complete_or_client_stopped();
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.count(), 0);
+    CHECK_EQUAL(count_objects(db_2, "class_Person"), 10000);
+    session_1.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(count_objects(db_1, "class_Bar"), 1);
+}
+
+
+// With an older protocol, a new client downloads the history from the start.
+TEST(Sync_StateRealm_NoBootstrapWithOldProtocol)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    ClientServerFixture::Config fixture_config = make_bootstrap_fixture_config(watcher);
+    fixture_config.server_max_protocol_version = get_state_realm_protocol_version() - 1;
+    ClientServerFixture fixture{dir, test_context, std::move(fixture_config)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+
+    StateBlockCounter counter;
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.count(), 0);
+    CHECK(same_contents(test_context, db_1, db_2));
+}
+
+
+#if REALM_ENABLE_ENCRYPTION
+// An encrypted client Realm can start from a state Realm, and stays encrypted.
+TEST(Sync_StateRealm_BootstrapEncryptedClient)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    SHARED_GROUP_TEST_PATH(db_2_path);
+    DBOptions options{crypt_key(true)};
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    std::size_t num_blocks = make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+
+    {
+        DBRef db_2 = DB::create(make_client_replication(), db_2_path, options);
+        StateBlockCounter counter;
+        Session::Config config;
+        config.on_sync_client_event_hook = counter.hook();
+        Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+        session_2.wait_for_download_complete_or_client_stopped();
+        CHECK_EQUAL(counter.count(), num_blocks);
+        CHECK(same_contents(test_context, db_1, db_2));
+        CHECK_NOT(util::File::exists(std::string(db_2_path) + ".state"));
+    }
+
+    // Without the key, it cannot be opened
+    CHECK_THROW_ANY(DB::create(make_client_replication(), db_2_path));
+    DBRef db_2 = DB::create(make_client_replication(), db_2_path, options);
+    db_2->start_read()->verify();
+    CHECK_EQUAL(count_objects(db_2, "class_Person"), 10000);
+}
+
+
+// The streaming footer at the end of a state Realm (16 bytes) can span two
+// blocks. An encrypted client, which moves the footer to the end of a page,
+// copes with that.
+TEST(Sync_StateRealm_EncryptedClientFooterAcrossBlocks)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    SHARED_GROUP_TEST_PATH(db_2_path);
+    DBOptions options{crypt_key(true)};
+
+    // How big the state Realm is
+    std::string realm_path;
+    std::uint_fast64_t realm_size = 0;
+    {
+        StateRealmWatcher watcher;
+        ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+        fixture.start();
+        realm_path = fixture.map_virtual_to_real_path("/test");
+        Session session_1 = fixture.make_bound_session(db_1);
+        fill(db_1, 100);
+        session_1.nonsync_transact_notify(db_1->get_version_of_latest_snapshot());
+        session_1.wait_for_upload_complete_or_client_stopped();
+        CHECK(watcher.wait_for("/test", 1));
+        std::vector<SaltedVersion> versions = list_state_realms(realm_path);
+        CHECK_EQUAL(versions.size(), 1);
+        if (versions.empty())
+            return;
+        realm_size = StateRealmFile{get_state_realm_path(realm_path, versions.back())}.get_info().realm_size;
+    }
+
+    // The same state Realm, in three blocks, of which the last one holds the
+    // second half of the footer. The size is a multiple of 8.
+    CHECK_EQUAL(realm_size % 8, 0);
+    std::size_t block_size = std::size_t(realm_size - 8) / 2;
+    util::try_remove_dir_recursive(_impl::get_state_realm_dir(realm_path));
+    StateRealmWatcher watcher;
+    ClientServerFixture::Config config = make_bootstrap_fixture_config(watcher);
+    config.server_state_realm_block_size = block_size;
+    ClientServerFixture fixture{dir, test_context, std::move(config)};
+    fixture.start();
+
+    {
+        DBRef db_2 = DB::create(make_client_replication(), db_2_path, options);
+        StateBlockCounter counter;
+        Session::Config session_config;
+        session_config.on_sync_client_event_hook = counter.hook();
+        Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(session_config));
+        session_2.wait_for_download_complete_or_client_stopped();
+        CHECK_EQUAL(counter.count(), 3);
+        CHECK(same_contents(test_context, db_1, db_2));
+    }
+    {
+        std::vector<SaltedVersion> versions = list_state_realms(realm_path);
+        CHECK_EQUAL(versions.size(), 1);
+        if (!versions.empty()) {
+            StateRealmFile file{get_state_realm_path(realm_path, versions.back())};
+            CHECK_EQUAL(file.get_info().realm_size, realm_size);
+            CHECK_EQUAL(file.get_info().num_blocks, 3);
+        }
+    }
+    DBRef db_2 = DB::create(make_client_replication(), db_2_path, options);
+    db_2->start_read()->verify();
+    CHECK_EQUAL(count_objects(db_2, "class_Person"), 100);
+}
+#endif // REALM_ENABLE_ENCRYPTION
+
 
 namespace {
 
@@ -548,8 +858,9 @@ private:
 } // unnamed namespace
 
 
-// When the server fails to make state Realms, it tries again later, rather than
-// right away.
+// When the server fails to make state Realms, new clients download the history,
+// as long as it is whole, rather than waiting for one. The server tries again
+// later, rather than right away.
 TEST(Sync_StateRealm_MakerFails)
 {
     TEST_DIR(dir);
@@ -584,7 +895,269 @@ TEST(Sync_StateRealm_MakerFails)
 
     Session session_2 = fixture.make_bound_session(db_2);
     CHECK(wait_for_download(session_2));
-    CHECK_EQUAL(db_2->start_read()->get_table("class_Foo")->size(), 1);
+    CHECK_EQUAL(count_objects(db_2, "class_Foo"), 1);
     CHECK_GREATER_EQUAL(logger->count(), 1);
     CHECK_LESS_EQUAL(logger->count(), 2);
+}
+
+
+// A partly downloaded state Realm is removed when the session ends, as a later
+// one cannot resume it, and so is one that an earlier process left.
+TEST(Sync_StateRealm_PartialDownloadRemoved)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    TEST_CLIENT_DB(db_3);
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_bootstrap_fixture_config(watcher)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+
+    auto wait_until_removed = [](const std::string& path) {
+        for (int i = 0; i < 300; ++i) {
+            if (!util::File::exists(path))
+                return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    };
+
+    // The session ends during the download, which is never applied here
+    std::string state_path_2 = std::string(db_2_path) + ".state";
+    {
+        std::promise<bool> first_block;
+        std::atomic<int> num_blocks = 0;
+        Session::Config config;
+        config.on_sync_client_event_hook = [&](const SyncClientHookData& data) {
+            if (data.event != SyncClientHookEvent::StateBlockReceived)
+                return SyncClientHookAction::NoAction;
+            if (++num_blocks == 1)
+                first_block.set_value(util::File::exists(state_path_2));
+            return SyncClientHookAction::EarlyReturn;
+        };
+        Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+        auto future = first_block.get_future();
+        CHECK(future.wait_for(30s) == std::future_status::ready && future.get());
+    }
+    CHECK(wait_until_removed(state_path_2));
+    CHECK_EQUAL(count_objects(db_2, "class_Person"), 0);
+
+    // A Realm with changes of its own does not start from a state Realm. A
+    // partly downloaded one is still removed.
+    std::string state_path_3 = std::string(db_3_path) + ".state";
+    util::File{state_path_3, util::File::mode_Write}.write(0, "partial", 7);
+    {
+        WriteTransaction wt{db_3};
+        wt.get_group().add_table_with_primary_key("class_Bar", type_Int, "_id")->create_object_with_primary_key(1);
+        wt.commit();
+    }
+    Session session_3 = fixture.make_bound_session(db_3);
+    session_3.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(count_objects(db_3, "class_Person"), 10000);
+    CHECK_NOT(util::File::exists(state_path_3));
+}
+
+
+namespace {
+
+version_type get_history_base_version(const std::string& realm_path)
+{
+    HistoryContext context;
+    _impl::ServerHistory history{context};
+    DBRef db = DB::create(history, realm_path);
+    return history.get_history_base_version();
+}
+
+ClientServerFixture::Config make_trimming_fixture_config(StateRealmWatcher& watcher, FakeClock& clock)
+{
+    ClientServerFixture::Config config = make_bootstrap_fixture_config(watcher);
+    config.history_ttl = 15s;
+    config.history_trim_interval = 1s;
+    config.history_clock = &clock;
+    return config;
+}
+
+// A state Realm of several blocks at server version 1, up to which the history
+// is trimmed, so that new clients cannot do without it. Returns the number of
+// blocks.
+std::size_t make_trimmed_big_state_realm(unit_test::TestContext& test_context, ClientServerFixture& fixture,
+                                         StateRealmWatcher& watcher, FakeClock& clock, DBRef db, Session& session)
+{
+    std::size_t num_blocks = make_big_state_realm(test_context, fixture, watcher, db, session);
+    session.wait_for_download_complete_or_client_stopped();
+    // The history is trimmed by a timer, as no one uploads
+    clock.add_time(2s);
+    std::string realm_path = fixture.map_virtual_to_real_path("/test");
+    bool trimmed = false;
+    for (int i = 0; i < 300 && !trimmed; ++i) {
+        trimmed = (get_history_base_version(realm_path) == 1);
+        if (!trimmed)
+            std::this_thread::sleep_for(100ms);
+    }
+    CHECK(trimmed);
+    return num_blocks;
+}
+
+} // unnamed namespace
+
+
+// A state Realm that has gone missing is made again, and a new client, which
+// cannot do without it, waits for it.
+TEST(Sync_StateRealm_MissingIsMadeAgain)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    FakeClock clock{1'000'000'000s};
+    ClientServerFixture fixture{dir, test_context, make_trimming_fixture_config(watcher, clock)};
+    fixture.start();
+    std::string realm_path = fixture.map_virtual_to_real_path("/test");
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    std::size_t num_blocks = make_trimmed_big_state_realm(test_context, fixture, watcher, clock, db_1, session_1);
+    std::vector<SaltedVersion> versions = list_state_realms(realm_path);
+    CHECK_EQUAL(versions.size(), 1);
+    if (versions.empty())
+        return;
+    util::File::remove(get_state_realm_path(realm_path, versions.back()));
+
+    StateBlockCounter counter;
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.count(), num_blocks);
+    CHECK(same_contents(test_context, db_1, db_2));
+    std::vector<SaltedVersion> versions_2 = list_state_realms(realm_path);
+    CHECK(versions_2.size() == 1 && versions_2.back().version == 1); // At the same version
+}
+
+
+// When the server fails to read a block of a state Realm, the client tries
+// again later, and gets one made again at the same server version from the
+// start, as its bytes may differ.
+TEST(Sync_StateRealm_UnreadableBlockStartsOver)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    FakeClock clock{1'000'000'000s};
+    ClientServerFixture::Config fixture_config = make_trimming_fixture_config(watcher, clock);
+    std::atomic<bool> armed{false}, truncated{false};
+    fixture_config.server_state_block_callback = [&](std::string_view, const std::string& path,
+                                                     std::uint_fast64_t block_index) {
+        if (block_index == 2 && armed && !truncated.exchange(true))
+            util::File{path, util::File::mode_Update}.resize(0);
+    };
+    ClientServerFixture fixture{dir, test_context, std::move(fixture_config)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    std::size_t num_blocks = make_trimmed_big_state_realm(test_context, fixture, watcher, clock, db_1, session_1);
+    CHECK_GREATER(num_blocks, 2);
+
+    armed = true;
+    StateBlockCounter counter;
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    config.connection_state_change_listener = [](ConnectionState, std::optional<SessionErrorInfo>) {};
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK(truncated);
+    CHECK_EQUAL(counter.count(), 2 + num_blocks); // Blocks 0 and 1 twice
+    CHECK(same_contents(test_context, db_1, db_2));
+}
+
+
+// The server makes state Realms of the latest version in the file, which may
+// be one that it has not exposed to clients yet. Such a state Realm is not
+// offered until it has, as a client that started from it would name a server
+// version unknown to the server, which would take that for a client reset.
+TEST(Sync_StateRealm_NotOfferedBeforeExposed)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    FakeClock clock{1'000'000'000s};
+    ClientServerFixture fixture{dir, test_context, make_trimming_fixture_config(watcher, clock)};
+    fixture.start();
+    std::string realm_path = fixture.map_virtual_to_real_path("/test");
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    make_trimmed_big_state_realm(test_context, fixture, watcher, clock, db_1, session_1);
+
+    // Client 2 has a client file identifier, so that its session makes the
+    // server do no work on the file, which would have it see the change below.
+    // It is that of a client that has gone away, and never uploaded, as the
+    // fresh copy of a client reset does not.
+    {
+        TEST_CLIENT_DB(db_3);
+        {
+            Session::Config config;
+            config.fresh_realm_download = true;
+            Session session_3 = fixture.make_bound_session(db_3, "/test", std::move(config));
+            session_3.wait_for_download_complete_or_client_stopped();
+        }
+        auto get_history = [](DBRef db) -> ClientHistory& {
+            return static_cast<ClientReplication&>(*db->get_replication()).get_history();
+        };
+        version_type current_client_version;
+        SaltedFileIdent client_file_ident;
+        SyncProgress progress;
+        get_history(db_3).get_status(current_client_version, client_file_ident, progress);
+        get_history(db_2).set_client_file_ident(client_file_ident);
+    }
+
+    // A change that the server does not know of, as if it was still being
+    // integrated
+    {
+        HistoryContext context;
+        _impl::ServerHistory history{context};
+        DBRef db = DB::create(history, realm_path);
+        WriteTransaction wt{db};
+        wt.get_table("class_Person")->create_object_with_primary_key("external");
+        wt.commit();
+    }
+    CHECK_EQUAL(get_server_version(realm_path).version, 2);
+
+    // A new client, for which the server makes a state Realm, as the old one
+    // is gone, and waits for it, as the history is trimmed
+    std::vector<SaltedVersion> versions = list_state_realms(realm_path);
+    CHECK_EQUAL(versions.size(), 1);
+    if (versions.empty())
+        return;
+    util::File::remove(get_state_realm_path(realm_path, versions.back()));
+    StateBlockCounter counter;
+    std::promise<void> first_block;
+    counter.on_first_block = [&] {
+        first_block.set_value();
+    };
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    // It is made, but not offered
+    bool made = false;
+    for (int i = 0; i < 300 && !made; ++i) {
+        std::vector<SaltedVersion> versions_2 = list_state_realms(realm_path);
+        made = (!versions_2.empty() && versions_2.back().version == 2);
+        if (!made)
+            std::this_thread::sleep_for(100ms);
+    }
+    CHECK(made);
+    CHECK_NOT(watcher.wait_for("/test", 2, 500ms)); // Reported when offered
+    auto future = first_block.get_future();
+    CHECK(future.wait_for(0s) == std::future_status::timeout);
+
+    // Now it is known
+    fixture.inform_server_about_external_change("/test");
+    session_2.wait_for_download_complete_or_client_stopped();
+    session_1.wait_for_download_complete_or_client_stopped();
+    CHECK(same_contents(test_context, db_1, db_2));
+    CHECK_EQUAL(count_objects(db_2, "class_Person"), 10001);
 }
