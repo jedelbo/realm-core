@@ -313,7 +313,8 @@ void ServerProtocol::make_error_message(int protocol_version, OutputBuffer& out,
 
 void ServerProtocol::make_json_error_message(OutputBuffer& out, sync::ProtocolError error_code,
                                              std::string_view message, bool try_again,
-                                             sync::ProtocolErrorInfo::Action action, session_ident_type session_ident)
+                                             sync::ProtocolErrorInfo::Action action, session_ident_type session_ident,
+                                             std::optional<version_type> last_integrated_client_version)
 {
     using Action = sync::ProtocolErrorInfo::Action;
     std::ostringstream action_name;
@@ -327,6 +328,8 @@ void ServerProtocol::make_json_error_message(OutputBuffer& out, sync::ProtocolEr
     body["action"] = action_name.str();
     body["shouldClientReset"] = (action == Action::ClientReset || action == Action::ClientResetNoRecovery);
     body["isRecoveryModeDisabled"] = (action == Action::ClientResetNoRecovery);
+    if (last_integrated_client_version)
+        body["lastIntegratedClientVersion"] = *last_integrated_client_version;
     std::string body_str = body.dump(); // Throws
 
     out << "json_error " << int(error_code) << " " << body_str.size() << " " << session_ident << "\n"

@@ -349,6 +349,32 @@ void ClientHistory::set_sync_progress(const SyncProgress& progress, Downloadable
     version_info.sync_version = {new_version, 0};
 }
 
+bool ClientHistory::advance_upload_progress(version_type client_version)
+{
+    TransactionRef wt = m_db->start_write(); // Throws
+    ensure_updated(wt->get_version());       // Throws
+    if (!m_arrays)
+        return false;
+
+    Array& root = m_arrays->root;
+    auto current = version_type(root.get_as_ref_or_tagged(s_progress_upload_client_version_iip).get_as_int());
+    version_type end_version = m_sync_history_base_version + sync_history_size();
+    if (client_version <= current || client_version > end_version)
+        return false;
+
+    auto uploaded_bytes = std::uint_fast64_t(root.get_as_ref_or_tagged(s_progress_uploaded_bytes_iip).get_as_int());
+    uploaded_bytes += sum_of_history_entry_sizes(current, client_version);
+    root.set(s_progress_upload_client_version_iip,
+             RefOrTagged::make_tagged(client_version)); // Throws
+    root.set(s_progress_uploaded_bytes_iip,
+             RefOrTagged::make_tagged(uploaded_bytes)); // Throws
+
+    // Note: This transaction produces an empty changeset, which is not
+    // uploaded.
+    wt->commit(); // Throws
+    return true;
+}
+
 void ClientHistory::find_uploadable_changesets(UploadCursor& upload_progress, version_type end_version,
                                                std::vector<UploadChangeset>& uploadable_changesets,
                                                version_type& locked_server_version) const

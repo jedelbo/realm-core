@@ -3,6 +3,7 @@
 #include "util/semaphore.hpp"
 
 #include <future>
+#include <thread>
 
 #include <realm/db.hpp>
 #include <realm/sync/noinst/client_history_impl.hpp>
@@ -76,13 +77,14 @@ _impl::ServerHistory::HistoryContents get_server_history(ClientServerFixture& fi
     return history.get_history_contents();
 }
 
-void write_object(DBRef db, Session& session, std::int64_t pk)
+version_type write_object(DBRef db, Session& session, std::int64_t pk)
 {
     WriteTransaction wt{db};
     TableRef table = wt.get_group().get_or_add_table_with_primary_key("class_Foo", type_Int, "_id");
     table->create_object_with_primary_key(pk);
     version_type version = wt.commit();
     session.nonsync_transact_notify(version);
+    return version;
 }
 
 SaltedFileIdent get_client_file_ident(DBRef db)
@@ -105,6 +107,16 @@ version_type get_download_progress(DBRef db)
     return progress.download.server_version;
 }
 
+version_type get_upload_client_version(DBRef db)
+{
+    auto& history = static_cast<ClientReplication&>(*db->get_replication()).get_history();
+    version_type current_client_version;
+    SaltedFileIdent client_file_ident;
+    SyncProgress progress;
+    history.get_status(current_client_version, client_file_ident, progress);
+    return progress.upload.client_version;
+}
+
 std::size_t count_objects(DBRef db)
 {
     ReadTransaction rt{db};
@@ -118,7 +130,8 @@ bool is_expired(const _impl::ServerHistory::HistoryContents& contents, file_iden
 }
 
 // Catches the error that disconnects a session, which is expected to be
-// `client_file_expired`, asking for a client reset.
+// `client_file_expired`, asking for a client reset, and telling how far the
+// server got in integrating the changes of the client.
 class ExpiryExpectation {
 public:
     using ConnectionState = sync::ConnectionState;
@@ -136,7 +149,7 @@ public:
     }
 
     // Fails instead of waiting forever if the session is not disconnected
-    void check(unit_test::TestContext& test_context)
+    void check(unit_test::TestContext& test_context, version_type last_integrated_client_version)
     {
         bool disconnected = (m_future.wait_for(30s) == std::future_status::ready);
         CHECK(disconnected);
@@ -149,6 +162,7 @@ public:
         CHECK_EQUAL(error->status, ErrorCodes::SyncClientResetRequired);
         CHECK_EQUAL(static_cast<ProtocolError>(error->raw_error_code), ProtocolError::client_file_expired);
         CHECK(error->server_requests_action == ProtocolErrorInfo::Action::ClientReset);
+        CHECK(error->last_integrated_client_version == last_integrated_client_version);
     }
 
 private:
@@ -174,6 +188,8 @@ TEST(Sync_HistoryTrimming_Basic)
     fixture.start();
 
     file_ident_type client_2_file_ident;
+    version_type client_2_upload_version;
+    version_type client_2_integrated_version;
     {
         Session session_1 = fixture.make_bound_session(db_1);
         write_object(db_1, session_1, 1);
@@ -185,6 +201,7 @@ TEST(Sync_HistoryTrimming_Basic)
             session_2.wait_for_download_complete_or_client_stopped();
         }
         client_2_file_ident = get_client_file_ident(db_2).ident;
+        client_2_upload_version = get_upload_client_version(db_2);
         session_1.wait_for_download_complete_or_client_stopped();
 
         // Client 2 is offline, but was seen recently enough to hold the
@@ -211,6 +228,8 @@ TEST(Sync_HistoryTrimming_Basic)
             auto contents = get_server_history(fixture);
             CHECK_GREATER(contents.history_base_version, 0);
             CHECK(is_expired(contents, client_2_file_ident));
+            client_2_integrated_version =
+                version_type(contents.client_files.at(std::size_t(client_2_file_ident)).client_version);
         }
     }
 
@@ -220,8 +239,13 @@ TEST(Sync_HistoryTrimming_Basic)
         Session::Config config;
         config.connection_state_change_listener = expiry.listener();
         Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
-        expiry.check(test_context);
+        expiry.check(test_context, client_2_integrated_version);
     }
+    // The server's record can be ahead of the last acknowledgement, as a
+    // client also reports progress without changesets.
+    CHECK_GREATER(client_2_upload_version, 0);
+    CHECK_GREATER_EQUAL(client_2_integrated_version, client_2_upload_version);
+    CHECK_EQUAL(get_upload_client_version(db_2), client_2_integrated_version);
 
     // Client 1 goes on, also in a new session, whose IDENT names a server
     // version at, or after the base of the trimmed history.
@@ -341,6 +365,8 @@ TEST(Sync_HistoryTrimming_ConnectedClientIsNotExpired)
 
     write_object(db_1, session_1, 3);
     session_1.wait_for_upload_complete_or_client_stopped();
+    CHECK_EQUAL(get_upload_client_version(db_1),
+                get_server_history(fixture).client_files.at(std::size_t(client_1_file_ident)).client_version);
     CHECK_NOT(is_expired(get_server_history(fixture), client_1_file_ident));
 }
 
@@ -633,7 +659,77 @@ TEST(Sync_HistoryTrimming_NewClientAfterTrimmingWithoutStateRealm)
     Session::Config session_config;
     session_config.connection_state_change_listener = expiry.listener();
     Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(session_config));
-    expiry.check(test_context);
+    expiry.check(test_context, 0);
+}
+
+
+// A client whose change the server integrates, but which goes away before it
+// hears so, learns how far the server got from the `client_file_expired` error
+// it gets after the history is trimmed. A client reset then does not recover
+// that change a second time.
+TEST(Sync_HistoryTrimming_UnacknowledgedUpload)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    StateRealmWatcher watcher;
+
+    file_ident_type client_1_file_ident;
+    version_type acknowledged;
+    {
+        ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
+        fixture.start();
+        Session session = fixture.make_bound_session(db_1);
+        write_object(db_1, session, 1);
+        session.wait_for_upload_complete_or_client_stopped();
+        session.wait_for_download_complete_or_client_stopped();
+        client_1_file_ident = get_client_file_ident(db_1).ident;
+        acknowledged = get_upload_client_version(db_1);
+    }
+    CHECK_GREATER(acknowledged, 0);
+
+    // The acknowledgement of the next change would come in a DOWNLOAD message
+    ClientServerFixture::Config fixture_config = make_fixture_config(clock, watcher);
+    fixture_config.server_disable_download_for = {client_1_file_ident};
+    ClientServerFixture fixture{dir, test_context, std::move(fixture_config)};
+    fixture.start();
+    auto server_client_version = [&] {
+        auto contents = get_server_history(fixture);
+        return version_type(contents.client_files.at(std::size_t(client_1_file_ident)).client_version);
+    };
+    version_type written;
+    version_type integrated = 0;
+    {
+        Session session_1 = fixture.make_bound_session(db_1);
+        written = write_object(db_1, session_1, 2);
+        for (int i = 0; i < 300 && integrated < written; ++i) {
+            std::this_thread::sleep_for(100ms);
+            integrated = server_client_version();
+        }
+    }
+    CHECK_GREATER_EQUAL(integrated, written);
+    CHECK_LESS(acknowledged, written);
+    CHECK_EQUAL(get_upload_client_version(db_1), acknowledged);
+
+    // Client 1 is away for too long. It is only expired if it holds back the
+    // history, which can only be trimmed up to the newest state Realm.
+    {
+        Session session_2 = fixture.make_bound_session(db_2);
+        session_2.wait_for_download_complete_or_client_stopped();
+        CHECK(watcher.wait_for("/test", get_download_progress(db_2)));
+        clock.add_time(100s);
+        write_object(db_2, session_2, 3);
+        session_2.wait_for_upload_complete_or_client_stopped();
+    }
+    CHECK(is_expired(get_server_history(fixture), client_1_file_ident));
+
+    ExpiryExpectation expiry;
+    Session::Config config;
+    config.connection_state_change_listener = expiry.listener();
+    Session session_1 = fixture.make_bound_session(db_1, "/test", std::move(config));
+    expiry.check(test_context, integrated);
+    CHECK_EQUAL(get_upload_client_version(db_1), integrated);
 }
 
 
@@ -659,4 +755,51 @@ TEST(Sync_HistoryTrimming_Disabled)
     auto contents = get_server_history(fixture);
     CHECK_EQUAL(contents.history_base_version, 0);
     CHECK_EQUAL(contents.sync_history.size(), 3);
+}
+
+
+// A client reset hands the client file of the fresh copy over to the Realm
+// that is reset, which goes on with its own client versions. The server takes
+// the client versions it has recorded for a client file as integrated (it
+// skips uploads up to there, and reports the last one with
+// `client_file_expired`), so the fresh copy must never report any, not even
+// when it integrates changesets, as an ordinary client does.
+TEST(Sync_HistoryTrimming_FreshCopyReportsNoClientVersion)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    TEST_CLIENT_DB(db_fresh);
+    FakeClock clock{g_start_time};
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    write_object(db_1, session_1, 0);
+    session_1.wait_for_upload_complete_or_client_stopped();
+
+    Session session_2 = fixture.make_bound_session(db_2);
+    Session::Config fresh_config;
+    fresh_config.fresh_realm_download = true;
+    Session session_fresh = fixture.make_bound_session(db_fresh, "/test", std::move(fresh_config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    session_fresh.wait_for_download_complete_or_client_stopped();
+    for (int i = 1; i <= 3; ++i) {
+        write_object(db_1, session_1, i);
+        session_1.wait_for_upload_complete_or_client_stopped();
+        session_2.wait_for_download_complete_or_client_stopped();
+        session_fresh.wait_for_download_complete_or_client_stopped();
+    }
+    session_2.wait_for_upload_complete_or_client_stopped();
+    session_fresh.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(count_objects(db_2), 4);
+    CHECK_EQUAL(count_objects(db_fresh), 4);
+
+    auto contents = get_server_history(fixture);
+    auto client_version = [&](DBRef db) {
+        return contents.client_files.at(std::size_t(get_client_file_ident(db).ident)).client_version;
+    };
+    CHECK_GREATER(client_version(db_2), 0); // Reported by integrating
+    CHECK_EQUAL(client_version(db_fresh), 0);
 }

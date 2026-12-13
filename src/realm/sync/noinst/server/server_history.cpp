@@ -181,6 +181,17 @@ auto ServerHistory::get_history_base_version() const -> version_type
 }
 
 
+auto ServerHistory::get_last_integrated_client_version(file_ident_type client_file_ident) const -> version_type
+{
+    TransactionRef rt = m_db->start_read(); // Throws
+    const_cast<ServerHistory*>(this)->set_group(rt.get());
+    ensure_updated(rt->get_version()); // Throws
+    if (client_file_ident <= g_root_node_file_ident || !util::int_less_than(client_file_ident, m_num_client_files))
+        return 0;
+    return version_type(m_acc->cf_client_versions.get(std::size_t(client_file_ident)));
+}
+
+
 bool ServerHistory::has_server_version(SaltedVersion server_version) const noexcept
 {
     if (server_version.version < m_history_base_version || server_version.version > get_server_version())

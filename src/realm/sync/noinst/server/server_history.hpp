@@ -285,6 +285,13 @@ public:
     /// been trimmed (see trim_history()).
     version_type get_history_base_version() const;
 
+    /// The upload progress of the specified client file: the client version up
+    /// to which its changes have been integrated, which may be past the last
+    /// changeset, as a client also reports progress past versions without
+    /// changes. Kept also when the entry has expired. Zero if nothing has been
+    /// integrated, or if there is no such client file.
+    version_type get_last_integrated_client_version(file_ident_type client_file_ident) const;
+
     /// Validate the specified client file identifier, download progress, and
     /// server version as received in an IDENT message. If they are valid, fetch
     /// the upload progress representing the last integrated changeset from the

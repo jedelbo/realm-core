@@ -1023,6 +1023,18 @@ The body of the message will be in JSON format with the following keys currently
     - `shouldClientReset` is a boolean indicating if the error requires a client reset.
     - `action` is a string indicating the action the client should take as result of the
       error.
+    - `lastIntegratedClientVersion` (protocol version 15) is sent with error 222 (client
+      file has expired). It is the upload progress of the client file that the server has
+      recorded: the client version up to which it has integrated the changes of the
+      client, or 0 if it has integrated none. It may be later than the client version of
+      the last changeset, as a client also reports progress past versions that have
+      nothing to upload. The server may have integrated changesets whose acknowledgement (in a
+      [DOWNLOAD](#download) message) never reached the client, and the latest state of the
+      server, from which the client starts again in a client reset, includes them. So the
+      client records this as its upload progress before the reset, and the reset then
+      recovers only the local changes after it. A value that is not past the client's
+      upload progress, or that is beyond its history, is ignored.
+
 If a client received an [JSON_ERROR](#json_error) message, it must send an [UNBIND](#unbind)
 and no other messages back.
 

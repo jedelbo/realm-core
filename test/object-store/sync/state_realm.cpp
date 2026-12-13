@@ -3,6 +3,7 @@
 #include <util/test_utils.hpp>
 #include <util/sync/sync_test_utils.hpp>
 
+#include <realm/list.hpp>
 #include <realm/object-store/object_schema.hpp>
 #include <realm/object-store/object_store.hpp>
 #include <realm/object-store/property.hpp>
@@ -299,4 +300,116 @@ TEST_CASE("sync: writes during the download of a state Realm after trimming",
     CHECK(count_people(*realm_2) == 31);
     REQUIRE_FALSE(wait_for_download(*realm_1));
     CHECK(count_people(*realm_1) == 31);
+}
+
+
+// A client that goes away after the server has integrated an upload, but
+// before it hears so, and is then reset after trimming: the server tells it
+// how far it got, so that the reset does not recover the change a second time.
+TEST_CASE("sync: client reset after trimming recovers only what the server lacks",
+          "[sync][pbs][state realm][client reset]") {
+    StateRealmWatcher watcher;
+    SyncServer::Config server_config;
+    server_config.state_realm_interval = 0s;
+    server_config.state_realm_callback = watcher.callback();
+    server_config.history_ttl = 15s;
+    server_config.history_trim_interval = 1s;
+    TestSyncManager tsm({}, server_config);
+    auto& server = tsm.sync_server();
+
+    Schema schema{
+        {"Person", {{"_id", PropertyType::Int, Property::IsPrimary{true}}, {"name", PropertyType::String}}},
+        {"Log",
+         {{"_id", PropertyType::Int, Property::IsPrimary{true}},
+          {"entries", PropertyType::Int | PropertyType::Array}}},
+    };
+    auto append = [](Realm& realm, int64_t value) {
+        realm.begin_transaction();
+        TableRef table = realm.read_group().get_table("class_Log");
+        Obj obj =
+            table->is_empty() ? table->create_object_with_primary_key(1) : table->get_object_with_primary_key(1);
+        obj.get_list<Int>("entries").add(value);
+        realm.commit_transaction();
+    };
+    auto entries = [](Realm& realm) {
+        realm.refresh();
+        std::vector<int64_t> result;
+        TableRef table = realm.read_group().get_table("class_Log");
+        if (!table->is_empty()) {
+            auto list = table->get_object_with_primary_key(1).get_list<Int>("entries");
+            for (std::size_t i = 0; i < list.size(); ++i)
+                result.push_back(list.get(i));
+        }
+        return result;
+    };
+
+    struct State {
+        std::atomic<bool> drop_downloads{false};
+        std::atomic<std::int64_t> reported_client_version{-1};
+    };
+    auto state = std::make_shared<State>();
+    SyncTestFile config_1(tsm, schema);
+    config_1.sync_config->client_resync_mode = ClientResyncMode::Recover;
+    config_1.sync_config->on_sync_client_event_hook = [state](std::weak_ptr<SyncSession>,
+                                                              const SyncClientHookData& data) {
+        if (data.event == SyncClientHookEvent::DownloadMessageReceived && state->drop_downloads)
+            return SyncClientHookAction::EarlyReturn;
+        if (data.event == SyncClientHookEvent::ErrorMessageReceived && data.error_info &&
+            data.error_info->last_integrated_client_version)
+            state->reported_client_version = std::int64_t(*data.error_info->last_integrated_client_version);
+        return SyncClientHookAction::NoAction;
+    };
+    std::atomic<bool> did_reset{false};
+    std::atomic<bool> did_recover{false};
+    config_1.sync_config->notify_after_client_reset = [&](SharedRealm, ThreadSafeReference, bool recovered) {
+        did_recover = recovered;
+        did_reset = true;
+    };
+    auto realm_1 = Realm::get_shared_realm(config_1);
+    append(*realm_1, 1);
+    REQUIRE_FALSE(wait_for_upload(*realm_1));
+    REQUIRE_FALSE(wait_for_download(*realm_1));
+
+    SyncTestFile config_2(tsm, schema);
+    auto realm_2 = Realm::get_shared_realm(config_2);
+    REQUIRE_FALSE(wait_for_download(*realm_2));
+    REQUIRE(entries(*realm_2) == std::vector<int64_t>{1});
+
+    // The server integrates the next change, but its acknowledgement is lost
+    state->drop_downloads = true;
+    append(*realm_1, 2);
+    timed_wait_for(
+        [&] {
+            return entries(*realm_2).size() == 2;
+        },
+        30s);
+    REQUIRE(entries(*realm_2) == std::vector<int64_t>{1, 2});
+    std::shared_ptr<SyncSession> session_1 = realm_1->sync_session();
+    REQUIRE(session_1);
+    session_1->pause();
+    state->drop_downloads = false;
+
+    // Away, with a change that the server does lack
+    append(*realm_1, 3);
+
+    // The server sees realm 1 until the pause reaches it, which it has after
+    // the first round trip of realm 2
+    add_people_and_wait(*realm_2, watcher, 0, 10);
+    server.advance_history_clock(100s);
+    add_people_and_wait(*realm_2, watcher, 10, 20);
+
+    session_1->resume();
+    timed_wait_for(
+        [&] {
+            return did_reset.load();
+        },
+        30s);
+    REQUIRE(did_reset);
+    CHECK(did_recover);
+    CHECK(state->reported_client_version > 0);
+    REQUIRE_FALSE(wait_for_upload(*realm_1));
+    REQUIRE_FALSE(wait_for_download(*realm_1));
+    CHECK(entries(*realm_1) == std::vector<int64_t>{1, 2, 3});
+    REQUIRE_FALSE(wait_for_download(*realm_2));
+    CHECK(entries(*realm_2) == std::vector<int64_t>{1, 2, 3});
 }

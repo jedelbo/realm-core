@@ -2555,6 +2555,11 @@ public:
         // If the UNBIND message has been received, then the client has
         // initiated the deactivation process already.
         if (REALM_LIKELY(!unbind_message_received())) {
+            if (error_code == ProtocolError::client_file_expired && !m_error_last_integrated_client_version &&
+                m_client_file_ident != 0 && m_server_file) {
+                m_error_last_integrated_client_version =
+                    m_server_file->access().history.get_last_integrated_client_version(m_client_file_ident); // Throws
+            }
             detach_from_server_file();
             m_error_code = error_code;
             m_error_action = action;
@@ -2796,6 +2801,8 @@ public:
             case BootstrapError::client_file_expired:
                 logger.warn("Client (%1) expired", client_file_ident); // Throws
                 error = ProtocolError::client_file_expired;
+                m_error_last_integrated_client_version =
+                    m_server_file->access().history.get_last_integrated_client_version(client_file_ident); // Throws
                 return false;
             case BootstrapError::bad_client_file_ident:
                 logger.error("Bad client file ident (%1) in IDENT message",
@@ -3249,6 +3256,9 @@ private:
     ProtocolError m_error_code = {};
     // What the client is asked to do about `m_error_code`.
     ProtocolErrorInfo::Action m_error_action = ProtocolErrorInfo::Action::NoAction;
+    // Sent with `client_file_expired`, so that a client reset recovers only
+    // the changes that the server has not integrated.
+    std::optional<version_type> m_error_last_integrated_client_version;
 
     // The current point of progression of the download process. Set to (<server
     // version>, <client version>) of the IDENT message when the IDENT message
@@ -3710,10 +3720,18 @@ private:
         int protocol_version = m_connection.get_client_protocol_version();
         if (action != ProtocolErrorInfo::Action::NoAction &&
             protocol_version >= SyncConnection::JSON_ERROR_ACTION_PROTOCOL_VERSION) {
-            logger.detail("Sending: JSON_ERROR(error_code=%1, message_size=%2, try_again=%3, action=%4)",
-                          int(error_code), message_size, try_again, action); // Throws
+            if (m_error_last_integrated_client_version) {
+                logger.detail("Sending: JSON_ERROR(error_code=%1, message_size=%2, try_again=%3, action=%4, "
+                              "last_integrated_client_version=%5)",
+                              int(error_code), message_size, try_again, action,
+                              *m_error_last_integrated_client_version); // Throws
+            }
+            else {
+                logger.detail("Sending: JSON_ERROR(error_code=%1, message_size=%2, try_again=%3, action=%4)",
+                              int(error_code), message_size, try_again, action); // Throws
+            }
             protocol.make_json_error_message(out, error_code, {message, message_size}, try_again, action,
-                                             m_session_ident); // Throws
+                                             m_session_ident, m_error_last_integrated_client_version); // Throws
         }
         else {
             logger.detail("Sending: ERROR(error_code=%1, message_size=%2, try_again=%3)", int(error_code),

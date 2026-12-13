@@ -3047,6 +3047,24 @@ Status Session::receive_error_message(const ProtocolErrorInfo& info)
         return Status::OK();
     }
 
+    // The server may have integrated changes that it never acknowledged, and
+    // the fresh copy of a client reset will then have them already. Record
+    // how far the server got, so that the reset does not recover them again.
+    if (protocol_error == ProtocolError::client_file_expired && info.last_integrated_client_version &&
+        m_state == Active && !get_client().is_dry_run()) {
+        version_type client_version = *info.last_integrated_client_version;
+        try {
+            if (get_history().advance_upload_progress(client_version)) { // Throws
+                logger.info("The server has integrated the local changes up to client version %1", client_version);
+            }
+        }
+        catch (const std::exception& e) {
+            logger.error("Failed to record that the server has integrated the local changes up to client "
+                         "version %1: %2",
+                         client_version, e.what());
+        }
+    }
+
     m_error_message_received = true;
     suspend(SessionErrorInfo{info, std::move(status)});
     return Status::OK();

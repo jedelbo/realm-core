@@ -312,6 +312,9 @@ public:
                     info.should_client_reset = std::make_optional<bool>(json["shouldClientReset"]);
                     info.server_requests_action = string_to_action(json["action"]); // Throws
 
+                    if (auto version = json.find("lastIntegratedClientVersion"); version != json.end()) {
+                        info.last_integrated_client_version = version->get<version_type>();
+                    }
                     if (auto backoff_interval = json.find("backoffIntervalSec"); backoff_interval != json.end()) {
                         info.resumption_delay_interval.emplace();
                         info.resumption_delay_interval->resumption_delay_interval =
@@ -712,9 +715,11 @@ public:
 
     // Like make_error_message(), but as a JSON_ERROR message that tells the
     // client what to do about the error. Requires protocol version 7 or later.
+    // `last_integrated_client_version` goes with `client_file_expired`.
     void make_json_error_message(OutputBuffer&, sync::ProtocolError error_code, std::string_view message,
                                  bool try_again, sync::ProtocolErrorInfo::Action action,
-                                 session_ident_type session_ident);
+                                 session_ident_type session_ident,
+                                 std::optional<version_type> last_integrated_client_version = std::nullopt);
 
     void make_pong(OutputBuffer&, milliseconds_type timestamp);
 

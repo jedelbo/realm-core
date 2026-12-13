@@ -172,6 +172,17 @@ public:
     /// of the estimate of the number of remaining bytes to be downloaded.
     void set_sync_progress(const SyncProgress& progress, DownloadableProgress downloadable_bytes, VersionInfo&);
 
+    /// Record that the server has integrated the local changes that produced
+    /// the versions up to and including \a client_version, as the server
+    /// reports it with a `client_file_expired` error. The server may have
+    /// integrated changes whose acknowledgement never reached the client, and
+    /// a client reset that recovers local changes must leave those out, since
+    /// the fresh copy has them already.
+    ///
+    /// Returns false, and changes nothing, unless \a client_version is past
+    /// the current upload progress and within the local history.
+    bool advance_upload_progress(version_type client_version);
+
     /// \brief Scan through the history for changesets to be uploaded.
     ///
     /// This function scans the history for changesets to be uploaded, i.e., for

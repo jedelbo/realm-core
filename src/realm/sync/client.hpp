@@ -421,6 +421,12 @@ public:
 
         /// Is this session being opened for a realm whose path ends in ".fresh"? If so,
         /// it will be downloading a fresh copy of the realm data from the server.
+        ///
+        /// Such a session sends no UPLOAD messages, not even ones that only
+        /// report progress. A client reset hands the client file of the fresh
+        /// copy over to the Realm being reset, which goes on with its own
+        /// client versions, and the server takes any client version recorded
+        /// for that client file as integrated already.
         bool fresh_realm_download = false;
 
         /// Schema version

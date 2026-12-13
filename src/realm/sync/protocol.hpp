@@ -361,6 +361,10 @@ struct ProtocolErrorInfo {
     std::optional<ResumptionDelayInfo> resumption_delay_interval;
     Action server_requests_action;
     std::optional<uint64_t> previous_schema_version;
+    // With `client_file_expired`: the upload progress of this client that the
+    // server has recorded, the client version up to which it has integrated
+    // the changes of the client.
+    std::optional<version_type> last_integrated_client_version;
 };
 
 
