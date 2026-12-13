@@ -216,7 +216,14 @@ Status protocol_error_to_status(ProtocolError error_code, std::string_view msg)
                 return ErrorCodes::SyncSchemaMigrationError;
 
             case ProtocolError::limits_exceeded:
-                [[fallthrough]];
+                return ErrorCodes::LimitExceeded;
+            case ProtocolError::unsupported_session_feature:
+                // Such as a state Realm in a file format that the client cannot
+                // read, when it cannot do without one
+                return ErrorCodes::SyncProtocolNegotiationFailed;
+
+            // Codes that the server does not send. A client must not crash on
+            // what a server sends, so they are reported as unknown errors.
             case ProtocolError::token_expired:
                 [[fallthrough]];
             case ProtocolError::bad_authentication:
@@ -227,8 +234,6 @@ Status protocol_error_to_status(ProtocolError error_code, std::string_view msg)
                 [[fallthrough]];
             case ProtocolError::partial_sync_disabled:
                 [[fallthrough]];
-            case ProtocolError::unsupported_session_feature:
-                [[fallthrough]];
             case ProtocolError::too_many_sessions:
                 [[fallthrough]];
             case ProtocolError::server_file_deleted:
@@ -238,7 +243,7 @@ Status protocol_error_to_status(ProtocolError error_code, std::string_view msg)
             case ProtocolError::user_blacklisted:
                 [[fallthrough]];
             case ProtocolError::transact_before_upload:
-                REALM_UNREACHABLE();
+                return ErrorCodes::UnknownError;
         }
         return ErrorCodes::UnknownError;
     }();

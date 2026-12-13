@@ -31,11 +31,19 @@ class StateRealmWatcher {
 public:
     std::function<sync::Server::StateRealmCallback> callback()
     {
-        return [this](std::string_view, sync::version_type server_version) {
+        return [this](std::string_view virt_path, sync::version_type server_version) {
             std::lock_guard lock{m_mutex};
+            m_virt_path = virt_path;
             m_version = std::max(m_version, server_version);
             m_cond.notify_all();
         };
+    }
+
+    // Of the server-side Realm of the last state Realm
+    std::string virt_path()
+    {
+        std::lock_guard lock{m_mutex};
+        return m_virt_path;
     }
 
     // Wait for a state Realm at the specified server version or later
@@ -56,6 +64,7 @@ public:
 private:
     std::mutex m_mutex;
     std::condition_variable m_cond;
+    std::string m_virt_path;
     sync::version_type m_version = 0;
 };
 
@@ -412,4 +421,45 @@ TEST_CASE("sync: client reset after trimming recovers only what the server lacks
     CHECK(entries(*realm_1) == std::vector<int64_t>{1, 2, 3});
     REQUIRE_FALSE(wait_for_download(*realm_2));
     CHECK(entries(*realm_2) == std::vector<int64_t>{1, 2, 3});
+}
+
+
+// An application that opens a Realm asynchronously, so that it is downloaded
+// before the schema is written, starts from a state Realm, also once the
+// history has been trimmed.
+TEST_CASE("sync: async open starts from a state Realm", "[sync][pbs][state realm][async open]") {
+    bool trimmed = GENERATE(false, true);
+    StateRealmWatcher watcher;
+    SyncServer::Config server_config;
+    server_config.state_realm_interval = 0s;
+    server_config.state_realm_callback = watcher.callback();
+    if (trimmed) {
+        server_config.history_ttl = 15s;
+        server_config.history_trim_interval = 1s;
+    }
+    TestSyncManager tsm({}, server_config);
+    auto& server = tsm.sync_server();
+
+    SyncTestFile config_1(tsm, make_schema());
+    auto realm_1 = Realm::get_shared_realm(config_1);
+    for (int i = 0; i < 3; ++i) {
+        server.advance_history_clock(2s);
+        add_people_and_wait(*realm_1, watcher, i * 1000, i * 1000 + 1000);
+    }
+
+    // Without a state Realm, the client would fail here
+    CHECK((server.get_history_base_version(watcher.virt_path()) > 0) == trimmed);
+
+    SyncTestFile config_2(tsm, make_schema());
+    StateRealmCounter counter;
+    counter.install(config_2);
+    auto realm_2 = successfully_async_open_realm(config_2);
+    REQUIRE(realm_2);
+    CHECK(*counter.applied == 1);
+    CHECK(count_people(*realm_2) == 3000);
+
+    add_people(*realm_2, 5000, 5001);
+    REQUIRE_FALSE(wait_for_upload(*realm_2));
+    REQUIRE_FALSE(wait_for_download(*realm_1));
+    CHECK(count_people(*realm_1) == 3001);
 }

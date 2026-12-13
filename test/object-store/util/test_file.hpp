@@ -148,6 +148,10 @@ public:
         m_history_clock.advance(duration);
     }
 
+    // The base version of the history of a server-side Realm, which is
+    // nonzero once the history has been trimmed
+    realm::sync::version_type get_history_base_version(const std::string& virt_path);
+
 private:
     class HistoryClock : public realm::sync::Clock {
     public:

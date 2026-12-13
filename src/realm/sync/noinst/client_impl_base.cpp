@@ -150,6 +150,7 @@ ClientImpl::ClientImpl(ClientConfig config)
     , m_reconnect_backoff_info{config.reconnect_backoff_info}
     , m_disable_upload_activation_delay{config.disable_upload_activation_delay}
     , m_disable_state_realm_bootstrap{config.disable_state_realm_bootstrap}
+    , m_state_realm_file_format_version{config.state_realm_file_format_version}
     , m_dry_run{config.dry_run}
     , m_enable_default_port_hack{config.enable_default_port_hack}
     , m_roundtrip_time_handler{std::move(config.roundtrip_time_handler)}
@@ -2110,7 +2111,9 @@ void Session::send_state_request_message()
         resume_block_index = m_state_bootstrap->next_block_index;
     }
     // A downloaded state Realm is opened as it is, without an upgrade
-    int file_format_version = Group::get_current_file_format_version();
+    int file_format_version = get_client().m_state_realm_file_format_version;
+    if (file_format_version == 0)
+        file_format_version = Group::get_current_file_format_version();
 
     logger.debug("Sending: STATE_REQUEST(resume_server_version=%1, resume_server_version_salt=%2, "
                  "resume_block_index=%3, min_file_format_version=%4, max_file_format_version=%4)",

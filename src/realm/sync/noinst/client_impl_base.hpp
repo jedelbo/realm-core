@@ -260,6 +260,7 @@ private:
     const ResumptionDelayInfo m_reconnect_backoff_info;
     const bool m_disable_upload_activation_delay;
     const bool m_disable_state_realm_bootstrap;
+    const int m_state_realm_file_format_version;
     const bool m_dry_run; // For testing purposes only
     const bool m_enable_default_port_hack;
     const std::function<RoundtripTimeHandler> m_roundtrip_time_handler;

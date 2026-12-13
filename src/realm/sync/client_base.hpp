@@ -200,6 +200,12 @@ struct ClientConfig {
     /// For testing purposes only.
     bool disable_state_realm_bootstrap = false;
 
+    /// The file format of state Realms that the client asks for, instead of
+    /// the one it writes Realms in. Zero means the latter.
+    ///
+    /// For testing purposes only.
+    int state_realm_file_format_version = 0;
+
     /// The specified function will be called whenever a PONG message is
     /// received on any connection. The round-trip time in milliseconds will
     /// be pased to the function. The specified function will always be

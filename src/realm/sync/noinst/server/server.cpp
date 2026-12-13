@@ -3407,8 +3407,9 @@ private:
                         m_client_file_ident, download_progress, end_version, upload_progress, handler,
                         cumulative_byte_size_current, cumulative_byte_size_total,
                         max_download_size); // Throws
-                    REALM_ASSERT(upload_progress.client_version >= download_progress.last_integrated_client_version);
                     SyncConnection& conn = get_connection();
+                    // Without `upload_progress`, as the client file entry has
+                    // expired
                     if (REALM_UNLIKELY(!not_expired)) {
                         logger.debug("History scanning failed: Client file entry "
                                      "expired during session"); // Throws
@@ -3418,6 +3419,7 @@ private:
                         // (suicide).
                         return false;
                     }
+                    REALM_ASSERT(upload_progress.client_version >= download_progress.last_integrated_client_version);
 
                     downloadable_bytes = cumulative_byte_size_total - cumulative_byte_size_current;
                     uncompressed_body_size = out.size();

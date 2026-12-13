@@ -31,6 +31,9 @@
 #include <realm/object-store/impl/realm_coordinator.hpp>
 #include <realm/util/base64.hpp>
 #include <realm/util/file.hpp>
+#if REALM_ENABLE_SYNC
+#include <realm/sync/noinst/server/server_history.hpp>
+#endif
 
 #if REALM_ENABLE_SYNC
 #include <realm/object-store/sync/sync_manager.hpp>
@@ -253,6 +256,29 @@ std::string SyncServer::url_for_realm(StringData realm_name) const
 int SyncServer::port() const
 {
     return static_cast<int>(m_server.listen_endpoint().port());
+}
+
+sync::version_type SyncServer::get_history_base_version(const std::string& virt_path)
+{
+    class Context : public _impl::ServerHistory::Context {
+    public:
+        std::mt19937_64& server_history_get_random() noexcept override
+        {
+            return m_random;
+        }
+
+    private:
+        std::mt19937_64 m_random;
+    };
+    std::string real_path;
+    if (!m_server.map_virtual_to_real_path(virt_path, real_path))
+        throw std::runtime_error("Bad virtual path");
+    Context context;
+    _impl::ServerHistory history{context};
+    DBOptions options;
+    options.durability = DBOptions::Durability::Unsafe; // As the server opens it
+    DBRef db = DB::create(history, real_path, options);
+    return history.get_history_base_version();
 }
 
 struct WaitForSessionState {

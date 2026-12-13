@@ -1,8 +1,14 @@
 #include "test.hpp"
 #include "sync_fixtures.hpp"
+#include "util/compare_groups.hpp"
+#include "util/random.hpp"
 #include "util/semaphore.hpp"
 
+#include <condition_variable>
 #include <future>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <thread>
 
 #include <realm/db.hpp>
@@ -17,6 +23,7 @@
 using namespace realm;
 using namespace realm::sync;
 using namespace realm::fixtures;
+using namespace realm::test_util;
 using namespace std::chrono_literals;
 
 #define TEST_CLIENT_DB(name)                                                                                         \
@@ -733,6 +740,49 @@ TEST(Sync_HistoryTrimming_UnacknowledgedUpload)
 }
 
 
+// A new client that cannot read the file format of the state Realm cannot
+// download the history from the start either, once it has been trimmed. It is
+// told so, rather than left waiting.
+TEST(Sync_HistoryTrimming_NewClientCannotReadStateRealm)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    FakeClock clock{g_start_time};
+    StateRealmWatcher watcher;
+    ClientServerFixture::Config config = make_fixture_config(clock, watcher);
+    config.client_state_realm_file_format_version = Group::get_current_file_format_version() + 1;
+    ClientServerFixture fixture{dir, test_context, std::move(config)};
+    fixture.start();
+    make_trimmed_history(test_context, fixture, db_1, clock, watcher);
+
+    std::promise<std::optional<SessionErrorInfo>> error_promise;
+    std::future<std::optional<SessionErrorInfo>> error_future = error_promise.get_future();
+    bool done = false;
+    Session::Config session_config;
+    session_config.connection_state_change_listener = [&](ConnectionState state,
+                                                          std::optional<SessionErrorInfo> error) {
+        if (state != ConnectionState::disconnected || done)
+            return;
+        done = true;
+        error_promise.set_value(std::move(error));
+    };
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(session_config));
+    bool disconnected = (error_future.wait_for(30s) == std::future_status::ready);
+    CHECK(disconnected);
+    if (!disconnected)
+        return;
+    std::optional<SessionErrorInfo> error = error_future.get();
+    CHECK(error);
+    if (!error)
+        return;
+    CHECK_EQUAL(static_cast<ProtocolError>(error->raw_error_code), ProtocolError::unsupported_session_feature);
+    CHECK_EQUAL(error->status, ErrorCodes::SyncProtocolNegotiationFailed);
+    CHECK(error->is_fatal);
+    CHECK_EQUAL(count_objects(db_2), 0);
+}
+
+
 // Without a time-to-live, the history is never trimmed.
 TEST(Sync_HistoryTrimming_Disabled)
 {
@@ -802,4 +852,270 @@ TEST(Sync_HistoryTrimming_FreshCopyReportsNoClientVersion)
     };
     CHECK_GREATER(client_version(db_2), 0); // Reported by integrating
     CHECK_EQUAL(client_version(db_fresh), 0);
+}
+
+
+namespace {
+
+// A client of the randomized test below
+struct RandomizedClient {
+    // What the sessions of the client report, for waiting on either the
+    // completion of synchronization or an error
+    struct Signals {
+        std::mutex mutex;
+        std::condition_variable cond;
+        std::optional<SessionErrorInfo> error;
+        int num_completions = 0;
+    };
+
+    int index = 0;
+    std::string path;
+    DBRef db;
+    std::optional<Session> session;
+    std::shared_ptr<Signals> signals = std::make_shared<Signals>();
+    std::vector<std::int64_t> written; // Primary keys of the items written
+    int num_resets = 0;
+
+    Session::Config make_session_config()
+    {
+        Session::Config config;
+        config.connection_state_change_listener = [signals = signals](ConnectionState,
+                                                                      std::optional<SessionErrorInfo> error) {
+            if (!error)
+                return;
+            std::lock_guard lock{signals->mutex};
+            if (!signals->error)
+                signals->error = std::move(error);
+            signals->cond.notify_all();
+        };
+        return config;
+    }
+
+    std::optional<SessionErrorInfo> get_error()
+    {
+        std::lock_guard lock{signals->mutex};
+        return signals->error;
+    }
+
+    // An item, and one more on the counter of the client, in one transaction
+    void write()
+    {
+        WriteTransaction wt{db};
+        TableRef items = wt.get_group().get_or_add_table_with_primary_key("class_Item", type_Int, "_id");
+        TableRef counters = wt.get_group().get_or_add_table_with_primary_key("class_Counter", type_Int, "_id");
+        ColKey col_count = counters->get_column_key("count");
+        if (!col_count)
+            col_count = counters->add_column(type_Int, "count");
+        std::int64_t pk = std::int64_t(index) * 1'000'000 + std::int64_t(written.size());
+        items->create_object_with_primary_key(pk);
+        counters->create_object_with_primary_key(index).add_int(col_count, 1);
+        version_type version = wt.commit();
+        written.push_back(pk);
+        if (session)
+            session->nonsync_transact_notify(version);
+    }
+
+    // Wait until the session has uploaded and downloaded everything, or has
+    // run into an error. Returns false on error.
+    bool sync(unit_test::TestContext& test_context)
+    {
+        REALM_ASSERT(session);
+        int completions_before;
+        {
+            std::lock_guard lock{signals->mutex};
+            completions_before = signals->num_completions;
+        }
+        session->async_wait_for_sync_completion([signals = signals](Status status) {
+            if (!status.is_ok())
+                return; // Aborted, as the session was destroyed
+            std::lock_guard lock{signals->mutex};
+            ++signals->num_completions;
+            signals->cond.notify_all();
+        });
+        std::unique_lock lock{signals->mutex};
+        bool done = signals->cond.wait_for(lock, 60s, [&] {
+            return signals->error || signals->num_completions > completions_before;
+        });
+        CHECK(done);
+        return !signals->error;
+    }
+};
+
+} // unnamed namespace
+
+
+// Clients come and go, write while they are offline, and are reset in
+// Recover mode when they have been away for longer than the time-to-live,
+// while the history is trimmed. In the end, they all have the same contents,
+// in which every change made by any of them is applied exactly once.
+TEST(Sync_HistoryTrimming_Randomized)
+{
+    TEST_DIR(dir);
+    TEST_DIR(client_dir);
+    FakeClock clock{g_start_time};
+    StateRealmWatcher watcher;
+    ClientServerFixture fixture{dir, test_context, make_fixture_config(clock, watcher)};
+    fixture.start();
+
+    // To repeat a run, set UNITTEST_RANDOM_SEED to what it was in that run
+    Random random(random_int<unsigned long>()); // Seed from slow global generator
+
+    constexpr int num_clients = 4;
+    constexpr int num_steps = 150;
+    std::vector<RandomizedClient> clients(num_clients);
+    for (int i = 0; i < num_clients; ++i) {
+        RandomizedClient& client = clients[i];
+        client.index = i;
+        client.path = util::File::resolve(util::format("client_%1.realm", i), client_dir);
+        client.db = DB::create(make_client_replication(), client.path);
+    }
+
+    auto go_online = [&](RandomizedClient& client, std::optional<sync::ClientReset> reset = {}) {
+        REALM_ASSERT(!client.session);
+        {
+            std::lock_guard lock{client.signals->mutex};
+            client.signals->error.reset();
+        }
+        Session::Config config = client.make_session_config();
+        config.client_reset_config = std::move(reset);
+        client.session.emplace(fixture.make_bound_session(client.db, "/test", std::move(config)));
+    };
+
+    // A client that has expired starts over from a fresh copy, keeping its
+    // changes
+    auto reset_if_expired = [&](RandomizedClient& client) {
+        std::optional<SessionErrorInfo> error = client.get_error();
+        if (!error)
+            return false;
+        CHECK_EQUAL(static_cast<ProtocolError>(error->raw_error_code), ProtocolError::client_file_expired);
+        client.session.reset();
+        std::string fresh_path = util::format("%1.fresh.%2", client.path, client.num_resets);
+        DBRef fresh_db = DB::create(make_client_replication(), fresh_path);
+        {
+            Session::Config config = client.make_session_config();
+            config.fresh_realm_download = true;
+            Session fresh_session = fixture.make_bound_session(fresh_db, "/test", std::move(config));
+            fresh_session.wait_for_download_complete_or_client_stopped();
+        }
+        ++client.num_resets;
+        go_online(client, sync::ClientReset{ClientResyncMode::Recover,
+                                            fresh_db,
+                                            {ErrorCodes::SyncClientResetRequired, error->message},
+                                            ProtocolErrorInfo::Action::ClientReset});
+        // Until the server has the recovered changes, another reset would be
+        // taken for one that failed.
+        CHECK(client.sync(test_context));
+        return true;
+    };
+
+    for (auto& client : clients)
+        go_online(client);
+
+    for (int step = 0; step < num_steps; ++step) {
+        for (auto& client : clients)
+            reset_if_expired(client);
+        RandomizedClient& client = clients[random.draw_int_mod(num_clients)];
+        switch (random.draw_int_mod(10)) {
+            case 0:
+            case 1:
+            case 2:
+            case 3:
+                client.write();
+                break;
+            case 4:
+            case 5:
+                if (client.session) {
+                    client.session.reset();
+                }
+                else {
+                    go_online(client);
+                }
+                break;
+            case 6:
+                clock.add_time(std::chrono::seconds(random.draw_int(1, 10)));
+                break;
+            default:
+                client.write();
+                if (client.session)
+                    client.sync(test_context);
+                break;
+        }
+    }
+
+    // At least one client expires: client 0 is away with a change of its own,
+    // while client 1 goes on, beyond the time-to-live, and past where client 0
+    // was, which takes a state Realm there.
+    {
+        RandomizedClient& away = clients[0];
+        RandomizedClient& other = clients[1];
+        away.session.reset();
+        away.write();
+        if (!other.session)
+            go_online(other);
+        // The server sees client 0 until it gets the UNBIND, which comes
+        // before the next UPLOAD on the connection. So the clock only moves
+        // after that.
+        for (int i = 0; i < 3; ++i) {
+            other.write();
+            if (!other.sync(test_context))
+                CHECK(reset_if_expired(other));
+            CHECK(watcher.wait_for("/test", get_download_progress(other.db)));
+            clock.add_time(50s);
+        }
+        go_online(away);
+        CHECK_NOT(away.sync(test_context));
+        CHECK(reset_if_expired(away));
+    }
+
+    // Everybody back, until a round of synchronization passes without resets,
+    // and then once more, for all to have what the others uploaded
+    for (auto& client : clients) {
+        if (!client.session)
+            go_online(client);
+    }
+    for (int round = 0, quiet_rounds = 0; quiet_rounds < 2; ++round) {
+        CHECK_LESS(round, 10);
+        if (round >= 10)
+            return;
+        bool quiet = true;
+        for (auto& client : clients) {
+            if (reset_if_expired(client) || !client.sync(test_context))
+                quiet = false;
+        }
+        quiet_rounds = (quiet ? quiet_rounds + 1 : 0);
+    }
+
+    int total_resets = 0;
+    std::set<std::int64_t> all_written;
+    for (auto& client : clients) {
+        total_resets += client.num_resets;
+        all_written.insert(client.written.begin(), client.written.end());
+    }
+    version_type base_version = get_server_history(fixture).history_base_version;
+    test_context.logger->info("Sync_HistoryTrimming_Randomized: %1 writes, %2 client resets, history base version %3",
+                              all_written.size(), total_resets, base_version);
+    CHECK_GREATER_EQUAL(clients[0].num_resets, 1);
+    CHECK_GREATER(base_version, 0);
+
+    TransactionRef rt_0 = clients[0].db->start_read();
+    for (auto& client : clients) {
+        TransactionRef rt = client.db->start_read();
+        CHECK(compare_groups(*rt_0, *rt, *test_context.logger));
+        ConstTableRef items = rt->get_table("class_Item");
+        std::set<std::int64_t> items_present;
+        if (items) {
+            for (const Obj& obj : *items)
+                items_present.insert(obj.get_primary_key().get_int());
+        }
+        CHECK(items_present == all_written);
+        ConstTableRef counters = rt->get_table("class_Counter");
+        for (auto& writer : clients) {
+            std::int64_t count = 0;
+            if (counters) {
+                if (ObjKey key = counters->find_primary_key(writer.index))
+                    count = counters->get_object(key).get<Int>("count");
+            }
+            CHECK_EQUAL(count, std::int64_t(writer.written.size()));
+        }
+    }
 }

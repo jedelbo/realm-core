@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <future>
 
 #include <realm/db.hpp>
@@ -1023,6 +1024,110 @@ TEST(Sync_StateRealm_NoBootstrapWithOldProtocol)
     CHECK_EQUAL(counter.count(), 0);
     CHECK_EQUAL(counter.applied(), 0);
     CHECK(same_contents(test_context, db_1, db_2));
+}
+
+
+// A client that cannot read the file format of the state Realm downloads the
+// history from the start instead, which it can while the history is whole.
+TEST(Sync_StateRealm_FileFormatMismatch)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    ClientServerFixture::Config fixture_config = make_bootstrap_fixture_config(watcher);
+    fixture_config.client_state_realm_file_format_version = Group::get_current_file_format_version() + 1;
+    ClientServerFixture fixture{dir, test_context, std::move(fixture_config)};
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1);
+    make_big_state_realm(test_context, fixture, watcher, db_1, session_1);
+
+    StateBlockCounter counter;
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    Session session_2 = fixture.make_bound_session(db_2, "/test", std::move(config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.count(), 0);
+    CHECK_EQUAL(counter.applied(), 0);
+    CHECK(same_contents(test_context, db_1, db_2));
+}
+
+
+// A client that comes back to resume the download of a state Realm that the
+// server has since replaced, gets the newest one from the start.
+TEST(Sync_StateRealm_ResumeAfterReplaced)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    StateRealmWatcher watcher;
+    MultiClientServerFixture::Config fixture_config;
+    fixture_config.server_state_realm_interval = 0s;
+    fixture_config.server_state_realm_callback = watcher.callback();
+    // Client 0 writes, while client 1, which downloads, is held up
+    MultiClientServerFixture fixture{2, 1, dir, test_context, std::move(fixture_config)};
+    fixture.start();
+    std::string realm_path = fixture.map_virtual_to_real_path(0, "/test");
+
+    Session session_1 = fixture.make_bound_session(0, db_1, 0, "/test");
+    fill(db_1, 10000);
+    session_1.nonsync_transact_notify(db_1->get_version_of_latest_snapshot());
+    session_1.wait_for_upload_complete_or_client_stopped();
+    CHECK(watcher.wait_for("/test", 1));
+
+    // Client 1 stops after the first block of the state Realm at version 1,
+    // until the server has made two newer ones, and then reconnects.
+    std::promise<void> first_block_promise;
+    std::future<void> first_block = first_block_promise.get_future();
+    std::promise<void> go_on_promise;
+    std::shared_future<void> go_on = go_on_promise.get_future().share();
+    StateBlockCounter counter;
+    counter.reconnect_after_first = true;
+    counter.on_first_block = [&first_block_promise, go_on] {
+        first_block_promise.set_value();
+        go_on.wait();
+    };
+    auto ignore_disconnect = [](ConnectionState, std::optional<SessionErrorInfo>) {};
+    Session::Config config;
+    config.on_sync_client_event_hook = counter.hook();
+    config.connection_state_change_listener = ignore_disconnect;
+    Session session_2 = fixture.make_bound_session(1, db_2, 0, "/test", std::move(config));
+    CHECK(first_block.wait_for(30s) == std::future_status::ready);
+
+    for (int i = 0; i < 2; ++i) {
+        write_object(db_1, session_1, i);
+        session_1.wait_for_upload_complete_or_client_stopped();
+        CHECK(watcher.wait_for("/test", version_type(2 + i)));
+    }
+    std::size_t num_blocks = 0;
+    {
+        // The first one may still be there, if the server has not yet sent all
+        // of it.
+        std::vector<SaltedVersion> versions = list_state_realms(realm_path);
+        CHECK(versions.size() == 2 || versions.size() == 3);
+        if (!versions.empty()) {
+            CHECK_EQUAL(versions.back().version, 3);
+            num_blocks = StateRealmFile{get_state_realm_path(realm_path, versions.back())}.get_info().num_blocks;
+        }
+    }
+
+    go_on_promise.set_value();
+    session_2.wait_for_download_complete_or_client_stopped();
+    CHECK_EQUAL(counter.count(), 1 + num_blocks);
+    CHECK_EQUAL(counter.applied(), 1);
+    CHECK(same_contents(test_context, db_1, db_2));
+    CHECK_NOT(util::File::exists(std::string(db_2_path) + ".state"));
+
+    // The first one is gone, at the latest once no session sends it
+    std::vector<SaltedVersion> versions;
+    for (int i = 0; i < 300; ++i) {
+        versions = list_state_realms(realm_path);
+        if (versions.size() == 2)
+            break;
+        std::this_thread::sleep_for(100ms);
+    }
+    CHECK_EQUAL(versions.size(), 2);
 }
 
 

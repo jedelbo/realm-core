@@ -491,6 +491,7 @@ public:
 
         // See Client::Config
         bool disable_state_realm_bootstrap = false;
+        int client_state_realm_file_format_version = 0;
 
         ClusterTopology cluster_topology = ClusterTopology::separate_nodes;
 
@@ -605,6 +606,7 @@ public:
             config_2.one_connection_per_session = config.one_connection_per_session;
             config_2.disable_upload_activation_delay = config.disable_upload_activation_delay;
             config_2.disable_state_realm_bootstrap = config.disable_state_realm_bootstrap;
+            config_2.state_realm_file_format_version = config.client_state_realm_file_format_version;
             m_clients[i] = std::make_unique<Client>(std::move(config_2));
         }
 
