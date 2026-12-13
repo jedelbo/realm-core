@@ -718,8 +718,8 @@ auto ServerHistory::trim_history(const std::vector<ClientAccess>& accesses, std:
         // Only a client file that holds the history back is expired
         std::int_fast64_t age = now - last_seen_timestamp;
         if (needed_version < target_version && age > std::int_fast64_t(time_to_live.count())) {
-            logger.debug("History trimming: Expiring client file %1, which was last seen %2 seconds ago", i,
-                         age);     // Throws
+            logger.detail("History trimming: Expiring client file %1, which was last seen %2 seconds ago", i,
+                          age);    // Throws
             expire_client_file(i); // Throws
             ++result.num_expired_client_files;
             dirty = true;

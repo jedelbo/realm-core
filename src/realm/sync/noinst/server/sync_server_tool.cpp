@@ -10,6 +10,8 @@
 #include <realm/util/file.hpp>
 
 #include <array>
+#include <chrono>
+#include <cstdint>
 #include <csignal>
 #include <fstream>
 #include <iostream>
@@ -55,6 +57,24 @@ const char g_usage[] =
     "                                as 128 hex digits.\n"
     "  --max-open-files N            Realm files kept open per thread (default 256).\n"
     "\n"
+    "History and state Realms:\n"
+    "  --history-ttl DURATION        Trim each Realm's history, letting go of clients that have not\n"
+    "                                connected for DURATION (for example 30d). Such a client must\n"
+    "                                reset when it comes back: it discards its local Realm, or, if the\n"
+    "                                app has it recover, replays its unsynced changes onto a fresh\n"
+    "                                copy. Default: no trimming, so the history grows forever.\n"
+    "                                Needs state Realms, so not with --encryption-key-file.\n"
+    "  --history-trim-interval DURATION\n"
+    "                                How often each Realm is considered for trimming, plus a random\n"
+    "                                delay of up to half of it (default 1h).\n"
+    "  --state-realm-interval DURATION\n"
+    "                                A state Realm is a copy of a Realm without its history, which new\n"
+    "                                clients start from. The server makes a new one at most once per\n"
+    "                                DURATION (default 10s), and no sooner than 20 times as long as\n"
+    "                                the previous one took. None are made with --encryption-key-file.\n"
+    "\n"
+    "  A DURATION is a number with an optional unit: s (seconds, the default), m, h or d.\n"
+    "\n"
     "Other:\n"
     "  --log-level LEVEL             all, trace, debug, detail, info, warn, error, fatal, off\n"
     "                                (default info).\n"
@@ -77,6 +97,46 @@ long parse_number(std::string_view option, std::string_view value, long min, lon
     if (result < min || result > max)
         throw UsageError("--" + std::string(option) + " must be between " + std::to_string(min) + " and " +
                          std::to_string(max));
+    return result;
+}
+
+// A number of seconds, minutes, hours or days, as in 90, 90s, 15m, 12h or 30d
+std::chrono::seconds parse_duration(std::string_view option, std::string_view value, std::chrono::seconds min)
+{
+    std::int64_t unit = 1;
+    if (!value.empty()) {
+        switch (value.back()) {
+            case 's':
+                unit = 1;
+                break;
+            case 'm':
+                unit = 60;
+                break;
+            case 'h':
+                unit = 60 * 60;
+                break;
+            case 'd':
+                unit = 24 * 60 * 60;
+                break;
+            default:
+                unit = 0;
+        }
+        if (unit != 0)
+            value.remove_suffix(1);
+        else
+            unit = 1;
+    }
+    std::int64_t number = 0;
+    if (value.empty() || value.size() > 9)
+        throw UsageError("--" + std::string(option) + " must be a number with an optional unit (s, m, h or d)");
+    for (char c : value) {
+        if (c < '0' || c > '9')
+            throw UsageError("--" + std::string(option) + " must be a number with an optional unit (s, m, h or d)");
+        number = number * 10 + (c - '0');
+    }
+    std::chrono::seconds result{number * unit};
+    if (result < min)
+        throw UsageError("--" + std::string(option) + " must be at least " + std::to_string(min.count()) + "s");
     return result;
 }
 
@@ -146,6 +206,9 @@ int run(int argc, const char** argv)
     CliFlag allow_unauthenticated(parser, "allow-unauthenticated");
     CliArgument encryption_key_file(parser, "encryption-key-file");
     CliArgument max_open_files(parser, "max-open-files");
+    CliArgument history_ttl(parser, "history-ttl");
+    CliArgument history_trim_interval(parser, "history-trim-interval");
+    CliArgument state_realm_interval(parser, "state-realm-interval");
     CliArgument log_level(parser, "log-level");
 
     auto result = parser.parse(argc, argv);
@@ -163,6 +226,11 @@ int run(int argc, const char** argv)
         throw UsageError("Give either --public-key or --allow-unauthenticated, not both");
     if (bool(tls_certificate) != bool(tls_private_key))
         throw UsageError("Give both --tls-certificate and --tls-private-key, or neither");
+    if (encryption_key_file && (history_ttl || history_trim_interval || state_realm_interval))
+        throw UsageError("State Realms cannot be encrypted, so --encryption-key-file rules out --history-ttl, "
+                         "--history-trim-interval and --state-realm-interval");
+    if (history_trim_interval && !history_ttl)
+        throw UsageError("--history-trim-interval needs --history-ttl");
 
     Logger::Level level = Logger::Level::info;
     if (log_level) {
@@ -187,6 +255,16 @@ int run(int argc, const char** argv)
     }
     if (max_open_files)
         config.max_open_files = parse_number("max-open-files", max_open_files.value(), 4, 100000);
+    if (history_ttl)
+        config.history_ttl = parse_duration("history-ttl", history_ttl.value(), std::chrono::seconds(1));
+    if (history_trim_interval) {
+        config.history_trim_interval =
+            parse_duration("history-trim-interval", history_trim_interval.value(), std::chrono::seconds(1));
+    }
+    if (state_realm_interval) {
+        config.state_realm_interval =
+            parse_duration("state-realm-interval", state_realm_interval.value(), std::chrono::seconds(0));
+    }
     if (encryption_key_file) {
         std::string path{encryption_key_file.value()};
         warn_if_readable_by_others(*logger, path);

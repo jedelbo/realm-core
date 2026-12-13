@@ -221,9 +221,9 @@ public:
         /// from one. Without state Realms, as when
         /// `encryption_key` is set, it is not trimmed at all.
         ///
-        /// FIXME: Clients cannot download state Realms yet, so a trimmed
-        /// history still cannot bootstrap a new client, which downloads from
-        /// version zero. Until they can, trimming is only useful for tests.
+        /// When it expires a client, the server tells it, at its next
+        /// connection, how far it got in integrating the client's changes, so
+        /// that a client reset does not recover them a second time.
         std::chrono::seconds history_ttl{0};
         std::chrono::seconds history_trim_interval{3600};
 

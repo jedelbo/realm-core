@@ -49,6 +49,7 @@ sync_url=
 tls_cert=
 tls_key=
 log_level=info
+history_ttl=
 allow_insecure=0
 build=0
 
@@ -103,6 +104,10 @@ Options (start):
   --allow-insecure       Allow plain ws:// and http:// on a non-loopback address.
                          Passwords and tokens then travel unencrypted.
   --log-level LEVEL      Sync server log level (default info).
+  --history-ttl DURATION Trim the history of each app's Realm, letting go of clients
+                         that have not connected for DURATION (for example 30d; units
+                         s, m, h, d). They must reset when they come back. Default:
+                         no trimming.
   -h, --help             Show this text.
 EOF
 }
@@ -154,6 +159,7 @@ while [[ $# -gt 0 ]]; do
         --tls-key) tls_key=$2; shift 2 ;;
         --allow-insecure) allow_insecure=1; shift ;;
         --log-level) log_level=$2; shift 2 ;;
+        --history-ttl) history_ttl=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         # Options of the user and app commands are handed to realm-token-issuer
         --app) only_with "$1" add-user grant revoke; passthrough+=("$1" "$2"); shift 2 ;;
@@ -228,6 +234,9 @@ server_args=(--root "$data_dir/realms" --public-key "$keys/public.pem"
 if [[ -n $tls_cert ]]; then
     issuer_args+=(--tls-cert "$tls_cert" --tls-key "$tls_key")
     server_args+=(--tls-certificate "$tls_cert" --tls-private-key "$tls_key")
+fi
+if [[ -n $history_ttl ]]; then
+    server_args+=(--history-ttl "$history_ttl")
 fi
 if [[ $allow_insecure == 1 ]]; then
     issuer_args+=(--allow-insecure-http)

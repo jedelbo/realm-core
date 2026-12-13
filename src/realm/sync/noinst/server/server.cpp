@@ -3546,6 +3546,9 @@ private:
                  download.resume_server_version.salt == info.server_version.salt &&
                  download.resume_block_index < info.num_blocks);
             download.next_block_index = (resume ? download.resume_block_index : 0);
+            logger.detail("Sending state Realm at server version %1 (%2 bytes in %3 blocks), from block %4",
+                          info.server_version.version, info.realm_size, info.num_blocks,
+                          download.next_block_index); // Throws
             download.state_realm = std::move(state_realm);
         }
         download.chosen = true;
@@ -3607,6 +3610,7 @@ private:
             return;
         }
         // All sent. The client goes on with an IDENT message.
+        logger.detail("Sent state Realm at server version %1", info.server_version.version); // Throws
         m_state_download.reset();
     }
 
@@ -4787,7 +4791,10 @@ void ServerImpl::start()
     else {
         logger.info("State Realms: No, as they cannot be encrypted"); // Throws
     }
-    if (m_config.history_ttl.count() != 0) {
+    if (m_config.history_ttl.count() != 0 && !m_state_realm_maker) {
+        logger.warn("History trimming: No, as it needs state Realms, which cannot be encrypted"); // Throws
+    }
+    else if (m_config.history_ttl.count() != 0) {
         logger.info("History trimming: Yes, client files expire after %1 seconds, trimmed at most once per %2 "
                     "seconds",
                     m_config.history_ttl.count(), m_config.history_trim_interval.count()); // Throws
