@@ -418,7 +418,7 @@ private:
     {
         m_protocol.make_download_message(sync::get_current_protocol_version(), m_download_message_buffer,
                                          file_ident_type(0), version_type(0), version_type(0), version_type(0), 0,
-                                         version_type(0), version_type(0), 0, m_history_entry_count,
+                                         version_type(0), version_type(0), 0, std::nullopt, m_history_entry_count,
                                          m_history_entries_buffer.data(), m_history_entries_buffer.size(), 0, false,
                                          logger); // Throws
 

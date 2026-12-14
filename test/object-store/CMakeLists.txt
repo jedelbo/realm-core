@@ -55,6 +55,7 @@ if(REALM_ENABLE_SYNC)
     list(APPEND SOURCES
         bson.cpp
         sync/file.cpp
+        sync/flx_sync.cpp
         sync/session/connection_change_notifications.cpp
         sync/session/progress_notifications.cpp
         sync/session/session.cpp

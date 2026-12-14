@@ -843,6 +843,15 @@ bool SessionImpl::process_flx_bootstrap_message(const DownloadMessage& message)
 }
 
 
+void SessionImpl::clear_incomplete_flx_bootstrap()
+{
+    // Ignore the call if not a flx session or session is not active
+    if (!m_is_flx_sync_session || m_state != State::Active) {
+        return;
+    }
+    m_wrapper.get_flx_pending_bootstrap_store()->clear_incomplete();
+}
+
 void SessionImpl::process_pending_flx_bootstrap()
 {
     // Ignore the call if not a flx session or session is not active

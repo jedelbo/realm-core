@@ -447,10 +447,26 @@ void ClientHistory::integrate_server_changesets(
     util::Logger& logger, const TransactionRef& transact,
     util::UniqueFunction<void(const Transaction&, util::Span<Changeset>)> run_in_write_tr)
 {
-    REALM_ASSERT(incoming_changesets.size() != 0);
     REALM_ASSERT(
         (transact->get_transact_stage() == DB::transact_Writing && batch_state != DownloadBatchState::SteadyState) ||
         (transact->get_transact_stage() == DB::transact_Reading && batch_state == DownloadBatchState::SteadyState));
+
+    // A flexible sync bootstrap can bring nothing new, when the new
+    // subscription set selects nothing that the client does not already have.
+    // It still completes the bootstrap, and brings the download progress.
+    if (incoming_changesets.size() == 0) {
+        REALM_ASSERT(batch_state == DownloadBatchState::LastInBatch);
+        ensure_updated(transact->get_version());            // Throws
+        prepare_for_write();                                // Throws
+        update_sync_progress(progress, downloadable_bytes); // Throws
+        if (run_in_write_tr)
+            run_in_write_tr(*transact, {});
+        // An empty changeset, which is not uploaded
+        VersionID new_version = transact->commit_and_continue_as_read(); // Throws
+        version_info.realm_version = new_version.version;
+        version_info.sync_version = {new_version.version, 0};
+        return;
+    }
     std::vector<Changeset> changesets;
     changesets.resize(incoming_changesets.size()); // Throws
 

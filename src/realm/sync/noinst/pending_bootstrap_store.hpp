@@ -82,6 +82,11 @@ public:
 
     void clear(Transaction& wt, int64_t query_version);
 
+    // Removes the pending bootstrap if not all of its download messages have
+    // arrived. The server sends a bootstrap again from the start in a new
+    // session, so a part of one from an earlier session must not be kept.
+    void clear_incomplete();
+
 private:
     DBRef m_db;
     // The pending_bootstrap_store is tied to the lifetime of a session, so a shared_ptr is not needed

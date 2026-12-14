@@ -764,8 +764,9 @@ public:
         return *m_servers[server_index];
     }
 
+    // A flexible sync session if `flx_sub_store` is set
     Session make_session(int client_index, int server_index, DBRef db, std::string realm_identifier,
-                         Session::Config config = {})
+                         Session::Config config = {}, std::shared_ptr<SubscriptionStore> flx_sub_store = nullptr)
     {
         //  *ClientServerFixture uses the service identifier "/realm-sync" to distinguish Sync
         //  connections, while BaaS does not.
@@ -794,7 +795,7 @@ public:
             config.connection_state_change_listener = fallback_listener;
         }
 
-        return Session{*m_clients[client_index], std::move(db), nullptr, std::move(config)};
+        return Session{*m_clients[client_index], std::move(db), std::move(flx_sub_store), std::move(config)};
     }
 
     Session make_bound_session(int client_index, DBRef db, int server_index, std::string server_path,
@@ -983,6 +984,13 @@ public:
     {
         return MultiClientServerFixture::make_bound_session(0, std::move(db), 0, std::move(server_path),
                                                             std::move(config));
+    }
+
+    Session make_flx_session(DBRef db, std::shared_ptr<SubscriptionStore> flx_sub_store,
+                             std::string server_path = "/test", Session::Config&& config = {})
+    {
+        return MultiClientServerFixture::make_session(0, 0, std::move(db), std::move(server_path), std::move(config),
+                                                      std::move(flx_sub_store));
     }
 
     Session make_bound_session(DBRef db, std::string server_path, std::string signed_user_token,

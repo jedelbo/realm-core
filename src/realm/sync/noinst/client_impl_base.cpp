@@ -1901,6 +1901,9 @@ void Session::send_bind_message()
     std::string empty_access_token;
     if (m_is_flx_sync_session) {
         nlohmann::json bind_json_data;
+        // The server-side Realm, in place of the server path of a
+        // partition-based BIND message
+        bind_json_data["path"] = get_virt_path();
         bind_json_data["sessionReason"] = static_cast<uint64_t>(get_session_reason());
         auto schema_version = get_schema_version();
         // Send 0 if schema is not versioned.
@@ -2432,6 +2435,10 @@ void Session::send_ident_message()
     session_ident_type session_ident = m_ident;
 
     if (m_is_flx_sync_session) {
+        // The server starts any bootstrap from the progress in the IDENT
+        // message. This also returns the subscription set of such a
+        // bootstrap to the Pending state, so that it is sent again.
+        clear_incomplete_flx_bootstrap();
         const auto active_query_set = get_flx_subscription_store()->get_active();
         const auto active_query_body = active_query_set.to_ext_json();
         logger.debug("Sending: IDENT(client_file_ident=%1, client_file_ident_salt=%2, "

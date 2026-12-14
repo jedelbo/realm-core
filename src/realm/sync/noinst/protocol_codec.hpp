@@ -700,13 +700,27 @@ public:
         std::size_t original_size;
     };
 
+    // On a flexible sync connection, these take the place of
+    // `downloadable_bytes` in the DOWNLOAD message.
+    struct FlxDownloadFields {
+        std::int_fast64_t query_version = 0;
+        sync::DownloadBatchState batch_state = sync::DownloadBatchState::SteadyState;
+        double progress_estimate = 1; // From 0 to 1
+    };
+
+    // `flx` must be set on a flexible sync connection, and only there.
     void make_download_message(int protocol_version, OutputBuffer&, session_ident_type session_ident,
                                version_type download_server_version, version_type download_client_version,
                                version_type latest_server_version, salt_type latest_server_version_salt,
                                version_type upload_client_version, version_type upload_server_version,
-                               std::uint_fast64_t downloadable_bytes, std::size_t num_changesets, const char* body,
-                               std::size_t uncompressed_body_size, std::size_t compressed_body_size,
-                               bool body_is_compressed, util::Logger&);
+                               std::uint_fast64_t downloadable_bytes, const std::optional<FlxDownloadFields>& flx,
+                               std::size_t num_changesets, const char* body, std::size_t uncompressed_body_size,
+                               std::size_t compressed_body_size, bool body_is_compressed, util::Logger&);
+
+    // Flexible sync only: the queries of the specified query version (of a
+    // QUERY message) were refused. The session goes on.
+    void make_query_error_message(OutputBuffer&, session_ident_type session_ident, sync::ProtocolError error_code,
+                                  std::string_view message, std::int_fast64_t query_version);
 
     void make_mark_message(OutputBuffer&, session_ident_type session_ident, request_ident_type request_ident);
 
@@ -888,7 +902,11 @@ public:
                 if (path_size == 0) {
                     return report_error(ErrorCodes::SyncProtocolInvariantFailed, "Path size in BIND message is zero");
                 }
-                if (path_size > s_max_path_size) {
+                // On a flexible sync connection, the path is a JSON object
+                // that has the path in it.
+                std::size_t max_path_size =
+                    connection.is_flx_sync_connection() ? s_max_bind_json_size : s_max_path_size;
+                if (path_size > max_path_size) {
                     return report_error(ErrorCodes::SyncProtocolInvariantFailed,
                                         "Path size in BIND message is too large");
                 }
@@ -910,11 +928,39 @@ public:
                 auto scan_server_version = msg.read_next<version_type>();
                 auto scan_client_version = msg.read_next<version_type>();
                 auto latest_server_version = msg.read_next<version_type>();
-                auto latest_server_version_salt = msg.read_next<salt_type>('\n');
+                salt_type latest_server_version_salt;
+                // On a flexible sync connection, the IDENT message also
+                // carries the client's active query version and its queries.
+                std::int_fast64_t query_version = 0;
+                std::string_view query_body;
+                if (connection.is_flx_sync_connection()) {
+                    latest_server_version_salt = msg.read_next<salt_type>();
+                    query_version = msg.read_next<std::int_fast64_t>();
+                    auto query_body_size = msg.read_next<size_t>('\n');
+                    if (query_body_size > s_max_query_body_size) {
+                        return report_error(ErrorCodes::LimitExceeded, "Query in IDENT message is too large");
+                    }
+                    query_body = msg.read_sized_data<std::string_view>(query_body_size);
+                }
+                else {
+                    latest_server_version_salt = msg.read_next<salt_type>('\n');
+                }
 
                 connection.receive_ident_message(session_ident, client_file_ident, client_file_ident_salt,
                                                  scan_server_version, scan_client_version, latest_server_version,
-                                                 latest_server_version_salt); // Throws
+                                                 latest_server_version_salt, query_version,
+                                                 query_body); // Throws
+            }
+            else if (message_type == "query") { // flexible sync only
+                auto session_ident = msg.read_next<session_ident_type>();
+                auto query_version = msg.read_next<std::int_fast64_t>();
+                auto query_body_size = msg.read_next<size_t>('\n');
+                if (query_body_size > s_max_query_body_size) {
+                    return report_error(ErrorCodes::LimitExceeded, "Query in QUERY message is too large");
+                }
+                auto query_body = msg.read_sized_data<std::string_view>(query_body_size);
+
+                connection.receive_query_message(session_ident, query_version, query_body); // Throws
             }
             else if (message_type == "unbind") {
                 auto session_ident = msg.read_next<session_ident_type>('\n');
@@ -960,6 +1006,8 @@ private:
     static constexpr std::size_t s_max_signed_user_token_size = 2048;
     static constexpr std::size_t s_max_client_info_size       = 1024;
     static constexpr std::size_t s_max_path_size              = 1024;
+    static constexpr std::size_t s_max_bind_json_size         = 4096;
+    static constexpr std::size_t s_max_query_body_size        = 16 * 1024 * 1024;
     static constexpr std::size_t s_max_changeset_size         = std::numeric_limits<std::size_t>::max(); // FIXME: What is a reasonable value here?
     static constexpr std::size_t s_max_body_size              = std::numeric_limits<std::size_t>::max();
     // clang-format on

@@ -212,6 +212,7 @@ if(REALM_ENABLE_SYNC)
         test_sync.cpp
         test_sync_auth.cpp
         test_sync_history_migration.cpp
+        test_sync_flx.cpp
         test_sync_history_trimming.cpp
     test_sync_state_realm.cpp
         test_sync_protocol_codec.cpp

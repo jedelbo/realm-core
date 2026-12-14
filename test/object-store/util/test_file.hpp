@@ -118,6 +118,9 @@ public:
         std::function<realm::sync::Server::StateRealmCallback> state_realm_callback;
         std::chrono::seconds history_ttl{0};
         std::chrono::seconds history_trim_interval{1};
+
+        // See realm::sync::Server::Config
+        std::size_t max_download_size = 0x1000000;
     };
 
     SyncServer(const Config& config);

@@ -3,6 +3,9 @@
 #include <realm/util/from_chars.hpp>
 #include <realm/sync/noinst/protocol_codec.hpp>
 
+#include <cmath>
+#include <iomanip>
+#include <locale>
 #include <sstream>
 
 namespace realm::_impl {
@@ -258,7 +261,8 @@ void ServerProtocol::make_download_message(int protocol_version, OutputBuffer& o
                                            version_type download_server_version, version_type download_client_version,
                                            version_type latest_server_version, salt_type latest_server_version_salt,
                                            version_type upload_client_version, version_type upload_server_version,
-                                           std::uint_fast64_t downloadable_bytes, std::size_t num_changesets,
+                                           std::uint_fast64_t downloadable_bytes,
+                                           const std::optional<FlxDownloadFields>& flx, std::size_t num_changesets,
                                            const char* body, std::size_t uncompressed_body_size,
                                            std::size_t compressed_body_size, bool body_is_compressed,
                                            util::Logger& logger)
@@ -267,8 +271,21 @@ void ServerProtocol::make_download_message(int protocol_version, OutputBuffer& o
     // The header of the download message.
     out << "download " << session_ident << " " << download_server_version << " " << download_client_version << " "
         << latest_server_version << " " << latest_server_version_salt << " " << upload_client_version << " "
-        << upload_server_version << " " << downloadable_bytes << " " << int(body_is_compressed) << " "
-        << uncompressed_body_size << " " << compressed_body_size << "\n"; // Throws
+        << upload_server_version << " ";
+    if (flx) {
+        // Four decimals, and in the classic locale, which is what the
+        // client parses. Rounded down, so that it reaches 1 only when the
+        // download is complete.
+        double estimate = std::clamp(std::floor(flx->progress_estimate * 10000) / 10000, 0.0, 1.0);
+        std::ostringstream estimate_out;
+        estimate_out.imbue(std::locale::classic());
+        estimate_out << std::fixed << std::setprecision(4) << estimate;
+        out << flx->query_version << " " << int(flx->batch_state) << " " << estimate_out.str() << " ";
+    }
+    else {
+        out << downloadable_bytes << " ";
+    }
+    out << int(body_is_compressed) << " " << uncompressed_body_size << " " << compressed_body_size << "\n"; // Throws
 
     std::size_t body_size = (body_is_compressed ? compressed_body_size : uncompressed_body_size);
     out.write(body, body_size);
@@ -282,6 +299,17 @@ void ServerProtocol::make_download_message(int protocol_version, OutputBuffer& o
                   download_server_version, download_client_version, latest_server_version, latest_server_version_salt,
                   upload_client_version, upload_server_version, num_changesets, body_is_compressed,
                   uncompressed_body_size, compressed_body_size); // Throws
+}
+
+
+void ServerProtocol::make_query_error_message(OutputBuffer& out, session_ident_type session_ident,
+                                              sync::ProtocolError error_code, std::string_view message,
+                                              std::int_fast64_t query_version)
+{
+    out << "query_error " << int(error_code) << " " << message.size() << " " << session_ident << " " << query_version
+        << "\n";                               // Throws
+    out.write(message.data(), message.size()); // Throws
+    REALM_ASSERT(!out.fail());
 }
 
 

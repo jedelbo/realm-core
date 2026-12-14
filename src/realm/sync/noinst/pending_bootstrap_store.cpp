@@ -223,6 +223,25 @@ void PendingBootstrapStore::clear(Transaction& wt, int64_t query_version)
     m_has_pending = false;
 }
 
+void PendingBootstrapStore::clear_incomplete()
+{
+    if (!m_has_pending)
+        return;
+    auto tr = m_db->start_write();
+    auto bootstrap_table = tr->get_table(m_table);
+    if (bootstrap_table->is_empty()) {
+        m_has_pending = false;
+        return;
+    }
+    auto bootstrap_obj = bootstrap_table->get_object(0);
+    if (!bootstrap_obj.is_null(m_progress))
+        return; // Complete
+    auto query_version = bootstrap_obj.get<int64_t>(m_query_version);
+    m_logger.debug(util::LogCategory::changeset, "Clearing incomplete bootstrap for query version %1", query_version);
+    clear(*tr, query_version);
+    tr->commit();
+}
+
 PendingBootstrapStore::PendingBatch PendingBootstrapStore::peek_pending(Transaction& tr, size_t limit_in_bytes)
 {
     auto bootstrap_table = tr.get_table(m_table);

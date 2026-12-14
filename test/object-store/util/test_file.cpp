@@ -212,6 +212,7 @@ SyncServer::SyncServer(const SyncServer::Config& config)
                    c.history_ttl = config.history_ttl;
                    c.history_trim_interval = config.history_trim_interval;
                    c.history_clock = &m_history_clock;
+                   c.max_download_size = config.max_download_size;
                    c.ssl = config.ssl;
                    if (c.ssl) {
                        c.ssl_certificate_path = test_util::get_test_resource_path() + "test_util_network_ssl_ca.pem";

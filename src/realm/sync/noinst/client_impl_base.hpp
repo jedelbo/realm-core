@@ -934,6 +934,10 @@ private:
     // Processes any pending FLX bootstraps, if one exists. Otherwise this is a noop.
     void process_pending_flx_bootstrap();
 
+    // Discards the part of a FLX bootstrap that was received before the
+    // connection was lost, since the server sends all of it again.
+    void clear_incomplete_flx_bootstrap();
+
     bool client_reset_if_needed();
     void handle_pending_client_reset_acknowledgement();
 

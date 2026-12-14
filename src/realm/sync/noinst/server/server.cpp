@@ -111,6 +111,37 @@ constexpr std::string_view get_old_pbs_websocket_protocol_prefix() noexcept
     return "com.mongodb.realm-sync/";
 }
 
+// Checks that `body` is the JSON of a subscription set as a flexible sync
+// client sends it, in an IDENT or QUERY message: an object that maps each
+// class name to the queries for that class, in a single string. Returns an
+// explanation if it is not.
+std::optional<std::string> check_query_body(std::string_view body)
+{
+    auto json = nlohmann::json::parse(body, nullptr, false); // Throws
+    if (json.is_discarded())
+        return "The queries are not valid JSON";
+    if (!json.is_object())
+        return "The queries are not a JSON object";
+    for (const auto& [class_name, query] : json.items()) {
+        if (!query.is_string())
+            return util::format("The query for class '%1' is not a string", class_name); // Throws
+    }
+    return std::nullopt;
+}
+
+// Finds the server path in the JSON object that a flexible sync client sends
+// in place of it in the BIND message.
+std::optional<std::string> get_path_from_bind_json(std::string_view json_data)
+{
+    auto json = nlohmann::json::parse(json_data, nullptr, false); // Throws
+    if (json.is_discarded() || !json.is_object())
+        return std::nullopt;
+    auto i = json.find("path");
+    if (i == json.end() || !i->is_string())
+        return std::nullopt;
+    return i->get<std::string>(); // Throws
+}
+
 std::string short_token_fmt(const std::string& str, size_t cutoff = 30)
 {
     if (str.size() > cutoff) {
@@ -1397,12 +1428,14 @@ public:
     static constexpr int SERVER_LOG_PROTOCOL_VERSION = 10;
     // Clients with sync protocol version 7 or greater act on the action in JSON_ERROR messages
     static constexpr int JSON_ERROR_ACTION_PROTOCOL_VERSION = 7;
+    // Flexible sync needs the progress estimate in DOWNLOAD messages
+    static constexpr int FLX_MIN_PROTOCOL_VERSION = 12;
 
     SyncConnection(ServerImpl& serv, std::int_fast64_t id, std::unique_ptr<network::Socket>&& socket,
                    std::unique_ptr<network::ssl::Stream>&& ssl_stream,
                    std::unique_ptr<network::ReadAheadBuffer>&& read_ahead_buffer, int client_protocol_version,
-                   std::string client_user_agent, std::string remote_endpoint, std::string appservices_request_id,
-                   std::optional<AccessToken> access_token)
+                   SyncServerMode server_mode, std::string client_user_agent, std::string remote_endpoint,
+                   std::string appservices_request_id, std::optional<AccessToken> access_token)
         : logger_ptr{std::make_shared<util::PrefixLogger>(util::LogCategory::server, make_logger_prefix(id),
                                                           serv.logger_ptr)} // Throws
         , logger{*logger_ptr}
@@ -1413,6 +1446,7 @@ public:
         , m_read_ahead_buffer{std::move(read_ahead_buffer)}
         , m_websocket{*this}
         , m_client_protocol_version{client_protocol_version}
+        , m_server_mode{server_mode}
         , m_client_user_agent{std::move(client_user_agent)}
         , m_remote_endpoint{std::move(remote_endpoint)}
         , m_appservices_request_id{std::move(appservices_request_id)}
@@ -1447,6 +1481,14 @@ public:
     int get_client_protocol_version()
     {
         return m_client_protocol_version;
+    }
+
+    // True if the client asked for flexible sync, rather than partition-based
+    // sync, when it connected. Then the BIND, IDENT and DOWNLOAD messages
+    // carry more, and there are QUERY and QUERY_ERROR messages.
+    bool is_flx_sync_connection() const noexcept
+    {
+        return m_server_mode == SyncServerMode::FLX;
     }
 
     const std::string& get_client_user_agent() const noexcept
@@ -1627,10 +1669,15 @@ public:
     void receive_state_request_message(session_ident_type, SaltedVersion resume_server_version,
                                        std::uint_fast64_t resume_block_index, int min_file_format_version,
                                        int max_file_format_version);
+    // `query_version` and `query_body` are those of the client's active
+    // subscription set on a flexible sync connection, else zero and empty.
     void receive_ident_message(session_ident_type, file_ident_type client_file_ident,
                                salt_type client_file_ident_salt, version_type scan_server_version,
                                version_type scan_client_version, version_type latest_server_version,
-                               salt_type latest_server_version_salt);
+                               salt_type latest_server_version_salt, std::int_fast64_t query_version,
+                               std::string_view query_body);
+
+    void receive_query_message(session_ident_type, std::int_fast64_t query_version, std::string_view query_body);
 
     void receive_upload_message(session_ident_type, version_type progress_client_version,
                                 version_type progress_server_version, version_type locked_server_version,
@@ -1671,6 +1718,8 @@ private:
 
     // The protocol version in use by the connected client.
     const int m_client_protocol_version;
+
+    const SyncServerMode m_server_mode;
 
     // The user agent description passed by the client.
     const std::string m_client_user_agent;
@@ -1976,6 +2025,8 @@ private:
     SteadyTimePoint m_last_activity_at;
     std::string m_remote_endpoint;
     int m_negotiated_protocol_version = 0;
+    // Partition-based or flexible sync, by the protocol that the client asks for
+    SyncServerMode m_server_mode = SyncServerMode::PBS;
 
     void initiate_ssl_handshake()
     {
@@ -2080,6 +2131,7 @@ private:
         ProtocolVersionRanges& protocol_version_ranges = misc_buffers.protocol_version_ranges;
         {
             protocol_version_ranges.clear();
+            m_server_mode = SyncServerMode::PBS;
             util::MemoryInputStream in;
             in.imbue(std::locale::classic());
             in.unsetf(std::ios_base::skipws);
@@ -2092,11 +2144,29 @@ private:
                 // FIXME: Use std::string_view::begins_with() in C++20.
                 const StringData protocol{elem};
                 std::string_view prefix;
-                if (protocol.begins_with(get_pbs_websocket_protocol_prefix()))
+                SyncServerMode mode = SyncServerMode::PBS;
+                if (protocol.begins_with(get_pbs_websocket_protocol_prefix())) {
                     prefix = get_pbs_websocket_protocol_prefix();
-                else if (protocol.begins_with(get_old_pbs_websocket_protocol_prefix()))
+                }
+                else if (protocol.begins_with(get_old_pbs_websocket_protocol_prefix())) {
                     prefix = get_old_pbs_websocket_protocol_prefix();
+                }
+                else if (protocol.begins_with(get_flx_websocket_protocol_prefix())) {
+                    prefix = get_flx_websocket_protocol_prefix();
+                    mode = SyncServerMode::FLX;
+                }
                 if (!prefix.empty()) {
+                    // A connection is either for partition-based or for
+                    // flexible sync, as the client chooses.
+                    if (REALM_UNLIKELY(!protocol_version_ranges.empty() && mode != m_server_mode)) {
+                        logger.error("Protocol version negotiation failed: Client asked for both "
+                                     "partition-based and flexible sync: '%1'",
+                                     value); // Throws
+                        handle_400_bad_request("Protocol version negotiation failed: Both partition-based "
+                                               "and flexible sync protocols asked for\n"); // Throws
+                        return;
+                    }
+                    m_server_mode = mode;
                     auto parse_version = [&](std::string_view str) {
                         in.set_buffer(str.data(), str.data() + str.size());
                         int version = 0;
@@ -2197,18 +2267,32 @@ private:
                 handle_400_bad_request({formatter.data(), formatter.size()});          // Throws
                 return;
             }
+            if (REALM_UNLIKELY(m_server_mode == SyncServerMode::FLX &&
+                               best_match < SyncConnection::FLX_MIN_PROTOCOL_VERSION)) {
+                logger.error("Protocol version negotiation failed: Flexible sync needs protocol version %1 "
+                             "or later (client supports up to %2)",
+                             SyncConnection::FLX_MIN_PROTOCOL_VERSION, best_match); // Throws
+                formatter.reset();
+                formatter << "Protocol version negotiation failed: Flexible sync needs protocol version "
+                          << SyncConnection::FLX_MIN_PROTOCOL_VERSION << " or later\n"; // Throws
+                handle_400_bad_request({formatter.data(), formatter.size()});           // Throws
+                return;
+            }
             m_negotiated_protocol_version = best_match;
-            logger.debug("Received: Sync HTTP request (negotiated_protocol_version=%1)",
-                         m_negotiated_protocol_version); // Throws
+            logger.debug("Received: Sync HTTP request (negotiated_protocol_version=%1, flexible_sync=%2)",
+                         m_negotiated_protocol_version, m_server_mode == SyncServerMode::FLX); // Throws
             formatter.reset();
         }
 
         std::string sec_websocket_protocol_2;
         {
-            std::string_view prefix =
-                m_negotiated_protocol_version < SyncConnection::PBS_FLX_MIGRATION_PROTOCOL_VERSION
-                    ? get_old_pbs_websocket_protocol_prefix()
-                    : get_pbs_websocket_protocol_prefix();
+            std::string_view prefix;
+            if (m_server_mode == SyncServerMode::FLX)
+                prefix = get_flx_websocket_protocol_prefix();
+            else if (m_negotiated_protocol_version < SyncConnection::PBS_FLX_MIGRATION_PROTOCOL_VERSION)
+                prefix = get_old_pbs_websocket_protocol_prefix();
+            else
+                prefix = get_pbs_websocket_protocol_prefix();
             std::ostringstream out;
             out.imbue(std::locale::classic());
             out << prefix << m_negotiated_protocol_version; // Throws
@@ -2250,8 +2334,9 @@ private:
                 user_agent = i->second; // Throws (copy)
         }
 
-        auto handler = [protocol_version = m_negotiated_protocol_version, user_agent = std::move(user_agent),
-                        access_token = std::move(access_token), this](std::error_code ec) mutable {
+        auto handler = [protocol_version = m_negotiated_protocol_version, server_mode = m_server_mode,
+                        user_agent = std::move(user_agent), access_token = std::move(access_token),
+                        this](std::error_code ec) mutable {
             // If the operation is aborted, the socket object may have been destroyed.
             if (ec != util::error::operation_aborted) {
                 if (ec) {
@@ -2261,7 +2346,7 @@ private:
 
                 std::unique_ptr<SyncConnection> sync_conn = std::make_unique<SyncConnection>(
                     m_server, m_id, std::move(m_socket), std::move(m_ssl_stream), std::move(m_read_ahead_buffer),
-                    protocol_version, std::move(user_agent), std::move(m_remote_endpoint),
+                    protocol_version, server_mode, std::move(user_agent), std::move(m_remote_endpoint),
                     get_appservices_request_id(), std::move(access_token)); // Throws
                 SyncConnection& sync_conn_ref = *sync_conn;
                 m_server.add_sync_connection(m_id, std::move(sync_conn));
@@ -2624,6 +2709,10 @@ public:
             if (REALM_LIKELY(!error_occurred())) {
                 if (REALM_LIKELY(ident_message_received())) {
                     // State is WaitForUnbind.
+                    if (REALM_UNLIKELY(!m_query_errors_to_send.empty())) {
+                        send_query_error_message(); // Throws
+                        return;
+                    }
                     bool relayed_alloc = (m_allocated_file_ident.ident != 0);
                     if (REALM_LIKELY(!relayed_alloc)) {
                         // Send DOWNLOAD or MARK.
@@ -2663,6 +2752,19 @@ public:
                           "need_client_file_ident=%3, is_subserver=%4)",
                           path, short_token_fmt(signed_user_token), int(need_client_file_ident),
                           int(is_subserver)); // Throws
+        }
+
+        // A flexible sync client sends a JSON object in place of the path,
+        // which has the path in it. The client's queries choose what of the
+        // Realm at that path it gets.
+        if (m_connection.is_flx_sync_connection()) {
+            std::optional<std::string> path_2 = get_path_from_bind_json(path); // Throws
+            if (!path_2) {
+                logger.error("No path in the JSON of a flexible sync BIND message: %1", path); // Throws
+                error = ProtocolError::illegal_realm_path;
+                return false;
+            }
+            path = std::move(*path_2);
         }
 
         // Paths that differ only by case are the same Realm. On a
@@ -2766,7 +2868,8 @@ public:
     bool receive_ident_message(file_ident_type client_file_ident, salt_type client_file_ident_salt,
                                version_type scan_server_version, version_type scan_client_version,
                                version_type latest_server_version, salt_type latest_server_version_salt,
-                               ProtocolError& error, ProtocolErrorInfo::Action& error_action)
+                               std::int_fast64_t query_version, std::string_view query_body, ProtocolError& error,
+                               ProtocolErrorInfo::Action& error_action)
     {
         // Protocol state must be WaitForIdent
         REALM_ASSERT(!need_client_file_ident());
@@ -2781,6 +2884,25 @@ public:
                      "latest_server_version_salt=%6)",
                      client_file_ident, client_file_ident_salt, scan_server_version, scan_client_version,
                      latest_server_version, latest_server_version_salt); // Throws
+
+        if (m_connection.is_flx_sync_connection()) {
+            logger.debug("IDENT is for query version %1: %2", query_version, query_body); // Throws
+            // The client has synchronized with these queries, so they cannot
+            // be refused as those of a QUERY message can.
+            if (REALM_UNLIKELY(query_version < 0)) {
+                logger.error("Bad query version %1 in IDENT message", query_version); // Throws
+                error = ProtocolError::bad_query;
+                return false;
+            }
+            if (auto problem = check_query_body(query_body)) {              // Throws
+                logger.error("Bad queries in IDENT message: %1", *problem); // Throws
+                error = ProtocolError::bad_query;
+                return false;
+            }
+            m_query_version = query_version;
+            m_query_body = query_body; // Throws
+            m_last_query_version_received = query_version;
+        }
 
         SaltedFileIdent client_file_ident_2 = {client_file_ident, client_file_ident_salt};
         DownloadCursor download_progress = {scan_server_version, scan_client_version};
@@ -3172,6 +3294,42 @@ public:
         return true;
     }
 
+    // Flexible sync only
+    bool receive_query_message(std::int_fast64_t query_version, std::string_view query_body, ProtocolError& error)
+    {
+        // Protocol state must be WaitForUnbind
+        REALM_ASSERT(!m_send_ident_message);
+        REALM_ASSERT(ident_message_received());
+        REALM_ASSERT(!unbind_message_received());
+        REALM_ASSERT(!error_occurred());
+        REALM_ASSERT(!m_error_message_sent);
+
+        logger.debug("Received: QUERY(query_version=%1, query_size=%2, query=\"%3\")", query_version,
+                     query_body.size(), query_body); // Throws
+
+        // Each new subscription set of the client has a higher version
+        if (REALM_UNLIKELY(query_version <= m_last_query_version_received)) {
+            logger.error("Query version %1 in QUERY message is not greater than %2", query_version,
+                         m_last_query_version_received); // Throws
+            error = ProtocolError::bad_query;
+            return false;
+        }
+        m_last_query_version_received = query_version;
+
+        // The client can go on with other subscription sets after one is
+        // refused
+        if (auto problem = check_query_body(query_body)) {                          // Throws
+            logger.error("Refusing query version %1: %2", query_version, *problem); // Throws
+            m_query_errors_to_send.push_back({query_version, std::move(*problem)}); // Throws
+        }
+        else {
+            m_pending_queries.push_back({query_version, std::string(query_body)}); // Throws
+        }
+
+        ensure_enlisted_to_send(); // Throws
+        return true;
+    }
+
     bool receive_mark_message(request_ident_type request_ident, ProtocolError&)
     {
         // Protocol state must be WaitForUnbind
@@ -3321,6 +3479,34 @@ private:
     /// download progress is up to date.
     bool m_one_download_message_sent = false;
 
+    // Flexible sync only. The client's subscription set that the DOWNLOAD
+    // messages are for: its version and its queries (JSON, as in
+    // check_query_body()). From the IDENT message, and then from each QUERY
+    // message when the bootstrap for it has been sent.
+    std::int_fast64_t m_query_version = 0;
+    std::string m_query_body;
+
+    // Flexible sync only. Subscription sets of QUERY messages whose
+    // bootstraps have not been sent, oldest first. The first one's bootstrap
+    // is the next DOWNLOAD messages.
+    struct PendingQuery {
+        std::int_fast64_t version;
+        std::string body;
+    };
+    std::deque<PendingQuery> m_pending_queries;
+
+    // Flexible sync only. The highest query version of the IDENT and QUERY
+    // messages, refused or not.
+    std::int_fast64_t m_last_query_version_received = 0;
+
+    // Flexible sync only. QUERY_ERROR messages to send, for QUERY messages
+    // whose queries were refused.
+    struct QueryError {
+        std::int_fast64_t version;
+        std::string message;
+    };
+    std::deque<QueryError> m_query_errors_to_send;
+
     static std::string make_logger_prefix(session_ident_type session_ident)
     {
         std::ostringstream out;
@@ -3356,8 +3542,13 @@ private:
         if (REALM_UNLIKELY(m_disable_download))
             return;
 
-        bool have_more_to_scan =
-            (last_server_version.version > m_download_progress.server_version || !m_one_download_message_sent);
+        // In flexible sync, the DOWNLOAD messages after a QUERY message are a
+        // bootstrap for its subscription set, even if there is nothing new
+        // to download, and the client must get them before a MARK message.
+        bool is_flx = m_connection.is_flx_sync_connection();
+        bool is_bootstrap = (is_flx && !m_pending_queries.empty());
+        bool have_more_to_scan = (last_server_version.version > m_download_progress.server_version ||
+                                  !m_one_download_message_sent || is_bootstrap);
         if (have_more_to_scan) {
             m_server_file->register_client_access(m_client_file_ident);     // Throws
             const ServerHistory& history = m_server_file->access().history; // Throws
@@ -3369,12 +3560,17 @@ private:
             DownloadCursor download_progress;
             UploadCursor upload_progress = {0, 0};
             std::uint_fast64_t downloadable_bytes = 0;
+            // For the progress estimate of flexible sync. The cache does not
+            // have them, so it is not used in flexible sync.
+            std::uint_fast64_t cumulative_byte_size_current = 0;
+            std::uint_fast64_t cumulative_byte_size_total = 0;
             std::size_t num_changesets;
             std::size_t accum_original_size;
             std::size_t accum_compacted_size;
             ServerProtocol& protocol = get_server_protocol();
-            bool enable_cache = (config.enable_download_bootstrap_cache && m_download_progress.server_version == 0 &&
-                                 m_upload_progress.client_version == 0 && m_upload_threshold.client_version == 0);
+            bool enable_cache =
+                (config.enable_download_bootstrap_cache && !is_flx && m_download_progress.server_version == 0 &&
+                 m_upload_progress.client_version == 0 && m_upload_threshold.client_version == 0);
             DownloadCache& cache = m_server_file->get_download_cache();
             bool fetch_from_cache = (enable_cache && cache.body && end_version == cache.end_version);
             if (fetch_from_cache) {
@@ -3401,8 +3597,6 @@ private:
                 download_progress = m_download_progress;
                 auto fetch_and_compress = [&](std::size_t max_download_size) {
                     DownloadHistoryEntryHandler handler{protocol, out, logger};
-                    std::uint_fast64_t cumulative_byte_size_current;
-                    std::uint_fast64_t cumulative_byte_size_total;
                     bool not_expired = history.fetch_download_info(
                         m_client_file_ident, download_progress, end_version, upload_progress, handler,
                         cumulative_byte_size_current, cumulative_byte_size_total,
@@ -3472,12 +3666,33 @@ private:
                 }
             }
 
+            // In flexible sync, the DOWNLOAD messages of a bootstrap are for
+            // the new query version, and the client integrates them all at
+            // once, when it gets the last one, which is the one that reaches
+            // the end of the history.
+            std::optional<ServerProtocol::FlxDownloadFields> flx;
+            if (is_flx) {
+                flx.emplace();
+                if (is_bootstrap) {
+                    flx->query_version = m_pending_queries.front().version;
+                    bool is_last = (download_progress.server_version == end_version);
+                    flx->batch_state = is_last ? DownloadBatchState::LastInBatch : DownloadBatchState::MoreToCome;
+                }
+                else {
+                    flx->query_version = m_query_version;
+                    flx->batch_state = DownloadBatchState::SteadyState;
+                }
+                flx->progress_estimate = 1;
+                if (downloadable_bytes > 0 && cumulative_byte_size_total > 0)
+                    flx->progress_estimate = double(cumulative_byte_size_current) / cumulative_byte_size_total;
+            }
+
             OutputBuffer& out = m_connection.get_output_buffer();
             protocol.make_download_message(
                 m_connection.get_client_protocol_version(), out, m_session_ident, download_progress.server_version,
                 download_progress.last_integrated_client_version, last_server_version.version,
                 last_server_version.salt, upload_progress.client_version,
-                upload_progress.last_integrated_server_version, downloadable_bytes, num_changesets, body,
+                upload_progress.last_integrated_server_version, downloadable_bytes, flx, num_changesets, body,
                 uncompressed_body_size, compressed_body_size, body_is_compressed, logger); // Throws
 
             m_download_progress = download_progress;
@@ -3485,6 +3700,14 @@ private:
                          m_download_progress.server_version); // Throws
             send_download_message();
             m_one_download_message_sent = true;
+
+            if (flx && flx->batch_state == DownloadBatchState::LastInBatch) {
+                PendingQuery& query = m_pending_queries.front();
+                logger.debug("Bootstrap for query version %1 sent", query.version); // Throws
+                m_query_version = query.version;
+                m_query_body = std::move(query.body);
+                m_pending_queries.pop_front();
+            }
 
             enlist_to_send();
         }
@@ -3659,6 +3882,25 @@ private:
         OutputBuffer& out = m_connection.get_output_buffer();
         protocol.make_mark_message(out, m_session_ident, request_ident); // Throws
         m_connection.initiate_write_output_buffer();                     // Throws
+    }
+
+    void send_query_error_message()
+    {
+        REALM_ASSERT(!m_query_errors_to_send.empty());
+        QueryError query_error = std::move(m_query_errors_to_send.front());
+        m_query_errors_to_send.pop_front();
+
+        logger.debug("Sending: QUERY_ERROR(query_version=%1, message=\"%2\")", query_error.version,
+                     query_error.message); // Throws
+
+        ServerProtocol& protocol = get_server_protocol();
+        OutputBuffer& out = m_connection.get_output_buffer();
+        protocol.make_query_error_message(out, m_session_ident, ProtocolError::bad_query, query_error.message,
+                                          query_error.version); // Throws
+        m_connection.initiate_write_output_buffer();            // Throws
+
+        // Go on with the DOWNLOAD and MARK messages, if any
+        enlist_to_send(); // Throws
     }
 
     void send_alloc_message()
@@ -5334,6 +5576,13 @@ void SyncConnection::receive_state_request_message(session_ident_type session_id
         protocol_error(ProtocolError::unknown_message); // Throws
         return;
     }
+    // A state Realm has all of the server-side Realm, not what the client's
+    // queries select
+    if (REALM_UNLIKELY(is_flx_sync_connection())) {
+        logger.error("STATE_REQUEST message is not allowed in flexible sync"); // Throws
+        protocol_error(ProtocolError::unknown_message);                        // Throws
+        return;
+    }
     auto i = m_sessions.find(session_ident);
     if (REALM_UNLIKELY(i == m_sessions.end())) {
         bad_session_ident("STATE_REQUEST", session_ident); // Throws
@@ -5374,7 +5623,8 @@ void SyncConnection::receive_state_request_message(session_ident_type session_id
 void SyncConnection::receive_ident_message(session_ident_type session_ident, file_ident_type client_file_ident,
                                            salt_type client_file_ident_salt, version_type scan_server_version,
                                            version_type scan_client_version, version_type latest_server_version,
-                                           salt_type latest_server_version_salt)
+                                           salt_type latest_server_version_salt, std::int_fast64_t query_version,
+                                           std::string_view query_body)
 {
     if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
         return;
@@ -5408,9 +5658,46 @@ void SyncConnection::receive_ident_message(session_ident_type session_ident, fil
     auto action = ProtocolErrorInfo::Action::NoAction;
     bool success = sess.receive_ident_message(client_file_ident, client_file_ident_salt, scan_server_version,
                                               scan_client_version, latest_server_version, latest_server_version_salt,
-                                              error, action); // Throws
-    if (REALM_UNLIKELY(!success))                             // Throws
-        protocol_error(error, &sess, action);                 // Throws
+                                              query_version, query_body, error, action); // Throws
+    if (REALM_UNLIKELY(!success))                                                        // Throws
+        protocol_error(error, &sess, action);                                            // Throws
+}
+
+
+void SyncConnection::receive_query_message(session_ident_type session_ident, std::int_fast64_t query_version,
+                                           std::string_view query_body)
+{
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
+    if (REALM_UNLIKELY(!is_flx_sync_connection())) {
+        logger.error("QUERY message on a partition-based sync connection"); // Throws
+        protocol_error(ProtocolError::unknown_message);                     // Throws
+        return;
+    }
+    auto i = m_sessions.find(session_ident);
+    if (REALM_UNLIKELY(i == m_sessions.end())) {
+        bad_session_ident("QUERY", session_ident); // Throws
+        return;
+    }
+    Session& sess = *i->second;
+    if (REALM_UNLIKELY(sess.unbind_message_received())) {
+        message_after_unbind("QUERY", session_ident); // Throws
+        return;
+    }
+    if (REALM_UNLIKELY(sess.error_occurred())) {
+        // Protocol state is SendError or WaitForUnbindErr. In these states, all
+        // messages, other than UNBIND, must be ignored.
+        return;
+    }
+    if (REALM_UNLIKELY(!sess.ident_message_received())) {
+        message_before_ident("QUERY", session_ident); // Throws
+        return;
+    }
+
+    ProtocolError error = {};
+    bool success = sess.receive_query_message(query_version, query_body, error); // Throws
+    if (REALM_UNLIKELY(!success))
+        protocol_error(error, &sess); // Throws
 }
 
 void SyncConnection::receive_upload_message(session_ident_type session_ident, version_type progress_client_version,

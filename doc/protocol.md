@@ -1081,6 +1081,84 @@ NOTE: The `co_id` value replaces the `X-Appservices-Request-Id` value included i
 websocket ACCEPT response HTTP headers, which is used to display the appservices request id
 in the debug log for correlating the client connection to the connection in the server logs.
 
+Flexible sync
+-------------
+
+A client asks for flexible sync, rather than partition-based sync, by the
+protocol it gives in the HTTP request: `com.mongodb.realm-query-sync#<from>-<to>`
+instead of `com.mongodb.realm-sync#<from>-<to>`. The server answers with the
+same, and the whole connection is then for flexible sync. A request that asks
+for both is refused, as is flexible sync before protocol version 12.
+
+A flexible sync session syncs with a server-side Realm as a partition-based
+session does, and the two can sync with the same one. What the client gets of
+it is chosen by its subscription set, which it identifies by a query version
+that increases with each new set. Each set is a JSON object that maps class
+names to the queries for that class, in one string:
+
+    {"Person": "(age > 20) OR (name == \"Joe\")", "Dog": "(TRUEPREDICATE)"}
+
+Note: The server does not filter by the queries yet. A flexible sync client
+gets all of the Realm.
+
+The messages differ from those of partition-based sync as follows.
+
+BIND: `<server path>` is a JSON object, of at most 4096 bytes, in which the
+string `path` is the server path. The client also sends `sessionReason` and
+`schemaVersion`, which the server ignores.
+
+IDENT (client to server): two more parameters after `<latest server version
+salt>`, and a body, which is the client's active subscription set, the one
+that its Realm reflects:
+
+    head  =  'ident'  ...  <latest server version salt>
+                      <query version>  <query body size>
+    body  =  <query body>
+
+STATE_REQUEST: Not allowed. A state Realm has all of the server-side Realm.
+
+DOWNLOAD: `<downloadable bytes>` is replaced by three parameters:
+
+    head  =  'download'  ...  <upload server version>
+             <query version>  <batch state>  <progress estimate>
+             <is body compressed>  ...
+
+`<query version>` is that of the subscription set that the message is for.
+`<progress estimate>` is how much of the download is done, from 0 to 1. Unless
+a bootstrap is in progress (see QUERY), `<batch state>` is 2 (steady state),
+and `<query version>` is that of the active subscription set.
+
+### QUERY
+
+    head  =  'query'  <session ident>  <query version>  <query body size>
+    body  =  <query body>
+
+The client sends a QUERY message for each new subscription set, after the
+IDENT message, in order of query version. The server answers each one with a
+bootstrap: one or more DOWNLOAD messages for the new query version, each with
+`<batch state>` 0 (more to come), but the last, which has 1 (last in batch).
+The client stores them, and integrates them all at once when it gets the
+last one, after which the new subscription set is the active one. A bootstrap
+that has nothing to download is a single DOWNLOAD message without changesets.
+
+The server answers QUERY messages one at a time, in order, and sends no
+[MARK](#mark-1) message while a bootstrap is due.
+
+If the session ends before the last DOWNLOAD message of a bootstrap, the
+client discards those it got. In the next session, the server sends the
+bootstrap again, from the download progress in the IDENT message.
+
+### QUERY_ERROR
+
+    head  =  'query_error'  <error code>  <message size>  <session ident>
+             <query version>
+    body  =  <message>
+
+The server refused the subscription set of a QUERY message. It sends no
+bootstrap for it, and the session goes on. A refused subscription set in an
+IDENT message is a session error (226) instead.
+
+
 Error codes
 -----------
 
