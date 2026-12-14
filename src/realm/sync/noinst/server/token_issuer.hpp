@@ -1,3 +1,6 @@
+// Copyright 2026 Jørgen Edelbo
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef REALM_SYNC_TOKEN_ISSUER_HPP
 #define REALM_SYNC_TOKEN_ISSUER_HPP
 

@@ -1,3 +1,6 @@
+// Copyright 2026 Jørgen Edelbo
+// SPDX-License-Identifier: Apache-2.0
+
 #include <util/event_loop.hpp>
 #include <util/test_file.hpp>
 #include <util/test_utils.hpp>

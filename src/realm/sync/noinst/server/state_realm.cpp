@@ -1,3 +1,6 @@
+// Copyright 2026 Jørgen Edelbo
+// SPDX-License-Identifier: Apache-2.0
+
 #include <realm/sync/noinst/server/state_realm.hpp>
 
 #include <algorithm>

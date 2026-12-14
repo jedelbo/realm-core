@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 #
+# Copyright 2026 Jørgen Edelbo
+# SPDX-License-Identifier: Apache-2.0
+#
 # Run a Realm sync server together with its token issuer.
 #
 #   tools/run-sync-server.sh [start] [options]     start both services

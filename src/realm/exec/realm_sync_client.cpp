@@ -1,3 +1,6 @@
+// Copyright 2026 Jørgen Edelbo
+// SPDX-License-Identifier: Apache-2.0
+
 // realm-sync-client: log in at a token issuer, open a synchronized Realm and
 // read or write a few objects in it.
 //

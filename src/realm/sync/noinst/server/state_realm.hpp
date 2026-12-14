@@ -1,3 +1,6 @@
+// Copyright 2026 Jørgen Edelbo
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef REALM_NOINST_SERVER_STATE_REALM_HPP
 #define REALM_NOINST_SERVER_STATE_REALM_HPP
 

@@ -6,6 +6,8 @@
 
 ![Realm](doc/logo.png)
 
+> **This is a fork.** It is based on [realm/realm-core](https://github.com/realm/realm-core), which MongoDB has deprecated, and has been modified by Jørgen Edelbo since 2026, among other things to revive the sync server. It is not affiliated with or endorsed by MongoDB. The original code and the changes are under the Apache License 2.0 (see [LICENSE](LICENSE)).
+
 Realm is a mobile database that runs directly inside phones, tablets or wearables - check out [realm.io](https://realm.io).
 
 This repository holds the source code for the core database component used by all the Realm Mobile Database products:

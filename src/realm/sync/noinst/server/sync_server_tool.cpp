@@ -1,3 +1,6 @@
+// Copyright 2026 Jørgen Edelbo
+// SPDX-License-Identifier: Apache-2.0
+
 // realm-sync-server: run the Realm sync server.
 //
 //   realm-sync-server --root DIR --public-key FILE [options]

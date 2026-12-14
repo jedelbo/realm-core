@@ -1,3 +1,6 @@
+// Copyright 2026 Jørgen Edelbo
+// SPDX-License-Identifier: Apache-2.0
+
 // realm-token-issuer: manage users and run the token service.
 //
 //   realm-token-issuer add-user    --users FILE --user NAME [--app ID | --all-apps]

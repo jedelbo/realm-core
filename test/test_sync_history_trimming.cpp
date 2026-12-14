@@ -1,3 +1,7 @@
+// Copyright 2020 Realm Inc.
+// Copyright 2026 Jørgen Edelbo
+// SPDX-License-Identifier: Apache-2.0
+
 #include "test.hpp"
 #include "sync_fixtures.hpp"
 #include "util/compare_groups.hpp"
@@ -17,8 +21,8 @@
 
 // Tests of server-side history trimming (ServerHistory::trim_history()),
 // including the expiry of client files that have not been seen for too long.
-// Ported from the server history compaction tests of the old realm-sync
-// repository.
+// Ported from the server history compaction tests that were in this repository
+// until 2021 (test/test_sync_server_history_compaction.cpp).
 
 using namespace realm;
 using namespace realm::sync;
