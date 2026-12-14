@@ -36,6 +36,9 @@ struct RealmJWT {
     int64_t issued_at = 0;
     // Custom user data embedded in the encoded token.
     std::optional<bson::BsonDocument> user_data;
+    // The path of the Realm on the sync server that the token gives access to (the token issuer's "path"
+    // claim).
+    std::optional<std::string> path;
 
     RealmJWT() = default;
     explicit RealmJWT(std::string_view token);

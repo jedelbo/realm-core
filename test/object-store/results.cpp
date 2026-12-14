@@ -1429,7 +1429,7 @@ TEST_CASE("notifications: sync", "[sync][pbs][notifications]") {
     TestSyncManager init_sync_manager({}, {false});
     auto& server = init_sync_manager.sync_server();
 
-    SyncTestFile config(init_sync_manager, "test");
+    SyncTestFile config(init_sync_manager);
     config.schema = Schema{
         {"object",
          {

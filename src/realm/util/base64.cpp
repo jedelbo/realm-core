@@ -120,6 +120,11 @@ std::optional<size_t> base64_decode(Span<const char> input, Span<char> out_buffe
     REALM_ASSERT_EX(out_buffer.size() >= required_buffer_len, out_buffer.size(), required_buffer_len);
     static_cast<void>(required_buffer_len);
 
+    // Nothing to decode. Returning here also keeps the overlap check below
+    // from calling back() on an empty output buffer.
+    if (input.size() == 0)
+        return 0;
+
     // Guard against overlap (so that "restrict" works in the following)
     REALM_ASSERT(input.data() + input.size() <= out_buffer.data() || input.data() > &out_buffer.back());
 

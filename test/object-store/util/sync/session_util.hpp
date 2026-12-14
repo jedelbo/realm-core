@@ -107,12 +107,13 @@ inline void require_no_error(std::shared_ptr<SyncSession>, SyncError error)
 // Many of the optional arguments can be used to pass information about the
 // session back out to the test, or configure the session more precisely.
 template <typename ErrorHandler = decltype(&require_no_error)>
-std::shared_ptr<SyncSession> sync_session(
-    std::shared_ptr<SyncUser> user, const std::string& path, ErrorHandler&& error_handler = &require_no_error,
-    SyncSessionStopPolicy stop_policy = SyncSessionStopPolicy::AfterChangesUploaded,
-    std::string* on_disk_path = nullptr, util::Optional<Schema> schema = none, Realm::Config* out_config = nullptr)
+std::shared_ptr<SyncSession>
+sync_session(std::shared_ptr<SyncUser> user, ErrorHandler&& error_handler = &require_no_error,
+             SyncSessionStopPolicy stop_policy = SyncSessionStopPolicy::AfterChangesUploaded,
+             std::string* on_disk_path = nullptr, util::Optional<Schema> schema = none,
+             Realm::Config* out_config = nullptr)
 {
-    SyncTestFile config(SyncConfig{user, path}, std::move(stop_policy), std::forward<ErrorHandler>(error_handler));
+    SyncTestFile config(SyncConfig{user}, std::move(stop_policy), std::forward<ErrorHandler>(error_handler));
 
     // File should not be deleted when we leave this function
     config.persist();

@@ -19,11 +19,9 @@
 #include <realm/object-store/sync/app_user.hpp>
 
 #include <realm/object-store/sync/app.hpp>
-#include <realm/object-store/sync/app_credentials.hpp>
 #include <realm/object-store/sync/generic_network_transport.hpp>
 #include <realm/object-store/sync/impl/app_metadata.hpp>
 #include <realm/object-store/sync/impl/sync_file.hpp>
-#include <realm/object-store/sync/mongo_client.hpp>
 #include <realm/object-store/sync/sync_manager.hpp>
 
 namespace realm::app {
@@ -86,50 +84,6 @@ SyncUser::State User::state() const
     return m_data.access_token ? SyncUser::State::LoggedIn : SyncUser::State::LoggedOut;
 }
 
-bool User::is_anonymous() const
-{
-    util::CheckedLockGuard lock(m_mutex);
-    return do_is_anonymous();
-}
-
-bool User::do_is_anonymous() const
-{
-    return m_data.access_token && m_data.identities.size() == 1 &&
-           m_data.identities[0].provider_type == app::IdentityProviderAnonymous;
-}
-
-std::string User::device_id() const
-{
-    util::CheckedLockGuard lock(m_mutex);
-    return m_data.device_id;
-}
-
-bool User::has_device_id() const
-{
-    // The server will sometimes send us an all-zero device ID as a way to
-    // explicitly signal that it did not generate a device ID for this login.
-    util::CheckedLockGuard lock(m_mutex);
-    return !m_data.device_id.empty() && m_data.device_id != "000000000000000000000000";
-}
-
-UserProfile User::user_profile() const
-{
-    util::CheckedLockGuard lock(m_mutex);
-    return m_data.profile;
-}
-
-std::vector<UserIdentity> User::identities() const
-{
-    util::CheckedLockGuard lock(m_mutex);
-    return m_data.identities;
-}
-
-std::optional<bson::BsonDocument> User::custom_data() const
-{
-    util::CheckedLockGuard lock(m_mutex);
-    return m_data.access_token.user_data;
-}
-
 std::shared_ptr<App> User::app() const
 {
     util::CheckedLockGuard lock(m_mutex);
@@ -142,21 +96,26 @@ SyncManager* User::sync_manager()
     return m_app ? m_app->sync_manager().get() : nullptr;
 }
 
-app::MongoClient User::mongo_client(const std::string& service_name)
-{
-    util::CheckedLockGuard lock(m_mutex);
-    return app::MongoClient(shared_from_this(), m_app->app_service_client(), service_name);
-}
-
 bool User::access_token_refresh_required() const
 {
     using namespace std::chrono;
     constexpr size_t buffer_seconds = 5; // arbitrary
-    util::CheckedLockGuard lock(m_mutex);
-    const auto now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count() +
-                     m_seconds_to_adjust_time_for_testing.load(std::memory_order_relaxed);
-    const auto threshold = now - buffer_seconds;
-    return m_data.access_token && m_data.access_token.expires_at < static_cast<int64_t>(threshold);
+    std::shared_ptr<App> app;
+    {
+        util::CheckedLockGuard lock(m_mutex);
+        if (!m_data.access_token)
+            return false;
+        const auto now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count() +
+                         m_seconds_to_adjust_time_for_testing.load(std::memory_order_relaxed);
+        const auto threshold = now - buffer_seconds;
+        if (m_data.access_token.expires_at < static_cast<int64_t>(threshold))
+            return true;
+        app = m_app;
+    }
+    // Until the sync route has been fetched from the token issuer, a refresh is
+    // needed, because the refresh request fetches the location first. The
+    // sync manager is asked outside our lock, so the locks never nest.
+    return app && !app->sync_manager()->sync_route().second;
 }
 
 void User::log_out()
@@ -224,8 +183,7 @@ void User::update_backing_data(std::optional<UserData>&& data)
 void User::request_log_out()
 {
     if (auto app = this->app()) {
-        auto new_state = is_anonymous() ? SyncUser::State::Removed : SyncUser::State::LoggedOut;
-        app->m_metadata_store->log_out(m_user_id, new_state);
+        app->m_metadata_store->log_out(m_user_id, SyncUser::State::LoggedOut);
         update_backing_data(app->m_metadata_store->get_user(m_user_id));
     }
 }

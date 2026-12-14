@@ -190,6 +190,22 @@ struct ClientConfig {
     /// For testing purposes only.
     bool disable_upload_activation_delay = false;
 
+    /// A session for a Realm that has never synchronized and has no local
+    /// changes starts by downloading a state Realm, the state of the server
+    /// side Realm at a recent version, if the server has one (see
+    /// `doc/protocol.md`), and synchronizes on from there. Set to true to
+    /// download the whole history instead, as before protocol version 15.
+    /// That fails once the server has trimmed its history.
+    ///
+    /// For testing purposes only.
+    bool disable_state_realm_bootstrap = false;
+
+    /// The file format of state Realms that the client asks for, instead of
+    /// the one it writes Realms in. Zero means the latter.
+    ///
+    /// For testing purposes only.
+    int state_realm_file_format_version = 0;
+
     /// The specified function will be called whenever a PONG message is
     /// received on any connection. The round-trip time in milliseconds will
     /// be pased to the function. The specified function will always be
@@ -202,14 +218,6 @@ struct ClientConfig {
     ///
     /// Testing/debugging feature. Should never be enabled in production.
     bool disable_sync_to_disk = false;
-
-    /// The sync client supports tables without primary keys by synthesizing a
-    /// pk using the client file ident, which means that all changesets waiting
-    /// to be uploaded need to be rewritten with the correct ident the first time
-    /// we connect to the server. The modern server doesn't support this and
-    /// requires pks for all tables, so this is now only applicable to old sync
-    /// tests and so is disabled by default.
-    bool fix_up_object_ids = false;
 };
 
 /// \brief Information about an error causing a session to be temporarily

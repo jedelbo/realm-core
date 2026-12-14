@@ -3,6 +3,8 @@
 #include <realm/util/from_chars.hpp>
 #include <realm/sync/noinst/protocol_codec.hpp>
 
+#include <sstream>
+
 namespace realm::_impl {
 
 using OutputBuffer = util::ResettableExpandableBufferOutputStream;
@@ -47,6 +49,17 @@ void ClientProtocol::make_pbs_ident_message(OutputBuffer& out, session_ident_typ
     out << "ident " << session_ident << " " << client_file_ident.ident << " " << client_file_ident.salt << " "
         << progress.download.server_version << " " << progress.download.last_integrated_client_version << " "
         << progress.latest_server_version.version << " " << progress.latest_server_version.salt << "\n"; // Throws
+    REALM_ASSERT(!out.fail());
+}
+
+void ClientProtocol::make_state_request_message(OutputBuffer& out, session_ident_type session_ident,
+                                                SaltedVersion resume_server_version,
+                                                std::uint_fast64_t resume_block_index, int min_file_format_version,
+                                                int max_file_format_version)
+{
+    out << "state_request " << session_ident << " " << resume_server_version.version << " "
+        << resume_server_version.salt << " " << resume_block_index << " " << min_file_format_version << " "
+        << max_file_format_version << "\n"; // Throws
     REALM_ASSERT(!out.fail());
 }
 
@@ -194,6 +207,18 @@ void ServerProtocol::make_alloc_message(OutputBuffer& out, session_ident_type se
     out << "alloc " << session_ident << " " << file_ident << "\n"; // Throws
 }
 
+void ServerProtocol::make_state_message(OutputBuffer& out, session_ident_type session_ident,
+                                        SaltedVersion server_version, std::uint_fast64_t block_index,
+                                        std::uint_fast64_t num_blocks, std::uint_fast64_t block_size,
+                                        std::uint_fast64_t realm_size, int file_format_version,
+                                        const char* compressed_block, std::size_t compressed_block_size)
+{
+    out << "state " << session_ident << " " << server_version.version << " " << server_version.salt << " "
+        << block_index << " " << num_blocks << " " << block_size << " " << realm_size << " " << file_format_version
+        << " " << compressed_block_size << "\n";        // Throws
+    out.write(compressed_block, compressed_block_size); // Throws
+}
+
 
 /// insert_single_changeset_download_message() inserts a single changeset and
 /// the associated meta data into the output buffer.
@@ -283,6 +308,33 @@ void ServerProtocol::make_error_message(int protocol_version, OutputBuffer& out,
     out << "error " << int(error_code_2) << " " << message_size << " " << int(try_again) << " " << session_ident
         << "\n";                      // Throws
     out.write(message, message_size); // Throws
+}
+
+
+void ServerProtocol::make_json_error_message(OutputBuffer& out, sync::ProtocolError error_code,
+                                             std::string_view message, bool try_again,
+                                             sync::ProtocolErrorInfo::Action action, session_ident_type session_ident,
+                                             std::optional<version_type> last_integrated_client_version)
+{
+    using Action = sync::ProtocolErrorInfo::Action;
+    std::ostringstream action_name;
+    action_name << action; // Throws
+
+    // These are the fields that ClientProtocol::parse_message_received()
+    // requires in a JSON_ERROR message.
+    nlohmann::json body;
+    body["message"] = message;
+    body["tryAgain"] = try_again;
+    body["action"] = action_name.str();
+    body["shouldClientReset"] = (action == Action::ClientReset || action == Action::ClientResetNoRecovery);
+    body["isRecoveryModeDisabled"] = (action == Action::ClientResetNoRecovery);
+    if (last_integrated_client_version)
+        body["lastIntegratedClientVersion"] = *last_integrated_client_version;
+    std::string body_str = body.dump(); // Throws
+
+    out << "json_error " << int(error_code) << " " << body_str.size() << " " << session_ident << "\n"
+        << body_str; // Throws
+    REALM_ASSERT(!out.fail());
 }
 
 

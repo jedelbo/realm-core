@@ -72,9 +72,6 @@ std::ostream& Changeset::print_value(std::ostream& os, const Instruction::Payloa
     switch (value.type) {
         case Type::ObjectValue:
             break;
-        case Type::GlobalKey:
-            os << data.key;
-            break;
         case Type::Erased:
             break;
         case Type::Set:
@@ -510,11 +507,6 @@ std::string Changeset::Printer::primary_key_to_string(const Instruction::Primary
         [&](InternString str) {
             std::stringstream ss;
             ss << "\"" << m_changeset->get_string(str) << "\"";
-            return ss.str();
-        },
-        [&](GlobalKey key) {
-            std::stringstream ss;
-            ss << key;
             return ss.str();
         },
         [&](ObjectId id) {

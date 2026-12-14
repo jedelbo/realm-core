@@ -38,6 +38,28 @@ it has sent the [IDENT](#ident) message, and the server can send
       |                            |
       |  <----- LOG_MESSAGE -----  |
 
+Since protocol version 15, a client whose Realm is empty first asks for a state
+Realm ([STATE_REQUEST](#state_request)) between getting its client file
+identifier and sending its [IDENT](#ident) message. It gets it in blocks
+([STATE](#state)), starts from it, and then goes on as above, from the server
+version of the state Realm:
+
+    Client                      Server
+      |  --------- BIND -------->  |
+      |                            |
+      |  <------- IDENT ---------  |
+      |                            |
+      |  ---- STATE_REQUEST ---->  |
+      |                            |
+      |  <------- STATE ---------  |  (block 0)
+      |  <------- STATE ---------  |  (block 1)
+      |            ...             |
+      |  <------- STATE ---------  |  (last block)
+      |                            |
+      |  -------- IDENT -------->  |
+      |                            |
+      |  <------ DOWNLOAD -------  |
+
 
 Client --> server
 -----------------
@@ -468,60 +490,55 @@ All ALLOC messages must be sent after the [IDENT](#ident) message has been sent.
 
 ### STATE_REQUEST
 
-    head  =  'state_request'  <session ident>  <partial transfer server version>
-              <partial transfer server version salt>  <offset>  <need recent>
-              <min file format version>  <max file format version>
-              <min history schema version>  <max history schema version>
+    head  =  'state_request'  <session ident>
+             <resume server version>  <resume server version salt>
+             <resume block index>
+             <min file format version>  <max file format version>
 
-A STATE_REQUEST message is a request for the server to send one or more
-[STATE](#state) messages containing the state of a Realm. The STATE_REQUEST message
-is sent after a [BIND](#bind) message in which server path is specified. After
-sending a STATE_REQUEST, the client will await [STATE](#state) messages.
-STATE_REQUESTs are used to perform "async open".
+    body  =  none
+
+Since protocol version 15. A STATE_REQUEST message asks the server for a state
+Realm: a copy of the server-side Realm at some server version, which a new
+client can start from instead of downloading the history from the start. The
+server answers with one or more [STATE](#state) messages. A client sends it
+when its Realm is empty: it has never downloaded anything, and its local
+changes, if any, only add tables and columns, as when an application opens a
+Realm with its schema.
+
+The client sends the STATE_REQUEST message after the [BIND](#bind) message,
+once it has a client file identifier (from an [IDENT](#ident-1) message of the
+server if it had none), and before it sends its [IDENT](#ident) message. It
+sends at most one per session. After the last [STATE](#state) message of the
+answer, the client goes on with its [IDENT](#ident) message, with the download
+progress that it now has.
 
 Param: `<session ident>` is the session identifier. STATE_REQUEST messages
-belong to a session. After receipt of the [STATE](#state) message, the session
-can be used for sync.
+belong to a session.
 
-When the client requests a resumption of a previous download, the server will
-resume the download if possible. The server can choose to resume download or to
-initiate a new download.
-
-The partly downloaded state Realm is specified by `<partial transfer server
-version>` and `<partial transfer server version salt>`.  The position from which
-download should be resumed is specified in `<file offset>`.
-
-Param: (`<partial transfer server version>`, `<partial transfer server version
-salt>`) specifies the salted server version of a previously partly downloaded
-state Realm.  This field is used for resumption of state download. The fields
-are zero if there were no previously interrupted partial download.
-
-Param: `<offset>` is used to resume download of an interrupted session.
-<offset> must be either 0 for a request for a complete state Realm or a value
-received as end_offset by a previous [STATE](#state) message before interruption.
-
-Param: `<need recent>` is used to tell the server that the requested state Realm
-must be created by the server after the last backup recovery.
+Param: (`<resume server version>`, `<resume server version salt>`) is the
+salted server version of a state Realm that the client downloaded part of, and
+`<resume block index>` is the index of the first block that it does not have.
+All three are zero when there is nothing to resume. The client keeps a partly
+downloaded state Realm across reconnects, but not across restarts. The server
+resumes the download if its newest state Realm is that one, and otherwise sends
+its newest state Realm from block 0. It may also send it from block 0 when it
+is that one, as when it has made it again, after failing to read it, and the
+bytes may differ. A client that gets block 0 of what it was downloading starts
+over.
 
 Param: `<min file format version>` and `<max file format version>` specify the
-range of file format versions understood by the client. If the server cannot
-produce a Realm file whose file format version is in this range, it must revert
-to behaving as if the latest available state is the initial empty state, and
-then let the client proceed with incremental synchronization from there. It is a
-violation of the protocol if either of these values are negative or greateer
-than 2^32-1. If `<max file format version>` is less than `<min file format
-version>`, the server must behave as if `<max file format version>` had the same
-value as `<min file format version>`.
+range of Realm file format versions that the client can open as they are. They
+are read as 32-bit signed integers, so a message with a value that is not one
+is malformed. A `<max file format version>` that is less than `<min file format
+version>` counts as equal to it. If the server has no state Realm in that range,
+as for any range of negative values, it behaves as if it had none.
 
-Param: `<min history schema version>` and `<max history schema version>` specify
-the range of history schema versions understood by the client. If the server
-cannot produce a Realm file whose history schema version is in this range, it
-must revert to behaving as if the latest available state is the initial empty
-state, and then let the client proceed with incremental synchronization from
-there. It is a violation of the protocol if either of these values are negative
-or greateer than 2^32-1. If `<max history schema version>` is less than `<min
-history schema version>`, the server must behave as if `<max history schema
-version>` had the same value as `<min history schema version>`.
+When the server has no state Realm, and its history goes back to the start, it
+answers with a single [STATE](#state) message that has a server version of
+zero, and the client downloads the history as usual. When the history no longer
+goes back to the start, the server waits for a state Realm before it answers.
+If it has one that the client cannot open, it ends the session with the
+`unsupported_session_feature` error.
 
 
 ### CLIENT_VERSION_REQUEST
@@ -866,61 +883,55 @@ to not send any further messages addressed to this session.
 
 ### STATE
 
-    head = 'state' <session ident> <server version> <server version salt>
-            <begin offset> <end offset> <max offset> <body size>
+    head  =  'state'  <session ident>  <server version>  <server version salt>
+             <block index>  <num blocks>  <block size>  <realm size>
+             <file format version>  <body size>
 
-    body = [ <segment> ... ]
+    body  =  <zlib deflated block>
 
-    <segment> = <segment size> <segment data>
-
-    <segment data> = <zlib deflated part of a Realm consting of at most 64 4k blocks>
-
-The server downloads the state of a Realm to the client by sending one or more
-STATE messages in response to a [STATE_REQUEST](#staterequest) message from the
-client.
+Since protocol version 15. The server sends a state Realm to the client as a
+series of STATE messages, one block in each, in response to a
+[STATE_REQUEST](#state_request) message. The server makes state Realms in the
+background, of the server-side Realm as it is at some server version, and
+keeps the newest one. It makes none when it encrypts its Realm files.
 
 Param: `<session ident>` is the session identifier. STATE messages belong to a
-session. After completion of STATE messages, the session can be used for regular
-synchronization.
+session.
 
 Param: (`<server version>`, `<server version salt>`) is the salted server
-version of the Realm whose state is downloaded in the STATE message.
+version of the state Realm. A server version of zero means that the server has
+no state Realm for the client: all the other parameters are then zero, the body
+is empty, and the client goes on to download the history from the start.
 
-Param: `<begin offset>`, `<end offset>` and `<max offset>` are used for
-progress. They are logical progress numbers whose exact meaning is decided by
-the server. `<begin offset>` represents the range of the data contained in the
-body. `<max offset>` is the highest possible value of `<end offset>`. `<end
-offset>` is equal to `<max offset>` in the last STATE message for a Realm. The
-three offsets have the interpretation as a number of bytes and can be used for
-byte based progress by the client.
+Param: `<block index>` is the index of the block in the body. The server sends
+the blocks in order, starting from 0 or from the `<resume block index>` of the
+[STATE_REQUEST](#state_request) message. `<num blocks>` is the number of
+blocks in the state Realm. The last STATE message of the answer is the one
+whose `<block index>` is `<num blocks>` minus one.
 
-Param: `<file size>` is the total size of the downloaded state file. The file
-size can be used for progress notifications by the client.
+Param: `<block size>` is the uncompressed size of each block but the last one,
+and `<realm size>` is the size of the Realm file. Block `i` is the part of the
+Realm file from offset `i * <block size>`, and the last block holds the rest.
+The client can use these values for progress.
 
-Param: `<file offset>` is the offset in the state file corresponding to the
-beginning of the data in this STATE message. The file offset can be used for
-both resumption of state download and to deliver progress notifications.
+Param: `<file format version>` is the file format version of the Realm file.
 
-Param: `<body size>` is the size of the body.
+Param: `<body size>` is the size of the body, which is the block, deflated by
+zlib.
 
-The body consists of one or more segments. A segment consists of a 4-byte header
-plus segment data. The 4 byte header specifies the size of the segment as an
-unsigned 32 bit integer in network byte order. See `noinst/compression.hpp` for
-a more detailed description of the compressed blocks.
-
-Segment data is a zlib deflated part of a Realm. The part of the Realm consists
-of between 1 and 64 4k blocks. Segments will generally contain 64 blocks, except
-for the last segment in the last STATE message which can be shorter.
-
-The client can build up the entire Realm by concatenating the segments. The
-client can also choose to encrypt the segments before persisting them. The block
-structure is compatible with the encryption structure of a Realm; a segment
-corresponds to a single block of encrypted metadata.
-
-The server will attempt to resume state download if possible. This is specified
-by using the same server version, salt, and offset as the client sent in the
-state request message. The server can always initiate a new state download
-by using a new server version and an offset of 0.
+The client writes the blocks to a temporary file next to its Realm, encrypted
+if its Realm is. When it has all of them, it replaces the contents of its Realm
+with the state Realm, in one write transaction, and takes the download progress
+to be `<server version>`. It keeps the tables and columns of its own that the
+state Realm does not have, and uploads the changesets that added them. If the
+two schemas do not agree, the client reports a schema mismatch and stops, as it
+would when it downloaded the history. If the application has written to the
+Realm in the meantime, the client goes on without the state Realm and downloads
+the history from the start, which ends in a client reset if the server has
+trimmed its history. If anything else fails on the client, it drops what it has
+downloaded, and tries again later with a new [STATE_REQUEST](#state_request). If the client sees blocks of another
+state Realm than the one it has part of, starting at block 0, it drops the part
+it has.
 
 
 ### CLIENT_VERSION
@@ -1012,6 +1023,18 @@ The body of the message will be in JSON format with the following keys currently
     - `shouldClientReset` is a boolean indicating if the error requires a client reset.
     - `action` is a string indicating the action the client should take as result of the
       error.
+    - `lastIntegratedClientVersion` (protocol version 15) is sent with error 222 (client
+      file has expired). It is the upload progress of the client file that the server has
+      recorded: the client version up to which it has integrated the changes of the
+      client, or 0 if it has integrated none. It may be later than the client version of
+      the last changeset, as a client also reports progress past versions that have
+      nothing to upload. The server may have integrated changesets whose acknowledgement (in a
+      [DOWNLOAD](#download) message) never reached the client, and the latest state of the
+      server, from which the client starts again in a client reset, includes them. So the
+      client records this as its upload progress before the reset, and the reset then
+      recovers only the local changes after it. A value that is not past the client's
+      upload progress, or that is beyond its history, is ignored.
+
 If a client received an [JSON_ERROR](#json_error) message, it must send an [UNBIND](#unbind)
 and no other messages back.
 

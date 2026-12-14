@@ -901,8 +901,6 @@ struct MergeUtils {
                 return true;
             case Type::ObjectValue:
                 return true;
-            case Type::GlobalKey:
-                return left.data.key == right.data.key;
             case Type::Int:
                 return left.data.integer == right.data.integer;
             case Type::Bool:

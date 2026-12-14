@@ -23,6 +23,7 @@
 #include <realm/db.hpp>
 #include <realm/object-store/sync/app_config.hpp>
 #include <realm/sync/config.hpp>
+#include <realm/util/ascii_case.hpp>
 #include <realm/util/file.hpp>
 #include <realm/util/hex_dump.hpp>
 #include <realm/util/sha_crypto.hpp>
@@ -299,10 +300,9 @@ bool SyncFileManager::copy_realm_file(const std::string& old_path, const std::st
     return true;
 }
 
-bool SyncFileManager::remove_realm(const std::string& user_id, const std::vector<std::string>& legacy_user_identities,
-                                   const std::string& raw_realm_path, const std::string& partition) const
+bool SyncFileManager::remove_realm(const std::string& user_id, const std::string& raw_realm_path) const
 {
-    auto existing = get_existing_realm_file_path(user_id, legacy_user_identities, raw_realm_path, partition);
+    auto existing = get_existing_realm_file_path(user_id, raw_realm_path);
     if (existing) {
         return remove_realm(*existing);
     }
@@ -330,10 +330,8 @@ static bool try_file_remove(const std::string& path) noexcept
     }
 }
 
-util::Optional<std::string>
-SyncFileManager::get_existing_realm_file_path(const std::string& user_id,
-                                              const std::vector<std::string>& legacy_user_identities,
-                                              const std::string& realm_file_name, const std::string& partition) const
+util::Optional<std::string> SyncFileManager::get_existing_realm_file_path(const std::string& user_id,
+                                                                          const std::string& realm_file_name) const
 {
     std::string preferred_name_without_suffix = preferred_realm_path_without_suffix(user_id, realm_file_name);
     if (try_file_exists(preferred_name_without_suffix)) {
@@ -354,41 +352,12 @@ SyncFileManager::get_existing_realm_file_path(const std::string& user_id,
         return hashed_path;
     }
 
-    // The legacy fallback paths are not applicable to flexible sync
-    if (partition.empty()) {
-        return util::none;
-    }
-
-    // We used to hash the string value of the partition. For compatibility, check that SHA256
-    // hash file name exists, and if it does, continue to use it.
-    if (!partition.empty()) {
-        std::string hashed_partition_path = legacy_hashed_partition_path(user_id, partition);
-        if (try_file_exists(hashed_partition_path)) {
-            return hashed_partition_path;
-        }
-    }
-
-    for (auto& legacy_identity : legacy_user_identities) {
-        // retain support for legacy paths
-        std::string old_path = legacy_realm_file_path(legacy_identity, realm_file_name);
-        if (try_file_exists(old_path)) {
-            return old_path;
-        }
-        // retain support for legacy local identity paths
-        std::string old_local_identity_path = legacy_local_identity_path(legacy_identity, partition);
-        if (try_file_exists(old_local_identity_path)) {
-            return old_local_identity_path;
-        }
-    }
-
     return util::none;
 }
 
-std::string SyncFileManager::realm_file_path(const std::string& user_id,
-                                             const std::vector<std::string>& legacy_user_identities,
-                                             const std::string& realm_file_name, const std::string& partition) const
+std::string SyncFileManager::realm_file_path(const std::string& user_id, const std::string& realm_file_name) const
 {
-    auto existing_path = get_existing_realm_file_path(user_id, legacy_user_identities, realm_file_name, partition);
+    auto existing_path = get_existing_realm_file_path(user_id, realm_file_name);
     if (existing_path) {
         return *existing_path;
     }
@@ -472,66 +441,10 @@ std::string SyncFileManager::fallback_hashed_realm_file_path(const std::string& 
     return hashed_name;
 }
 
-std::string SyncFileManager::legacy_hashed_partition_path(const std::string& user_id,
-                                                          const std::string& partition) const
-{
-    std::array<unsigned char, 32> hash;
-    util::sha256(partition.data(), partition.size(), hash.data());
-    std::string legacy_hashed_file_name = util::hex_dump(hash.data(), hash.size(), "");
-    std::string legacy_partition_path = util::file_path_by_appending_component(
-        get_user_directory_path(user_id), legacy_hashed_file_name + c_realm_file_suffix);
-    return legacy_partition_path;
-}
-
-std::string SyncFileManager::legacy_realm_file_path(const std::string& local_user_identity,
-                                                    const std::string& realm_file_name) const
-{
-    auto path =
-        util::file_path_by_appending_component(m_app_path, c_legacy_sync_directory, util::FilePathType::Directory);
-    path = util::file_path_by_appending_component(path, util::validate_and_clean_path(local_user_identity),
-                                                  util::FilePathType::Directory);
-    path = util::file_path_by_appending_component(path, util::validate_and_clean_path(realm_file_name));
-    return path;
-}
-
-std::string SyncFileManager::legacy_local_identity_path(const std::string& local_user_identity,
-                                                        const std::string& realm_file_name) const
-{
-    auto escaped_file_name = util::validate_and_clean_path(realm_file_name);
-    std::string user_path = get_user_directory_path(local_user_identity);
-    std::string path_name = util::file_path_by_appending_component(user_path, escaped_file_name);
-    std::string path = path_name + c_realm_file_suffix;
-
-    return path;
-}
-
 std::string SyncFileManager::get_user_directory_path(const std::string& user_id) const
 {
     return file_path_by_appending_component(m_app_path, util::validate_and_clean_path(user_id),
                                             util::FilePathType::Directory);
-}
-
-static std::string string_from_partition(std::string_view partition)
-{
-    bson::Bson partition_value = bson::parse(partition);
-    switch (partition_value.type()) {
-        case bson::Bson::Type::Int32:
-            return util::format("i_%1", static_cast<int32_t>(partition_value));
-        case bson::Bson::Type::Int64:
-            return util::format("l_%1", static_cast<int64_t>(partition_value));
-        case bson::Bson::Type::String:
-            return util::format("s_%1", static_cast<std::string>(partition_value));
-        case bson::Bson::Type::ObjectId:
-            return util::format("o_%1", static_cast<ObjectId>(partition_value).to_string());
-        case bson::Bson::Type::Uuid:
-            return util::format("u_%1", static_cast<UUID>(partition_value).to_string());
-        case bson::Bson::Type::Null:
-            return "null";
-        default:
-            throw InvalidArgument(util::format("Unsupported partition key value: '%1'. Only int, string "
-                                               "UUID and ObjectId types are currently supported.",
-                                               partition_value.to_string()));
-    }
 }
 
 std::string SyncFileManager::path_for_realm(const SyncConfig& config,
@@ -539,19 +452,21 @@ std::string SyncFileManager::path_for_realm(const SyncConfig& config,
 {
     auto user = config.user;
     REALM_ASSERT(user);
-    // Attempt to make a nicer filename which will ease debugging when
-    // locating files in the filesystem.
-    auto file_name = [&]() -> std::string {
-        if (custom_file_name) {
-            return *custom_file_name;
-        }
-        if (config.flx_sync_requested) {
-            REALM_ASSERT_DEBUG(config.partition_value.empty());
-            return "flx_sync_default";
-        }
-        return string_from_partition(config.partition_value);
-    }();
-    auto path = realm_file_path(user->user_id(), user->legacy_identities(), file_name, config.partition_value);
+    // The App's directory and the user's id name the directory; the partition names the Realm in it
+    std::string file_name;
+    if (custom_file_name) {
+        file_name = *custom_file_name;
+    }
+    else {
+        SyncConfig::validate_partition(config.partition);
+        // The sync server takes partitions that differ only by case for the same Realm, so they are the same
+        // file here too, whether or not the filesystem is case-sensitive
+        std::string partition = util::to_lower_ascii(config.partition);
+        // A flexible sync Realm has another history than a partition-based Realm of the same partition, so it
+        // needs a file of its own. The ':' cannot be in a partition, so no partition names this file.
+        file_name = config.flx_sync_requested ? "flx:" + partition : partition;
+    }
+    auto path = realm_file_path(user->user_id(), file_name);
     user->track_realm(path);
     return path;
 }

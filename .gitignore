@@ -23,7 +23,7 @@ Realm.xcodeproj
 CMakeScripts
 
 # Ignore build artifacts
-/build*
+/.build*
 /debug*
 /release*
 
@@ -78,23 +78,6 @@ compile_commands.json
 /openssl/
 /realm-core-android-*.tar.gz
 
-# debian/ubuntu builds
-/debian/realm/*
-/debian/librealm/*
-/debian/librealm-dev/*
-/debian/librealm-dev.substvars
-/debian/librealm.substvars
-/debian/realm.substvars
-/debian/files
-/debian/changelog
-/debian/debhelper.log
-/debian/librealm.debhelper.lo
-/debian/librealm-dev.debhelper.log
-
-# Ignore python compiled files
-*.pyc
-/test/android/jni/#Android.mk#
-
 # Swift package manager
 /.swiftpm
 /.build
@@ -104,10 +87,5 @@ compile_commands.json
 node_modules/
 tsconfig.tsbuildinfo
 
-# Baas remote host artifacts
-baas-work-dir/
-ssh_agent_commands.sh
-
-# release script artifacts
-extracted_changelog.md
-pr-body.txt
+# Sync server work area
+sync-server-data

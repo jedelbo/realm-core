@@ -46,9 +46,9 @@ public:
     const ChangesetEncoder& get_instruction_encoder() const noexcept;
 
     void add_class(TableKey tk, StringData table_name, Table::Type table_type = Table::Type::TopLevel) final;
+    void create_object(const Table*, GlobalKey) final;
     void add_class_with_primary_key(TableKey tk, StringData table_name, DataType pk_type, StringData pk_field,
                                     bool nullable, Table::Type table_type) final;
-    void create_object(const Table*, GlobalKey) final;
     void create_object_with_primary_key(const Table*, ObjKey, Mixed) final;
 
     void erase_class(TableKey table_key, StringData table_name, size_t num_tables) final;

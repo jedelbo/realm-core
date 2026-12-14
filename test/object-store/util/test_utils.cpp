@@ -112,7 +112,8 @@ void catch2_ensure_section_run_workaround(bool did_run_a_section, std::string se
     }
 }
 
-std::string encode_fake_jwt(const std::string& in, util::Optional<int64_t> exp, util::Optional<int64_t> iat)
+std::string encode_fake_jwt(const std::string& in, util::Optional<int64_t> exp, util::Optional<int64_t> iat,
+                            util::Optional<std::string> path)
 {
     // by default make a valid expiry time so that the sync session pre check
     // doesn't trigger a token refresh on first open
@@ -127,10 +128,11 @@ std::string encode_fake_jwt(const std::string& in, util::Optional<int64_t> exp, 
     }
 
     std::string unencoded_prefix = nlohmann::json({"alg", "HS256"}).dump();
-    std::string unencoded_body =
-        nlohmann::json(
-            {{"user_data", {{"token", in}}}, {"exp", *exp}, {"iat", *iat}, {"access", {"download", "upload"}}})
-            .dump();
+    nlohmann::json body(
+        {{"user_data", {{"token", in}}}, {"exp", *exp}, {"iat", *iat}, {"access", {"download", "upload"}}});
+    if (path)
+        body["path"] = *path;
+    std::string unencoded_body = body.dump();
 
     std::string encoded_prefix, encoded_body;
     encoded_prefix.resize(util::base64_encoded_size(unencoded_prefix.size()));

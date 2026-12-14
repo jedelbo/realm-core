@@ -111,6 +111,13 @@ public:
         StartImmediately start_immediately = true;
         EnableSSL ssl = false;
         std::string local_dir;
+
+        // See realm::sync::Server::Config. The history is trimmed by a clock
+        // of its own, which advance_history_clock() moves.
+        std::chrono::milliseconds state_realm_interval = std::chrono::seconds(10);
+        std::function<realm::sync::Server::StateRealmCallback> state_realm_callback;
+        std::chrono::seconds history_ttl{0};
+        std::chrono::seconds history_trim_interval{1};
     };
 
     SyncServer(const Config& config);
@@ -136,9 +143,36 @@ public:
         m_now += std::chrono::duration_cast<time_point::duration>(duration).count();
     }
 
+    void advance_history_clock(std::chrono::seconds duration) noexcept
+    {
+        m_history_clock.advance(duration);
+    }
+
+    // The base version of the history of a server-side Realm, which is
+    // nonzero once the history has been trimmed
+    realm::sync::version_type get_history_base_version(const std::string& virt_path);
+
 private:
+    class HistoryClock : public realm::sync::Clock {
+    public:
+        void advance(std::chrono::seconds amount) noexcept
+        {
+            m_now += std::chrono::duration_cast<duration>(amount).count();
+        }
+        time_point now() const noexcept override
+        {
+            return time_point{duration{m_now}};
+        }
+
+    private:
+        // Zero would mean "expired" as a last-seen time
+        std::atomic<duration::rep> m_now{
+            std::chrono::duration_cast<duration>(std::chrono::seconds(1'000'000'000)).count()};
+    };
+
     std::string m_local_root_dir;
     std::shared_ptr<realm::util::Logger> m_logger;
+    HistoryClock m_history_clock;
     realm::sync::Server m_server;
     std::thread m_thread;
     std::string m_url;
@@ -183,7 +217,7 @@ struct TestUser : realm::SyncUser {
     }
     std::string app_id() const noexcept override
     {
-        return "app id";
+        return "app_id";
     }
 
     std::string access_token() const override
@@ -230,16 +264,17 @@ struct SyncTestFile : TestFile {
         schema_mode = realm::SchemaMode::AdditiveExplicit;
     }
 
-    SyncTestFile(TestSyncManager&, std::string name = "", std::string user_name = "test");
+    // Each of these syncs the default partition of the user's App (all users of a TestSyncManager have the same
+    // app id), so files of one test share the Realm on the server unless their sync_config->partition differs.
+    explicit SyncTestFile(TestSyncManager&);
 #if REALM_APP_SERVICES
-    SyncTestFile(OfflineAppSession&, std::string name = "");
+    explicit SyncTestFile(OfflineAppSession&);
 #endif
-    SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::bson::Bson partition,
-                 realm::util::Optional<realm::Schema> schema = realm::util::none);
-    SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::bson::Bson partition,
-                 realm::util::Optional<realm::Schema> schema,
+    explicit SyncTestFile(std::shared_ptr<realm::SyncUser> user,
+                          realm::util::Optional<realm::Schema> schema = realm::util::none);
+    SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::util::Optional<realm::Schema> schema,
                  std::function<realm::SyncSessionErrorHandler>&& error_handler);
-    SyncTestFile(TestSyncManager&, realm::bson::Bson partition, realm::Schema schema);
+    SyncTestFile(TestSyncManager&, realm::Schema schema);
     SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::Schema schema, realm::SyncConfig::FLXSyncEnabled);
 };
 
@@ -319,71 +354,6 @@ private:
     bool m_delete_storage = true;
 };
 
-#if REALM_ENABLE_AUTH_TESTS
-using DeleteApp = realm::util::TaggedBool<struct DeleteAppTag>;
-class TestAppSession {
-public:
-    struct Config {
-        std::shared_ptr<realm::app::GenericNetworkTransport> transport;
-        realm::ReconnectMode reconnect_mode = realm::ReconnectMode::normal;
-        std::shared_ptr<realm::sync::SyncSocketProvider> socket_provider;
-        realm::app::AppConfig::MetadataMode metadata_mode = realm::app::AppConfig::MetadataMode::NoEncryption;
-        std::optional<std::string> base_url;
-        std::optional<std::string> storage_path;
-        // If user_creds are supplied, caller must explicitly call log_in_user() after TestAppSession creation
-        std::optional<realm::app::AppCredentials> user_creds;
-        std::shared_ptr<realm::util::Logger> logger = nullptr;
-    };
-
-    TestAppSession();
-    TestAppSession(realm::AppSession);
-    TestAppSession(realm::AppSession, Config, DeleteApp = true, bool delete_storage = true);
-
-    ~TestAppSession();
-
-    const Config& config() const noexcept
-    {
-        return m_config;
-    }
-    std::shared_ptr<realm::app::App> app() const noexcept
-    {
-        return m_app;
-    }
-    const realm::AppSession& app_session() const noexcept
-    {
-        return *m_app_session;
-    }
-    realm::app::GenericNetworkTransport* transport()
-    {
-        return m_config.transport.get();
-    }
-    const std::shared_ptr<realm::SyncManager>& sync_manager() const
-    {
-        REALM_ASSERT(m_app);
-        return m_app->sync_manager();
-    }
-
-    std::shared_ptr<realm::app::User> current_user() const
-    {
-        REALM_ASSERT(m_app);
-        return m_app->current_user();
-    }
-    realm::StatusWith<realm::app::AppCredentials> create_user_and_log_in();
-    // The user_creds from the Config structure will be used if not provided
-    realm::StatusWith<std::shared_ptr<realm::SyncUser>>
-    log_in_user(std::optional<realm::app::AppCredentials> user_creds = std::nullopt);
-
-    std::vector<realm::bson::BsonDocument> get_documents(realm::app::User& user, const std::string& object_type,
-                                                         size_t expected_count) const;
-
-private:
-    std::unique_ptr<realm::AppSession> m_app_session;
-    Config m_config;
-    bool m_delete_app;
-    bool m_delete_storage;
-    std::shared_ptr<realm::app::App> m_app;
-};
-#endif // REALM_ENABLE_AUTH_TESTS
 
 void set_app_config_defaults(realm::app::AppConfig& app_config,
                              const std::shared_ptr<realm::app::GenericNetworkTransport>& transport);

@@ -61,8 +61,8 @@ TEST_CASE("SyncSession: management by SyncUser", "[sync][session]") {
 
     SECTION("a SyncUser can properly retrieve its owned sessions") {
         auto user = tsm.fake_user();
-        auto session1 = sync_session(user, "/test1a-1");
-        auto session2 = sync_session(user, "/test1a-2");
+        auto session1 = sync_session(user);
+        auto session2 = sync_session(user);
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session1, *session2);
         });
@@ -77,8 +77,8 @@ TEST_CASE("SyncSession: management by SyncUser", "[sync][session]") {
 
     SECTION("a SyncUser properly unbinds its sessions upon logging out") {
         auto user = tsm.fake_user();
-        auto session1 = sync_session(user, "/test1b-1");
-        auto session2 = sync_session(user, "/test1b-2");
+        auto session1 = sync_session(user);
+        auto session2 = sync_session(user);
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session1, *session2);
         });
@@ -95,8 +95,8 @@ TEST_CASE("SyncSession: management by SyncUser", "[sync][session]") {
         auto user = tsm.fake_user();
         user->log_out();
         REQUIRE(user->state() == State::LoggedOut);
-        auto session1 = sync_session(user, "/test1c-1");
-        auto session2 = sync_session(user, "/test1c-2");
+        auto session1 = sync_session(user);
+        auto session2 = sync_session(user);
         // Run the runloop many iterations to see if the sessions spuriously bind.
         spin_runloop();
         REQUIRE(session1->state() == SyncSession::State::Inactive);
@@ -112,8 +112,8 @@ TEST_CASE("SyncSession: management by SyncUser", "[sync][session]") {
 
     SECTION("a SyncUser properly rebinds existing sessions upon logging back in") {
         auto user = tsm.fake_user();
-        auto session1 = sync_session(user, "/test1d-1");
-        auto session2 = sync_session(user, "/test1d-2");
+        auto session1 = sync_session(user);
+        auto session2 = sync_session(user);
         // Make sure the sessions are bound.
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session1, *session2);
@@ -136,15 +136,13 @@ TEST_CASE("SyncSession: management by SyncUser", "[sync][session]") {
     }
 
     SECTION("sessions that were destroyed can be properly recreated when requested again") {
-        const std::string path = "/test1e";
         std::weak_ptr<SyncSession> weak_session;
         std::string on_disk_path;
         util::Optional<SyncConfig> config;
         auto user = tsm.fake_user();
         {
             // Create the session within a nested scope, so we can control its lifetime.
-            auto session = sync_session(
-                user, path, [](auto, auto) {}, SyncSessionStopPolicy::Immediately, &on_disk_path);
+            auto session = sync_session(user, [](auto, auto) {}, SyncSessionStopPolicy::Immediately, &on_disk_path);
             weak_session = session;
             config = session->config();
             REQUIRE(on_disk_path.size() > 0);
@@ -158,8 +156,7 @@ TEST_CASE("SyncSession: management by SyncUser", "[sync][session]") {
 
         // The next time we request it, it'll be created anew.
         // The call to `get_session()` should result in `SyncUser::register_session()` being called.
-        auto session = sync_session(
-            user, path, [](auto, auto) {}, SyncSessionStopPolicy::Immediately, &on_disk_path);
+        auto session = sync_session(user, [](auto, auto) {}, SyncSessionStopPolicy::Immediately, &on_disk_path);
         CHECK(session);
         session = tsm.sync_manager()->get_existing_session(on_disk_path);
         CHECK(session);
@@ -168,8 +165,8 @@ TEST_CASE("SyncSession: management by SyncUser", "[sync][session]") {
     SECTION("a user can create multiple sessions for the same URL") {
         auto user = tsm.fake_user();
         // Note that this should put the sessions at different paths.
-        auto session1 = sync_session(user, "/test");
-        auto session2 = sync_session(user, "/test");
+        auto session1 = sync_session(user);
+        auto session2 = sync_session(user);
         REQUIRE(session1 != session2);
         REQUIRE(session1->path() != session2->path());
     }
@@ -185,7 +182,7 @@ TEST_CASE("sync: log-in", "[sync][session]") {
 
     SECTION("Can log in") {
         std::atomic<int> error_count(0);
-        auto session = sync_session(user, "/test", [&](auto, auto) {
+        auto session = sync_session(user, [&](auto, auto) {
             ++error_count;
         });
 
@@ -207,7 +204,7 @@ TEST_CASE("SyncSession: close() API", "[sync][session]") {
     auto user = tsm.fake_user();
 
     SECTION("Behaves properly when called on session in the 'active' or 'inactive' state") {
-        auto session = sync_session(user, "/test-close-for-active");
+        auto session = sync_session(user);
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
         });
@@ -223,7 +220,7 @@ TEST_CASE("SyncSession: close() API", "[sync][session]") {
     }
 
     SECTION("Close session after it was detached from the SyncManager") {
-        auto session = sync_session(user, "/test-close-after-detach");
+        auto session = sync_session(user);
         session->detach_from_sync_manager();
         REQUIRE_NOTHROW(session->close());
     }
@@ -233,7 +230,7 @@ TEST_CASE("SyncSession: pause()/resume() API", "[sync][session]") {
     TestSyncManager tsm;
     auto user = tsm.fake_user();
 
-    auto session = sync_session(user, "/test-close-for-active");
+    auto session = sync_session(user);
     EventLoop::main().run_until([&] {
         return sessions_are_active(*session);
     });
@@ -286,7 +283,7 @@ TEST_CASE("SyncSession: shutdown_and_wait() API", "[sync][session]") {
     auto user = tsm.fake_user();
 
     SECTION("Behaves properly when called on session in the 'active' or 'inactive' state") {
-        auto session = sync_session(user, "/test-close-for-active");
+        auto session = sync_session(user);
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
         });
@@ -307,8 +304,7 @@ TEST_CASE("SyncSession: internal pause_async API", "[sync][session]") {
     TestSyncManager tsm;
     auto user = tsm.fake_user("close-api-tests-user");
 
-    auto session = sync_session(
-        user, "/test-close-for-active", [](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded);
+    auto session = sync_session(user, [](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded);
     EventLoop::main().run_until([&] {
         return sessions_are_active(*session);
     });
@@ -327,7 +323,7 @@ TEST_CASE("SyncSession: internal pause_async API", "[sync][session]") {
 TEST_CASE("SyncSession: update_configuration()", "[sync][session]") {
     TestSyncManager tsm({}, {false});
     auto user = tsm.fake_user();
-    auto session = sync_session(user, "/update_configuration");
+    auto session = sync_session(user);
 
     SECTION("updates reported configuration") {
         auto config = session->config();
@@ -372,7 +368,7 @@ TEST_CASE("sync: error handling", "[sync][session]") {
         tsm.sync_manager()->set_sync_route("ws://invalid.com:9090", true);
 
         auto user = tsm.fake_user();
-        auto session = sync_session(user, "/test", store_sync_error);
+        auto session = sync_session(user, store_sync_error);
         timed_wait_for(
             [&] {
                 std::lock_guard lock(mutex);
@@ -390,7 +386,7 @@ TEST_CASE("sync: error handling", "[sync][session]") {
     SECTION("reports TLS error as handshake failed") {
         TestSyncManager ssl_sync_manager({}, {StartImmediately{true}, EnableSSL{true}});
         auto user = ssl_sync_manager.fake_user();
-        auto session = sync_session(user, "/test", store_sync_error);
+        auto session = sync_session(user, store_sync_error);
         timed_wait_for(
             [&] {
                 std::lock_guard lock(mutex);
@@ -414,7 +410,7 @@ TEST_CASE("sync: error handling", "[sync][session]") {
 
     SECTION("Doesn't treat unknown system errors as being fatal") {
         auto user = tsm.fake_user();
-        auto session = sync_session(user, "/test", store_sync_error);
+        auto session = sync_session(user, store_sync_error);
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
         });
@@ -434,7 +430,7 @@ TEST_CASE("sync: error handling", "[sync][session]") {
         OfflineAppSession oas;
         auto user = oas.make_user();
 
-        auto session = sync_session(user, "/test", store_sync_error);
+        auto session = sync_session(user, store_sync_error);
         std::string on_disk_path = session->path();
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
@@ -503,7 +499,7 @@ TEST_CASE("sync: stop policy behavior", "[sync][session]") {
 
     auto create_session = [&](SyncSessionStopPolicy stop_policy) {
         auto session = sync_session(
-            user, "/test-dying-state",
+            user,
             [&](auto, auto) {
                 error_handler_invoked = true;
             },
@@ -604,9 +600,8 @@ TEST_CASE("session restart", "[sync][session]") {
     };
 
     auto user = tsm.fake_user();
-    auto session = sync_session(
-        user, "/test-restart", [&](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded, nullptr, schema,
-        &config);
+    auto session =
+        sync_session(user, [&](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded, nullptr, schema, &config);
 
     EventLoop::main().run_until([&] {
         return sessions_are_active(*session);
@@ -639,7 +634,7 @@ TEST_CASE("sync: non-synced metadata table doesn't result in non-additive schema
     ;
     // Create a synced Realm containing a class with two properties.
     {
-        SyncTestFile config1(user, "schema-version-test");
+        SyncTestFile config1(user);
         config1.schema_version = 1;
         config1.schema = Schema{
             {"object",
@@ -654,7 +649,7 @@ TEST_CASE("sync: non-synced metadata table doesn't result in non-additive schema
 
     // Download the existing Realm into a second local file without specifying a schema,
     // mirroring how `openAsync` works.
-    SyncTestFile config2(user, "schema-version-test");
+    SyncTestFile config2(user);
     config2.schema_version = 1;
     {
         auto realm2 = Realm::get_shared_realm(config2);
@@ -665,7 +660,7 @@ TEST_CASE("sync: non-synced metadata table doesn't result in non-additive schema
     // only a single property. This should not result in us trying to remove `property2`,
     // and will throw an exception if it does.
     {
-        SyncTestFile config3(user, "schema-version-test");
+        SyncTestFile config3(user);
         config3.path = config2.path;
         config3.schema_version = 1;
         config3.schema = Schema{

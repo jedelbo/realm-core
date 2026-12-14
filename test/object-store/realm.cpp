@@ -44,12 +44,8 @@
 #include <realm/util/scope_exit.hpp>
 
 #if REALM_ENABLE_SYNC
-#include <util/sync/flx_sync_harness.hpp>
 #include <util/sync/sync_test_utils.hpp>
 #include <util/test_file.hpp>
-#ifdef REALM_ENABLE_AUTH_TESTS
-#include <util/sync/baas_admin_api.hpp>
-#endif // REALM_ENABLE_AUTH_TESTS
 
 #include <realm/object-store/sync/async_open_task.hpp>
 #include <realm/object-store/sync/impl/app_metadata.hpp>
@@ -931,14 +927,14 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
         return;
 
     TestSyncManager tsm;
-    SyncTestFile config(tsm, "default");
+    SyncTestFile config(tsm);
     ObjectSchema object_schema = {"object",
                                   {
                                       {"_id", PropertyType::Int, Property::IsPrimary{true}},
                                       {"value", PropertyType::Int},
                                   }};
     config.schema = Schema{object_schema};
-    SyncTestFile config2(tsm, "default");
+    SyncTestFile config2(tsm);
     config2.schema = config.schema;
 
     std::mutex mutex;
@@ -950,7 +946,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
 
     SECTION("can write a realm file without client file id") {
         ThreadSafeReference realm_ref;
-        SyncTestFile config3(tsm, "default");
+        SyncTestFile config3(tsm);
         config3.schema = config.schema;
         uint64_t client_file_id;
 
@@ -1094,10 +1090,15 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
     }
 
     SECTION("can download multiple Realms at a time") {
-        SyncTestFile config1(tsm, "realm1");
-        SyncTestFile config2(tsm, "realm2");
-        SyncTestFile config3(tsm, "realm3");
-        SyncTestFile config4(tsm, "realm4");
+        // Four Realms of the user's App, one per partition
+        SyncTestFile config1(tsm);
+        config1.sync_config->partition = "realm1";
+        SyncTestFile config2(tsm);
+        config2.sync_config->partition = "realm2";
+        SyncTestFile config3(tsm);
+        config3.sync_config->partition = "realm3";
+        SyncTestFile config4(tsm);
+        config4.sync_config->partition = "realm4";
 
         std::vector<std::shared_ptr<AsyncOpenTask>> tasks = {
             Realm::get_synchronized_realm(config1),
@@ -1133,7 +1134,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
             }
         };
         auto user = std::make_shared<User>("realm", tsm.sync_manager());
-        SyncTestFile config(user, "realm");
+        SyncTestFile config(user);
         auto valid_token = user->access_token();
         user->m_access_token = expired_token;
 
@@ -1173,7 +1174,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
         auto user = std::make_shared<User>("realm", tsm.sync_manager());
         user->m_access_token = expired_token;
         user->m_refresh_token = expired_token;
-        SyncTestFile config(user, "realm");
+        SyncTestFile config(user);
 
         bool got_error = false;
         config.sync_config->error_handler = [&](std::shared_ptr<SyncSession>, SyncError) {
@@ -1280,7 +1281,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
         transport->request_hook = [&](const app::Request& req) -> std::optional<app::Response> {
             static constexpr int CURLE_OPERATION_TIMEDOUT = 28;
             std::lock_guard<std::mutex> lock(mutex);
-            if (req.url.find("/auth/session") != std::string::npos) {
+            if (req.url.find("/session") != std::string::npos) {
                 token_refresh_called = true;
                 if (failure == FailureMode::token_not_authorized) {
                     return app::Response{403, 0, {}, "403 not authorized"};
@@ -1310,7 +1311,7 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
         };
 
         app = app::App::get_app(app::App::CacheMode::Disabled, app_config);
-        SyncTestFile config(app->current_user(), "realm");
+        SyncTestFile config(app->current_user());
         config.sync_config->cancel_waits_on_nonfatal_error = true;
         config.sync_config->error_handler = err_handler;
 
@@ -1450,114 +1451,6 @@ TEST_CASE("Get Realm using Async Open", "[sync][pbs][async open]") {
     _impl::RealmCoordinator::assert_no_open_realms();
 }
 
-#if REALM_ENABLE_AUTH_TESTS
-
-TEST_CASE("Synchronized realm: AutoOpen", "[sync][baas][pbs][async open]") {
-    const auto partition = random_string(100);
-    auto schema = get_default_schema();
-    enum TestMode { expired_at_start, expired_by_websocket, websocket_fails };
-    enum FailureMode { location_fails, token_fails, token_not_authorized };
-
-    auto logger = util::Logger::get_default_logger();
-    auto transport = std::make_shared<HookedTransport<>>();
-    auto socket_provider = std::make_shared<HookedSocketProvider>(logger, "some user agent");
-    std::mutex mutex;
-
-    // Create the app session and get the logged in user identity
-    auto app_session = create_app(minimal_app_config("autoopen-realm", schema));
-    std::string identity;
-    TestAppSession::Config tas_config;
-    {
-        // Keep the app and realm storage
-        TestAppSession session(app_session, {transport, realm::ReconnectMode::normal, socket_provider},
-                               DeleteApp{false}, false);
-        auto user = session.current_user();
-        REQUIRE(user);
-        REQUIRE(user->is_logged_in());
-        identity = user->user_id();
-        tas_config = session.config(); // get config with storage path and user creds populated
-    }
-    REQUIRE_FALSE(identity.empty());
-    TestAppSession session(app_session, tas_config);
-    auto user = session.app()->get_existing_logged_in_user(identity);
-
-    SyncTestFile config(user, partition, schema);
-    config.sync_config->cancel_waits_on_nonfatal_error = true;
-    config.sync_config->error_handler = [&logger](std::shared_ptr<SyncSession> session, SyncError error) {
-        logger->debug("The sync error handler caught an error: '%1' for '%2'", error.status, session->path());
-        // Ignore connection failed non-fatal errors and check for access token refresh unauthorized fatal errors
-        if (error.status.code() == ErrorCodes::SyncConnectFailed) {
-            REQUIRE_FALSE(error.is_fatal);
-            return;
-        }
-        // If it's not SyncConnectFailed, then it should be AuthError
-        REQUIRE(error.status.code() == ErrorCodes::AuthError);
-        REQUIRE(error.is_fatal);
-    };
-
-    bool not_authorized = false;
-    bool token_refresh_called = false;
-    bool location_refresh_called = false;
-
-    FailureMode failure = FailureMode::location_fails;
-
-    transport->request_hook = [&](const app::Request& req) -> std::optional<app::Response> {
-        static constexpr int CURLE_OPERATION_TIMEDOUT = 28;
-        std::lock_guard<std::mutex> lock(mutex);
-        if (req.url.find("/auth/session") != std::string::npos) {
-            token_refresh_called = true;
-            if (failure == FailureMode::token_not_authorized) {
-                return app::Response{403, 0, {}, "403 not authorized"};
-            }
-            if (failure == FailureMode::token_fails) {
-                return app::Response{0, CURLE_OPERATION_TIMEDOUT, {}, "Operation timed out"};
-            }
-        }
-        else if (req.url.find("/location") != std::string::npos) {
-            location_refresh_called = true;
-            if (failure == FailureMode::location_fails) {
-                // Fake "offline/request timed out" custom error response
-                return app::Response{0, CURLE_OPERATION_TIMEDOUT, {}, "Operation timed out"};
-            }
-        }
-        return std::nullopt;
-    };
-
-    socket_provider->websocket_connect_func = [&]() -> std::optional<SocketProviderError> {
-        if (not_authorized) {
-            not_authorized = false; // one shot
-            return SocketProviderError(sync::websocket::WebSocketError::websocket_unauthorized, "403 not authorized");
-        }
-        return SocketProviderError(sync::websocket::WebSocketError::websocket_connection_failed,
-                                   "Operation timed out");
-    };
-
-    auto task = Realm::get_synchronized_realm(config);
-    auto pf = util::make_promise_future<std::exception_ptr>();
-    task->start([&pf](auto ref, auto error) mutable {
-        REQUIRE(!ref);
-        REQUIRE(error);
-        pf.promise.emplace_value(error);
-    });
-
-    auto result = pf.future.get_no_throw();
-    REQUIRE(result.is_ok());
-    REQUIRE(result.get_value());
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        REQUIRE(location_refresh_called);
-        if (failure != FailureMode::location_fails) {
-            REQUIRE(token_refresh_called);
-        }
-    }
-
-    transport->request_hook = nullptr;
-    socket_provider->websocket_connect_func = nullptr;
-    auto r = Realm::get_shared_realm(config);
-    wait_for_download(*r);
-}
-
-#endif // REALM_ENABLE_AUTH_TESTS
 
 TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
     TestSyncManager tsm;
@@ -1568,7 +1461,7 @@ TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
                                   }};
     Schema schema{object_schema};
 
-    SyncTestFile sync_config1(tsm, "default");
+    SyncTestFile sync_config1(tsm);
     sync_config1.schema = schema;
     TestFile local_config1;
     local_config1.schema = schema;
@@ -1583,7 +1476,7 @@ TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
         wait_for_download(*sync_realm1);
 
         // Copy to a new sync config
-        SyncTestFile sync_config2(tsm, "default");
+        SyncTestFile sync_config2(tsm);
         sync_config2.schema = schema;
 
         sync_realm1->convert(sync_config2);
@@ -1661,7 +1554,7 @@ TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
         realm->read_group().get_table("class_object")->create_object_with_primary_key(0);
         realm->commit_transaction();
 
-        SyncTestFile sync_config2(tsm, "default");
+        SyncTestFile sync_config2(tsm);
         sync_config2.schema = schema;
         REQUIRE_EXCEPTION(realm->convert(sync_config2), IllegalOperation,
                           "All client changes must be integrated in server before writing copy");
@@ -1678,7 +1571,7 @@ TEST_CASE("SharedRealm: convert", "[sync][pbs][convert]") {
         realm->read_group().get_table("class_object")->create_object_with_primary_key(0);
         realm->commit_transaction();
 
-        SyncTestFile sync_config2(tsm, "default");
+        SyncTestFile sync_config2(tsm);
         sync_config2.schema = schema;
         auto pf = util::make_promise_future();
         realm->sync_session()->wait_for_upload_completion([&](Status) {
@@ -1707,7 +1600,7 @@ TEST_CASE("SharedRealm: convert - embedded objects", "[sync][pbs][convert][embed
                                     }};
     Schema schema{object_schema, embedded_schema};
 
-    SyncTestFile sync_config1(tsm, "default");
+    SyncTestFile sync_config1(tsm);
     sync_config1.schema = schema;
     TestFile local_config1;
     local_config1.schema = schema;
@@ -1732,7 +1625,7 @@ TEST_CASE("SharedRealm: convert - embedded objects", "[sync][pbs][convert][embed
         wait_for_download(*sync_realm1);
 
         // Copy to a new sync config
-        SyncTestFile sync_config2(tsm, "default");
+        SyncTestFile sync_config2(tsm);
         sync_config2.schema = schema;
 
         sync_realm1->convert(sync_config2);

@@ -15,8 +15,10 @@
 #include <realm/sync/noinst/protocol_codec.hpp>
 #include <realm/sync/noinst/server/access_control.hpp>
 #include <realm/sync/noinst/server/server_dir.hpp>
+#include <realm/util/ascii_case.hpp>
 #include <realm/sync/noinst/server/server_file_access_cache.hpp>
 #include <realm/sync/noinst/server/server_impl_base.hpp>
+#include <realm/sync/noinst/server/state_realm.hpp>
 #include <realm/sync/transform.hpp>
 #include <realm/util/base64.hpp>
 #include <realm/util/bind_ptr.hpp>
@@ -81,7 +83,6 @@ using IntegratableChangesets = ServerHistory::IntegratableChangesets;
 using IntegrationResult = ServerHistory::IntegrationResult;
 using BootstrapError = ServerHistory::BootstrapError;
 using ExtendedIntegrationError = ServerHistory::ExtendedIntegrationError;
-using ClientType = ServerHistory::ClientType;
 using FileIdentAllocSlot = ServerHistory::FileIdentAllocSlot;
 using FileIdentAllocSlots = ServerHistory::FileIdentAllocSlots;
 
@@ -118,6 +119,103 @@ std::string short_token_fmt(const std::string& str, size_t cutoff = 30)
     else {
         return str;
     }
+}
+
+
+// Name of the query parameter in which sync::Client passes the access token in
+// the WebSocket upgrade request.
+constexpr std::string_view g_access_token_query_param = "baas_at";
+
+// Tokens longer than this are rejected before any decoding takes place.
+constexpr std::size_t g_max_access_token_size = 16 * 1024;
+
+// Finds the value of the access token query parameter in a request path, if
+// any. The value is returned still percent-encoded.
+std::optional<std::string_view> find_access_token_query_value(std::string_view path)
+{
+    auto query_begin = path.find('?');
+    if (query_begin == std::string_view::npos)
+        return std::nullopt;
+    std::string_view query = path.substr(query_begin + 1);
+    while (!query.empty()) {
+        auto end = query.find('&');
+        std::string_view param = query.substr(0, end);
+        auto eq = param.find('=');
+        if (eq != std::string_view::npos && param.substr(0, eq) == g_access_token_query_param)
+            return param.substr(eq + 1);
+        if (end == std::string_view::npos)
+            break;
+        query.remove_prefix(end + 1);
+    }
+    return std::nullopt;
+}
+
+// Decodes `%XX` escapes and passes every other character through unchanged.
+// sync::Client sends the token without percent-encoding, so characters such as
+// '+', '/', '=', and ':' must be accepted as they are. Returns nullopt for a
+// malformed escape.
+std::optional<std::string> percent_decode_lenient(std::string_view in)
+{
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        if (in[i] != '%') {
+            out += in[i];
+            continue;
+        }
+        if (i + 2 >= in.size())
+            return std::nullopt;
+        int hi = hex(in[i + 1]), lo = hex(in[i + 2]);
+        if (hi < 0 || lo < 0)
+            return std::nullopt;
+        out += char(hi * 16 + lo);
+        i += 2;
+    }
+    return out;
+}
+
+// Extracts the signed access token from a sync WebSocket upgrade request. The
+// authorization header takes precedence over the query parameter. Returns
+// nullopt if no token is present or if it cannot be decoded.
+std::optional<std::string> extract_access_token(const HTTPRequest& request, const std::string& header_name)
+{
+    if (auto i = request.headers.find(header_name); i != request.headers.end()) {
+        util::Optional<StringData> token = _impl::parse_authorization_header(i->second);
+        if (!token)
+            return std::nullopt;
+        return std::string(*token);
+    }
+    if (auto value = find_access_token_query_value(request.path)) {
+        if (value->empty() || value->size() > 3 * g_max_access_token_size)
+            return std::nullopt;
+        // Valid tokens never contain '%', so decoding is harmless for clients
+        // that do not percent-encode the token.
+        return percent_decode_lenient(*value);
+    }
+    return std::nullopt;
+}
+
+// Returns a copy of the request with any access token replaced, so that the
+// request can be logged without leaking credentials.
+HTTPRequest redact_access_token(const HTTPRequest& request, const std::string& header_name)
+{
+    HTTPRequest copy = request;
+    if (auto i = copy.headers.find(header_name); i != copy.headers.end())
+        i->second = "<redacted>";
+    if (auto value = find_access_token_query_value(copy.path)) {
+        auto pos = std::size_t(value->data() - copy.path.data());
+        copy.path.replace(pos, value->size(), "<redacted>");
+    }
+    return copy;
 }
 
 
@@ -261,6 +359,13 @@ public:
     // Result of integration of changesets from downstream clients
     IntegrationResult integration_result;
 
+    // True if the history is to be trimmed (see ServerHistory::trim_history()),
+    // but not beyond `max_trimmed_version`.
+    bool trim_history = false;
+    version_type max_trimmed_version = 0;
+    std::vector<ServerHistory::ClientAccess> client_accesses;
+    ServerHistory::TrimResult trim_result;
+
     void reset() noexcept
     {
         has_primary_work = false;
@@ -278,6 +383,11 @@ public:
 
         version_info = {};
         integration_result = {};
+
+        trim_history = false;
+        max_trimmed_version = 0;
+        client_accesses.clear();
+        trim_result = {};
     }
 };
 
@@ -422,6 +532,54 @@ private:
 };
 
 
+// ============================ StateRealm ============================
+
+// A state Realm of a server file (see _impl::StateRealmFile), as known by the
+// network event loop thread, which is the only thread that accesses these
+// objects. A state Realm that the server no longer keeps is marked as
+// obsolete, and its file is removed once nobody holds on to it any longer.
+class StateRealm {
+public:
+    const std::string path;
+    const _impl::StateRealmInfo info;
+
+    // False for one made again at the same server version as one that could
+    // not be read. Their bytes may differ (as Realm versions without changes
+    // to sync may have come between), so a client that downloaded part of
+    // the old one must start over.
+    bool resumable = true;
+
+    StateRealm(std::string path, const _impl::StateRealmInfo& info, util::Logger& logger)
+        : path{std::move(path)}
+        , info{info}
+        , m_logger{logger}
+    {
+    }
+
+    ~StateRealm() noexcept
+    {
+        if (!m_obsolete)
+            return;
+        try {
+            m_logger.debug("Removing state Realm '%1'", path); // Throws
+            util::File::try_remove(path);                      // Throws
+        }
+        catch (const std::exception& e) {
+            m_logger.error("Failed to remove state Realm '%1': %2", path, e.what());
+        }
+    }
+
+    void set_obsolete() noexcept
+    {
+        m_obsolete = true;
+    }
+
+private:
+    util::Logger& m_logger;
+    bool m_obsolete = false;
+};
+
+
 // ============================ ServerFile ============================
 
 class ServerFile : public util::RefCountBase {
@@ -480,6 +638,30 @@ public:
 
     DownloadCache& get_download_cache() noexcept;
 
+    // The newest state Realm of this file, or null if there is none (yet).
+    // Hold on to it while it is in use, as it is removed once the server no
+    // longer keeps it, and nobody else holds on to it.
+    std::shared_ptr<const StateRealm> get_state_realm() const noexcept
+    {
+        return m_state_realm;
+    }
+
+    // A session failed to open or read the specified state Realm. If it is
+    // the newest one, it is dropped, and a new one is made.
+    void on_state_realm_unreadable(const StateRealm&);
+
+    // False until it is known whether there is a state Realm, that is, until
+    // the ones left by an earlier run of the server have been looked for.
+    // Always true if the server makes no state Realms.
+    bool state_realms_known() const noexcept;
+
+    // The base version of the history, which is nonzero once it has been
+    // trimmed.
+    version_type get_history_base_version() const noexcept
+    {
+        return m_history_base_version;
+    }
+
     void register_client_access(file_ident_type client_file_ident);
 
     using file_ident_request_type = std::int_fast64_t;
@@ -499,7 +681,7 @@ public:
     // The returned value is a nonzero integer that can be used to cancel the
     // request before the file identifier is delivered using
     // cancel_file_ident_request().
-    auto request_file_ident(FileIdentReceiver&, file_ident_type proxy_file, ClientType) -> file_ident_request_type;
+    auto request_file_ident(FileIdentReceiver&) -> file_ident_request_type;
 
     // Cancel the specified file identifier request.
     //
@@ -526,9 +708,8 @@ public:
     // a session and starts a new session and re-uploads changesets that are known
     // by the ServerFile object but not by the ServerHistory.
     BootstrapError bootstrap_client_session(SaltedFileIdent client_file_ident, DownloadCursor download_progress,
-                                            SaltedVersion server_version, ClientType client_type,
-                                            UploadCursor& upload_progress, version_type& locked_server_version,
-                                            Logger&);
+                                            SaltedVersion server_version, UploadCursor& upload_progress,
+                                            version_type& locked_server_version, Logger&);
 
     // NOTE: This function is executed by the worker thread
     void worker_process_work_unit(WorkerState&);
@@ -554,14 +735,8 @@ private:
     // for which an IDENT message has been received.
     std::map<file_ident_type, Session*> m_identified_sessions;
 
-    // Used when a file used as partial view wants to allocate a client file
-    // identifier from the reference Realm.
-    file_ident_request_type m_file_ident_request = 0;
-
     struct FileIdentRequestInfo {
         FileIdentReceiver* receiver;
-        file_ident_type proxy_file;
-        ClientType client_type;
     };
 
     // When nonempty, it counts towards outstanding blocked work (see
@@ -650,6 +825,61 @@ private:
 
     DownloadCache m_download_cache;
 
+    // The last time each client was seen by this server since the accesses
+    // were last passed to the worker thread to be recorded in the history (see
+    // ServerHistory::trim_history()). Recording them on every access would
+    // take a write transaction, which IDENT and DOWNLOAD otherwise do not need.
+    //
+    // Only accessed by the network event loop thread.
+    std::map<file_ident_type, std::time_t> m_last_client_accesses;
+
+    // When the history of this file is next due to be trimmed. Only accessed by
+    // the network event loop thread.
+    Clock::time_point m_next_history_trim = {};
+
+    // Makes sure that the history is trimmed, and the accesses recorded, also
+    // when nobody uploads.
+    std::optional<network::DeadlineTimer> m_history_trim_timer;
+
+    // Only accessed by the network event loop thread
+    version_type m_history_base_version = 0;
+
+    // The newest state Realm, and the one before it, which is no longer
+    // offered. Null if there is none. Only accessed by the network event loop
+    // thread, as are the other members for state Realms. A session that
+    // downloads one holds on to it, so it is kept until the download is done.
+    std::shared_ptr<StateRealm> m_state_realm;
+    std::shared_ptr<StateRealm> m_previous_state_realm;
+
+    // A state Realm at a server version that the network event loop thread
+    // has not seen yet, as the StateRealmMaker reads the latest version that
+    // the worker thread has committed. It is adopted once the new version is
+    // exposed (see finalize_work_stage_2()), as a client that started from it
+    // would otherwise name a server version that is unknown here.
+    std::shared_ptr<StateRealm> m_pending_state_realm;
+
+    // The server version of the last state Realm that could not be read (see
+    // StateRealm::resumable).
+    std::optional<SaltedVersion> m_unreadable_state_realm_version;
+
+    // True once the state Realms left by an earlier run of the server have
+    // been looked for.
+    bool m_state_realms_scanned = false;
+
+    // True if the last attempt to look for, or make a state Realm failed.
+    // Sessions that wait for one are then told that there is none, as long
+    // as the history has not been trimmed (see start_state_download()).
+    bool m_state_realm_failed = false;
+
+    // True while the StateRealmMaker has a job for this file.
+    bool m_state_realm_job_in_progress = false;
+
+    // No new state Realm is made before this time.
+    SteadyTimePoint m_next_state_realm = {};
+
+    std::optional<network::DeadlineTimer> m_state_realm_timer;
+    bool m_state_realm_timer_armed = false;
+
     void on_changesets_from_downstream_added(std::size_t num_changesets, std::size_t num_bytes);
     void on_work_added();
     void group_unblock_work();
@@ -659,8 +889,19 @@ private:
     /// after a successfull integration of a changeset.
     void resume_download() noexcept;
 
+    void schedule_history_trim_if_due();
+    void arm_history_trim_timer();
+
+    void update_state_realm();
+    void on_state_realm_job_done(_impl::StateRealmMaker::Result);
+    void adopt_state_realm(std::shared_ptr<StateRealm>);
+    void adopt_pending_state_realm();
+    void notify_state_realm_waiters();
+    version_type get_history_trim_limit() const noexcept;
+
     // NOTE: These functions are executed by the worker thread
     void worker_allocate_file_identifiers();
+    void worker_trim_history();
     bool worker_integrate_changes_from_downstream(WorkerState&);
     ServerHistory& get_client_file_history(WorkerState& state, std::unique_ptr<ServerHistory>& hist_ptr,
                                            DBRef& sg_ptr);
@@ -714,6 +955,7 @@ public:
 
     // Overriding members of ServerHistory::Context
     std::mt19937_64& server_history_get_random() noexcept override final;
+    Clock::time_point server_history_get_now() const noexcept override final;
 
 private:
     ServerImpl& m_server;
@@ -796,6 +1038,75 @@ public:
         return m_access_control;
     }
 
+    bool authentication_required() const noexcept
+    {
+        return !m_config.allow_unauthenticated;
+    }
+
+    // Verifies a signed access token presented by a client. Returns the
+    // parsed token if it is acceptable. Otherwise returns nullopt and sets
+    // `reason` to a short description suitable for logging (it never contains
+    // the token or any data from it).
+    std::optional<AccessToken> verify_access_token(const std::optional<std::string>& signed_token,
+                                                   std::string_view& reason) const
+    {
+        REALM_ASSERT(authentication_required());
+        if (!m_has_public_key) {
+            reason = "server has no public key";
+            return std::nullopt;
+        }
+        if (!signed_token || signed_token->empty()) {
+            reason = "no access token";
+            return std::nullopt;
+        }
+        if (signed_token->size() > g_max_access_token_size) {
+            reason = "access token too large";
+            return std::nullopt;
+        }
+        AccessToken::ParseError error = AccessToken::ParseError::none;
+        util::Optional<AccessToken> token;
+        try {
+            token = m_access_control.verify_access_token(*signed_token, &error); // Throws
+        }
+        catch (const std::exception&) {
+            // Never let a malformed token take down the event loop.
+            reason = "access token verification failed";
+            return std::nullopt;
+        }
+        switch (error) {
+            case AccessToken::ParseError::none:
+                break;
+            case AccessToken::ParseError::invalid_base64:
+                reason = "invalid Base64 in access token";
+                return std::nullopt;
+            case AccessToken::ParseError::invalid_json:
+                reason = "invalid JSON in access token";
+                return std::nullopt;
+            case AccessToken::ParseError::invalid_jwt:
+                reason = "invalid JWT format";
+                return std::nullopt;
+            case AccessToken::ParseError::invalid_signature:
+                reason = "access token signature does not match";
+                return std::nullopt;
+        }
+        REALM_ASSERT(token);
+        if (token->token_use && *token->token_use != "access") {
+            // For example a refresh token from realm-token-issuer. It has no
+            // path claim, so it would otherwise count as an admin token.
+            reason = "not an access token";
+            return std::nullopt;
+        }
+        if (token->expires == 0 && m_config.require_token_expiry) {
+            reason = "access token has no expiry";
+            return std::nullopt;
+        }
+        if (token->expired(token_expiration_clock_now())) {
+            reason = "access token expired";
+            return std::nullopt;
+        }
+        return std::optional<AccessToken>(std::move(*token));
+    }
+
     ProtocolVersionRange get_protocol_version_range() const noexcept
     {
         return m_protocol_version_range;
@@ -824,6 +1135,12 @@ public:
     util::ScratchMemory& get_scratch_memory() noexcept
     {
         return m_scratch_memory;
+    }
+
+    // Null if the server makes no state Realms
+    _impl::StateRealmMaker* get_state_realm_maker() noexcept
+    {
+        return m_state_realm_maker ? &*m_state_realm_maker : nullptr;
     }
 
     Worker& get_worker() noexcept
@@ -972,6 +1289,7 @@ public:
 
     // Overriding member functions in _impl::ServerHistory::Context
     std::mt19937_64& server_history_get_random() noexcept override final;
+    Clock::time_point server_history_get_now() const noexcept override final;
 
 private:
     Server::Config m_config;
@@ -979,6 +1297,7 @@ private:
     std::mt19937_64 m_random;
     const std::size_t m_max_upload_backlog;
     const std::string m_root_dir;
+    const bool m_has_public_key;
     const AccessControl m_access_control;
     const ProtocolVersionRange m_protocol_version_range;
 
@@ -998,6 +1317,7 @@ private:
     std::unique_ptr<network::ssl::Context> m_ssl_context;
     ServerFileAccessCache m_file_access_cache;
     Worker m_worker;
+    std::optional<_impl::StateRealmMaker> m_state_realm_maker;
     std::map<std::string, util::bind_ptr<ServerFile>> m_files; // Key is virtual path
     network::Acceptor m_acceptor;
     std::int_fast64_t m_next_conn_id = 0;
@@ -1075,11 +1395,14 @@ public:
     static constexpr int PBS_FLX_MIGRATION_PROTOCOL_VERSION = 8;
     // Clients with sync protocol version less than 10 do not support log messages
     static constexpr int SERVER_LOG_PROTOCOL_VERSION = 10;
+    // Clients with sync protocol version 7 or greater act on the action in JSON_ERROR messages
+    static constexpr int JSON_ERROR_ACTION_PROTOCOL_VERSION = 7;
 
     SyncConnection(ServerImpl& serv, std::int_fast64_t id, std::unique_ptr<network::Socket>&& socket,
                    std::unique_ptr<network::ssl::Stream>&& ssl_stream,
                    std::unique_ptr<network::ReadAheadBuffer>&& read_ahead_buffer, int client_protocol_version,
-                   std::string client_user_agent, std::string remote_endpoint, std::string appservices_request_id)
+                   std::string client_user_agent, std::string remote_endpoint, std::string appservices_request_id,
+                   std::optional<AccessToken> access_token)
         : logger_ptr{std::make_shared<util::PrefixLogger>(util::LogCategory::server, make_logger_prefix(id),
                                                           serv.logger_ptr)} // Throws
         , logger{*logger_ptr}
@@ -1093,6 +1416,7 @@ public:
         , m_client_user_agent{std::move(client_user_agent)}
         , m_remote_endpoint{std::move(remote_endpoint)}
         , m_appservices_request_id{std::move(appservices_request_id)}
+        , m_access_token{std::move(access_token)}
     {
         // Make the output buffer stream throw std::bad_alloc if it fails to
         // expand the buffer
@@ -1134,6 +1458,29 @@ public:
     {
         return m_remote_endpoint;
     }
+
+    // Returns true if the session may proceed with an operation requiring
+    // `privilege` on the Realm at `virt_path`. Always true when the server
+    // runs with `allow_unauthenticated`.
+    bool is_permitted(Privilege privilege, const std::string& virt_path) const noexcept
+    {
+        if (!m_access_token)
+            return !m_server.authentication_required();
+        return m_server.get_access_control().can(*m_access_token, privilege, virt_path);
+    }
+
+    bool is_admin() const noexcept
+    {
+        if (!m_access_token)
+            return !m_server.authentication_required();
+        return m_server.get_access_control().is_admin(*m_access_token);
+    }
+
+    // Closes the connection (asking the client to reconnect) if the access
+    // token has expired. Returns true if the connection may continue. When the
+    // client reconnects it must present a fresh token, or it will be refused
+    // with HTTP 401, which tells it to refresh its credentials.
+    bool check_access_token_not_expired();
 
     const std::shared_ptr<util::Logger>& websocket_get_logger() noexcept final
     {
@@ -1277,6 +1624,9 @@ public:
     void receive_bind_message(session_ident_type, std::string path, std::string signed_user_token,
                               bool need_client_file_ident, bool is_subserver);
 
+    void receive_state_request_message(session_ident_type, SaltedVersion resume_server_version,
+                                       std::uint_fast64_t resume_block_index, int min_file_format_version,
+                                       int max_file_format_version);
     void receive_ident_message(session_ident_type, file_ident_type client_file_ident,
                                salt_type client_file_ident_salt, version_type scan_server_version,
                                version_type scan_client_version, version_type latest_server_version,
@@ -1294,7 +1644,11 @@ public:
 
     void receive_error_message(session_ident_type, int error_code, std::string_view error_body);
 
-    void protocol_error(ProtocolError, Session* = nullptr);
+    // Pass `action` = ClientReset only when the server has lost state that the
+    // client depends on, never for a protocol violation: the client discards
+    // its unsynced changes, or recovers them, without telling the app.
+    void protocol_error(ProtocolError, Session* = nullptr,
+                        ProtocolErrorInfo::Action action = ProtocolErrorInfo::Action::NoAction);
 
     void initiate_soft_close();
 
@@ -1324,6 +1678,15 @@ private:
     const std::string m_remote_endpoint;
 
     const std::string m_appservices_request_id;
+
+    // The verified access token of this connection. Empty if, and only if
+    // the server runs with `allow_unauthenticated`.
+    const std::optional<AccessToken> m_access_token;
+
+    // Fires when m_access_token expires.
+    std::optional<network::DeadlineTimer> m_token_expiry_timer;
+
+    void initiate_token_expiry_timer();
 
     // A queue of sessions that have enlisted for an opportunity to send a
     // message. Sessions will be served in the order that they enlist. A session
@@ -1664,7 +2027,10 @@ private:
     {
         StringData path = request.path;
 
-        logger.debug("HTTP request received, request = %1", request);
+        if (logger.would_log(util::Logger::Level::debug)) {
+            logger.debug("HTTP request received, request = %1",
+                         redact_access_token(request, m_server.get_config().authorization_header_name)); // Throws
+        }
 
         m_is_sending = true;
         m_last_activity_at = steady_clock_now();
@@ -1690,6 +2056,19 @@ private:
             handle_503_service_unavailable(request, "The server does not accept sync "
                                                     "connections"); // Throws
             return;
+        }
+
+        // Authenticate before doing any other work for the client.
+        std::optional<AccessToken> access_token;
+        if (m_server.authentication_required()) {
+            std::string_view reason;
+            access_token = m_server.verify_access_token(
+                extract_access_token(request, m_server.get_config().authorization_header_name), reason); // Throws
+            if (!access_token) {
+                logger.info("Rejecting sync connection: %1", reason);              // Throws
+                handle_text_response(HTTPStatus::Unauthorized, "Unauthorized\n"); // Throws
+                return;
+            }
         }
 
         util::Optional<std::string> sec_websocket_protocol = websocket::read_sec_websocket_protocol(request);
@@ -1854,7 +2233,8 @@ private:
                 logger.error("The header Sec-WebSocket-Key is missing");
             }
 
-            logger.error("The HTTP request with the error is:\n%1", request);
+            logger.error("The HTTP request with the error is:\n%1",
+                         redact_access_token(request, m_server.get_config().authorization_header_name));
             logger.error("Check the proxy configuration and make sure that the "
                          "HTTP request is a valid Websocket request.");
             close_due_to_error(ec);
@@ -1871,7 +2251,7 @@ private:
         }
 
         auto handler = [protocol_version = m_negotiated_protocol_version, user_agent = std::move(user_agent),
-                        this](std::error_code ec) {
+                        access_token = std::move(access_token), this](std::error_code ec) mutable {
             // If the operation is aborted, the socket object may have been destroyed.
             if (ec != util::error::operation_aborted) {
                 if (ec) {
@@ -1882,7 +2262,7 @@ private:
                 std::unique_ptr<SyncConnection> sync_conn = std::make_unique<SyncConnection>(
                     m_server, m_id, std::move(m_socket), std::move(m_ssl_stream), std::move(m_read_ahead_buffer),
                     protocol_version, std::move(user_agent), std::move(m_remote_endpoint),
-                    get_appservices_request_id()); // Throws
+                    get_appservices_request_id(), std::move(access_token)); // Throws
                 SyncConnection& sync_conn_ref = *sync_conn;
                 m_server.add_sync_connection(m_id, std::move(sync_conn));
                 m_server.remove_http_connection(m_id);
@@ -2167,7 +2547,7 @@ public:
     // The session will detach itself from the server file when the deactivation
     // process is initiated, regardless of whether it is initiated by the
     // client, or by calling this function.
-    void initiate_deactivation(ProtocolError error_code)
+    void initiate_deactivation(ProtocolError error_code, ProtocolErrorInfo::Action action)
     {
         REALM_ASSERT(is_session_level_error(error_code));
         REALM_ASSERT(!error_occurred()); // Must only be called once
@@ -2175,8 +2555,14 @@ public:
         // If the UNBIND message has been received, then the client has
         // initiated the deactivation process already.
         if (REALM_LIKELY(!unbind_message_received())) {
+            if (error_code == ProtocolError::client_file_expired && !m_error_last_integrated_client_version &&
+                m_client_file_ident != 0 && m_server_file) {
+                m_error_last_integrated_client_version =
+                    m_server_file->access().history.get_last_integrated_client_version(m_client_file_ident); // Throws
+            }
             detach_from_server_file();
             m_error_code = error_code;
+            m_error_action = action;
             // Protocol state is now SendError
             ensure_enlisted_to_send();
             return;
@@ -2249,8 +2635,13 @@ public:
                     send_alloc_message(); // Throws
                     return;
                 }
-                // State is SendIdent
-                send_ident_message(); // Throws
+                if (m_send_ident_message) {
+                    // State is SendIdent
+                    send_ident_message(); // Throws
+                    return;
+                }
+                // State is SendState
+                send_state_message(); // Throws
                 return;
             }
             // State is SendError
@@ -2274,6 +2665,11 @@ public:
                           int(is_subserver)); // Throws
         }
 
+        // Paths that differ only by case are the same Realm. On a
+        // case-insensitive filesystem they are the same file, so they must
+        // also be the same to the access rules, and the same ServerFile.
+        path = util::to_lower_ascii(path); // Throws
+
         ServerImpl& server = m_connection.get_server();
         _impl::VirtualPathComponents virt_path_components =
             _impl::parse_virtual_path(server.get_root_dir(), path); // Throws
@@ -2287,7 +2683,21 @@ public:
             return false;
         }
 
-        // The user has proper permissions at this stage.
+        // Star topology server clusters are not supported, so no client can
+        // be a subserver.
+        if (REALM_UNLIKELY(is_subserver)) {
+            logger.error("Client declared itself as a subserver, which is not supported (path='%1')",
+                         path); // Throws
+            error = ProtocolError::unsupported_session_feature;
+            return false;
+        }
+
+        if (REALM_UNLIKELY(!m_connection.is_permitted(Privilege::Download, path))) {
+            logger.error("Permission denied (message_type='bind', permission='download', path='%1')",
+                         path); // Throws
+            error = ProtocolError::permission_denied;
+            return false;
+        }
 
         m_server_file = server.get_or_create_file(path); // Throws
 
@@ -2297,7 +2707,6 @@ public:
                     m_connection.get_client_protocol_version(),
                     m_connection.get_client_user_agent()); // Throws
 
-        m_is_subserver = is_subserver;
         if (REALM_LIKELY(!need_client_file_ident)) {
             // Protocol state is now WaitForUnbind
             return true;
@@ -2305,19 +2714,59 @@ public:
 
         // FIXME: We must make a choice about client file ident for read only
         // sessions. They should have a special read-only client file ident.
-        file_ident_type proxy_file = 0; // No proxy
-        ClientType client_type = (is_subserver ? ClientType::subserver : ClientType::regular);
-        m_file_ident_request = m_server_file->request_file_ident(*this, proxy_file, client_type); // Throws
+        m_file_ident_request = m_server_file->request_file_ident(*this); // Throws
         m_send_ident_message = true;
         // Protocol state is now AllocatingIdent
 
         return true;
     }
 
+    bool state_request_received() const noexcept
+    {
+        return m_state_request_received;
+    }
+
+    bool receive_state_request_message(SaltedVersion resume_server_version, std::uint_fast64_t resume_block_index,
+                                       int min_file_format_version, int max_file_format_version, ProtocolError& error)
+    {
+        // Protocol state must be WaitForIdent
+        REALM_ASSERT(!need_client_file_ident());
+        REALM_ASSERT(!m_send_ident_message);
+        REALM_ASSERT(!ident_message_received());
+        REALM_ASSERT(!unbind_message_received());
+        REALM_ASSERT(!error_occurred());
+
+        logger.debug("Received: STATE_REQUEST(resume_server_version=%1, resume_server_version_salt=%2, "
+                     "resume_block_index=%3, min_file_format_version=%4, max_file_format_version=%5)",
+                     resume_server_version.version, resume_server_version.salt, resume_block_index,
+                     min_file_format_version, max_file_format_version); // Throws
+
+        if (REALM_UNLIKELY(m_state_request_received)) {
+            logger.error("Received second STATE_REQUEST message for session"); // Throws
+            error = ProtocolError::bad_message_order;
+            return false;
+        }
+        m_state_request_received = true;
+        m_state_download.emplace();
+        m_state_download->resume_server_version = resume_server_version;
+        m_state_download->resume_block_index = resume_block_index;
+        m_state_download->min_file_format_version = min_file_format_version;
+        m_state_download->max_file_format_version = std::max(min_file_format_version, max_file_format_version);
+        start_state_download(); // Throws
+        return true;
+    }
+
+    // Called by the ServerFile when its state Realms change, or become known.
+    void on_state_realm_update()
+    {
+        if (m_state_download && !m_state_download->chosen && !error_occurred() && !unbind_message_received())
+            start_state_download(); // Throws
+    }
+
     bool receive_ident_message(file_ident_type client_file_ident, salt_type client_file_ident_salt,
                                version_type scan_server_version, version_type scan_client_version,
                                version_type latest_server_version, salt_type latest_server_version_salt,
-                               ProtocolError& error)
+                               ProtocolError& error, ProtocolErrorInfo::Action& error_action)
     {
         // Protocol state must be WaitForIdent
         REALM_ASSERT(!need_client_file_ident());
@@ -2336,19 +2785,24 @@ public:
         SaltedFileIdent client_file_ident_2 = {client_file_ident, client_file_ident_salt};
         DownloadCursor download_progress = {scan_server_version, scan_client_version};
         SaltedVersion server_version_2 = {latest_server_version, latest_server_version_salt};
-        ClientType client_type = (m_is_subserver ? ClientType::subserver : ClientType::regular);
         UploadCursor upload_threshold = {0, 0};
         version_type locked_server_version = 0;
         BootstrapError error_2 =
             m_server_file->bootstrap_client_session(client_file_ident_2, download_progress, server_version_2,
-                                                    client_type, upload_threshold, locked_server_version,
-                                                    logger); // Throws
+                                                    upload_threshold, locked_server_version, logger); // Throws
+        // All bootstrap errors, other than the protocol violations, mean that
+        // the client has state that the server has lost (or expired), so the
+        // client can only go on by a client reset.
+        error_action = ProtocolErrorInfo::Action::ClientReset;
         switch (error_2) {
             case BootstrapError::no_error:
+                error_action = ProtocolErrorInfo::Action::NoAction;
                 break;
             case BootstrapError::client_file_expired:
                 logger.warn("Client (%1) expired", client_file_ident); // Throws
                 error = ProtocolError::client_file_expired;
+                m_error_last_integrated_client_version =
+                    m_server_file->access().history.get_last_integrated_client_version(client_file_ident); // Throws
                 return false;
             case BootstrapError::bad_client_file_ident:
                 logger.error("Bad client file ident (%1) in IDENT message",
@@ -2364,6 +2818,12 @@ public:
                 logger.error("Bad download progress server version in IDENT message"); // Throws
                 error = ProtocolError::bad_server_version;
                 return false;
+            case BootstrapError::download_before_history_base:
+                logger.error("Download progress server version in IDENT message precedes the base "
+                             "of the client's history"); // Throws
+                error = ProtocolError::bad_server_version;
+                error_action = ProtocolErrorInfo::Action::NoAction;
+                return false;
             case BootstrapError::bad_download_client_version:
                 logger.error("Bad download progress client version in IDENT message"); // Throws
                 error = ProtocolError::bad_client_version;
@@ -2372,14 +2832,14 @@ public:
                 logger.error("Bad server version (message_type='ident')"); // Throws
                 error = ProtocolError::bad_server_version;
                 return false;
+            case BootstrapError::server_version_before_download:
+                logger.error("Latest server version in IDENT message precedes the download progress"); // Throws
+                error = ProtocolError::bad_server_version;
+                error_action = ProtocolErrorInfo::Action::NoAction;
+                return false;
             case BootstrapError::bad_server_version_salt:
                 logger.error("Bad server version salt in IDENT message"); // Throws
                 error = ProtocolError::diverging_histories;
-                return false;
-            case BootstrapError::bad_client_type:
-                logger.error("Bad client type (%1) in IDENT message", int(client_type)); // Throws
-                error = ProtocolError::bad_client_file_ident; // FIXME: Introduce new protocol-level error
-                                                              // `bad_client_type`.
                 return false;
         }
 
@@ -2430,8 +2890,12 @@ public:
                                               client_file_ident); // Throws
         }
 
+        // A client may give up a download of a state Realm, and sync from
+        // where it is
+        m_state_download.reset();
+
         // Protocol  state is now WaitForUnbind
-        enlist_to_send();
+        ensure_enlisted_to_send();
         return true;
     }
 
@@ -2450,6 +2914,21 @@ public:
                       "locked_server_version=%3, num_changesets=%4)",
                       progress_client_version, progress_server_version, locked_server_version,
                       upload_changesets.size()); // Throws
+
+        // UPLOAD permission is only checked if there are actually changesets in
+        // the UPLOAD message. If the UPLOAD message is empty, it means only
+        // that the client is reporting its download progress to the server, so
+        // we want to react to that, such that history can be compacted, even
+        // for read-only clients.
+        if (!upload_changesets.empty()) {
+            const std::string& virt_path = m_server_file->get_virt_path();
+            if (REALM_UNLIKELY(!m_connection.is_permitted(Privilege::Upload, virt_path))) {
+                logger.error("Permission denied (message_type='upload', permission='upload', path='%1')",
+                             virt_path); // Throws
+                error = ProtocolError::permission_denied;
+                return false;
+            }
+        }
 
         // We are unable to reproduce the cursor object for the upload progress
         // when the protocol version is less than 29, because the client does
@@ -2760,7 +3239,6 @@ private:
     util::bind_ptr<ServerFile> m_server_file;
 
     bool m_disable_download = false;
-    bool m_is_subserver = false;
 
     using file_ident_request_type = ServerFile::file_ident_request_type;
 
@@ -2776,6 +3254,11 @@ private:
 
     // Zero until initiate_deactivation() is called.
     ProtocolError m_error_code = {};
+    // What the client is asked to do about `m_error_code`.
+    ProtocolErrorInfo::Action m_error_action = ProtocolErrorInfo::Action::NoAction;
+    // Sent with `client_file_expired`, so that a client reset recovers only
+    // the changes that the server has not integrated.
+    std::optional<version_type> m_error_last_integrated_client_version;
 
     // The current point of progression of the download process. Set to (<server
     // version>, <client version>) of the IDENT message when the IDENT message
@@ -2809,6 +3292,27 @@ private:
     bool m_send_ident_message = false;
     bool m_unbind_message_received = false;
     bool m_error_message_sent = false;
+
+    // The download of a state Realm that was asked for by a STATE_REQUEST
+    // message. It goes from the STATE_REQUEST message until the last STATE
+    // message for it has been sent.
+    struct StateDownload {
+        SaltedVersion resume_server_version;
+        std::uint_fast64_t resume_block_index = 0;
+        int min_file_format_version = 0;
+        int max_file_format_version = 0;
+
+        // True once it is known what to send: a state Realm, or the news that
+        // there is none (if `state_realm` is null).
+        bool chosen = false;
+
+        std::shared_ptr<const StateRealm> state_realm;
+        std::optional<_impl::StateRealmFile> file;
+        std::uint_fast64_t next_block_index = 0;
+        std::vector<char> buffer;
+    };
+    std::optional<StateDownload> m_state_download;
+    bool m_state_request_received = false;
 
     /// m_one_download_message_sent denotes whether at least one DOWNLOAD message
     /// has been sent in the current session. The variable is used to ensure
@@ -2903,16 +3407,19 @@ private:
                         m_client_file_ident, download_progress, end_version, upload_progress, handler,
                         cumulative_byte_size_current, cumulative_byte_size_total,
                         max_download_size); // Throws
-                    REALM_ASSERT(upload_progress.client_version >= download_progress.last_integrated_client_version);
                     SyncConnection& conn = get_connection();
+                    // Without `upload_progress`, as the client file entry has
+                    // expired
                     if (REALM_UNLIKELY(!not_expired)) {
                         logger.debug("History scanning failed: Client file entry "
                                      "expired during session"); // Throws
-                        conn.protocol_error(ProtocolError::client_file_expired, this);
+                        conn.protocol_error(ProtocolError::client_file_expired, this,
+                                            ProtocolErrorInfo::Action::ClientReset); // Throws
                         // Session object may have been destroyed at this point
                         // (suicide).
                         return false;
                     }
+                    REALM_ASSERT(upload_progress.client_version >= download_progress.last_integrated_client_version);
 
                     downloadable_bytes = cumulative_byte_size_total - cumulative_byte_size_current;
                     uncompressed_body_size = out.size();
@@ -2988,6 +3495,125 @@ private:
             m_download_completion_request = 0; // Request handled
             enlist_to_send();
         }
+    }
+
+    // Choose what to send in response to the STATE_REQUEST message, if it can
+    // be known yet: the newest state Realm, or, if there is none, the news
+    // that there is none. That is only allowed while the history has not been
+    // trimmed, as the client then downloads everything from version zero.
+    // Otherwise, wait for one (see on_state_realm_update()).
+    void start_state_download()
+    {
+        REALM_ASSERT(m_state_download && !m_state_download->chosen);
+        StateDownload& download = *m_state_download;
+        ServerFile& file = *m_server_file;
+        if (!file.state_realms_known())
+            return; // Wait
+
+        std::shared_ptr<const StateRealm> state_realm = file.get_state_realm();
+        if (state_realm) {
+            int format = state_realm->info.realm_file_format;
+            if (format < download.min_file_format_version || format > download.max_file_format_version) {
+                logger.warn("State Realm at server version %1 has a file format (%2) that the client cannot read "
+                            "(%3 to %4)",
+                            state_realm->info.server_version.version, format, download.min_file_format_version,
+                            download.max_file_format_version); // Throws
+                state_realm.reset();
+            }
+        }
+        if (!state_realm && file.get_history_base_version() > 0) {
+            if (file.get_state_realm()) {
+                // The client cannot read it, and cannot do without it
+                initiate_deactivation(ProtocolError::unsupported_session_feature,
+                                      ProtocolErrorInfo::Action::NoAction); // Throws
+            }
+            return; // Wait for a state Realm
+        }
+
+        if (state_realm) {
+            try {
+                download.file.emplace(state_realm->path); // Throws
+            }
+            catch (const std::exception& e) {
+                logger.error("Failed to open state Realm '%1': %2", state_realm->path, e.what()); // Throws
+                download.file.reset();
+                // Choose again, now without it
+                file.on_state_realm_unreadable(*state_realm); // Throws
+                start_state_download();                       // Throws
+                return;
+            }
+            const _impl::StateRealmInfo& info = state_realm->info;
+            bool resume =
+                (state_realm->resumable && download.resume_server_version.version == info.server_version.version &&
+                 download.resume_server_version.salt == info.server_version.salt &&
+                 download.resume_block_index < info.num_blocks);
+            download.next_block_index = (resume ? download.resume_block_index : 0);
+            logger.detail("Sending state Realm at server version %1 (%2 bytes in %3 blocks), from block %4",
+                          info.server_version.version, info.realm_size, info.num_blocks,
+                          download.next_block_index); // Throws
+            download.state_realm = std::move(state_realm);
+        }
+        download.chosen = true;
+        if (!is_enlisted_to_send())
+            enlist_to_send();
+    }
+
+    // Send the next block of the state Realm, or the news that there is none.
+    void send_state_message()
+    {
+        // Protocol state must be SendState
+        REALM_ASSERT(!m_send_ident_message);
+        REALM_ASSERT(!ident_message_received());
+        REALM_ASSERT(!unbind_message_received());
+        REALM_ASSERT(!error_occurred());
+        if (!m_state_download || !m_state_download->chosen)
+            return; // Nothing to send yet
+
+        StateDownload& download = *m_state_download;
+        ServerProtocol& protocol = get_server_protocol();
+        OutputBuffer& out = m_connection.get_output_buffer();
+        if (!download.state_realm) {
+            logger.debug("Sending: STATE(server_version=0), as there is no state Realm"); // Throws
+            protocol.make_state_message(out, m_session_ident, SaltedVersion{0, 0}, 0, 0, 0, 0, 0, nullptr,
+                                        0);              // Throws
+            m_connection.initiate_write_output_buffer(); // Throws
+            m_state_download.reset();
+            return;
+        }
+
+        const _impl::StateRealmInfo& info = download.state_realm->info;
+        std::uint_fast64_t block_index = download.next_block_index;
+        REALM_ASSERT(block_index < info.num_blocks);
+        if (const auto& callback = m_connection.get_server().get_config().state_block_callback)
+            callback(m_server_file->get_virt_path(), download.state_realm->path, block_index); // Throws
+        try {
+            download.file->read_compressed_block(std::size_t(block_index), download.buffer); // Throws
+        }
+        catch (const std::exception& e) {
+            logger.error("Failed to read state Realm '%1': %2", download.state_realm->path, e.what()); // Throws
+            // The client tries again later, with a new one
+            m_server_file->on_state_realm_unreadable(*download.state_realm); // Throws
+            initiate_deactivation(ProtocolError::other_session_error,
+                                  ProtocolErrorInfo::Action::Transient); // Throws
+            return;
+        }
+        logger.debug("Sending: STATE(server_version=%1, server_version_salt=%2, block_index=%3, num_blocks=%4, "
+                     "block_size=%5, realm_size=%6, file_format_version=%7, body_size=%8)",
+                     info.server_version.version, info.server_version.salt, block_index, info.num_blocks,
+                     info.block_size, info.realm_size, info.realm_file_format, download.buffer.size()); // Throws
+        protocol.make_state_message(out, m_session_ident, info.server_version, block_index, info.num_blocks,
+                                    info.block_size, info.realm_size, info.realm_file_format, download.buffer.data(),
+                                    download.buffer.size()); // Throws
+        m_connection.initiate_write_output_buffer();         // Throws
+
+        ++download.next_block_index;
+        if (download.next_block_index < info.num_blocks) {
+            enlist_to_send(); // Throws
+            return;
+        }
+        // All sent. The client goes on with an IDENT message.
+        logger.detail("Sent state Realm at server version %1", info.server_version.version); // Throws
+        m_state_download.reset();
     }
 
     void send_ident_message()
@@ -3090,17 +3716,36 @@ private:
         ProtocolError error_code = m_error_code;
         const char* message = get_protocol_error_message(int(error_code));
         std::size_t message_size = std::strlen(message);
-        bool try_again = determine_try_again(error_code);
-
-        logger.detail("Sending: ERROR(error_code=%1, message_size=%2, try_again=%3)", int(error_code), message_size,
-                      try_again); // Throws
+        ProtocolErrorInfo::Action action = m_error_action;
+        // A transient error is one that the client recovers from by trying
+        // again
+        bool try_again = (determine_try_again(error_code) || action == ProtocolErrorInfo::Action::Transient);
 
         ServerProtocol& protocol = get_server_protocol();
         OutputBuffer& out = m_connection.get_output_buffer();
         int protocol_version = m_connection.get_client_protocol_version();
-        protocol.make_error_message(protocol_version, out, error_code, message, message_size, try_again,
-                                    m_session_ident); // Throws
-        m_connection.initiate_write_output_buffer();  // Throws
+        if (action != ProtocolErrorInfo::Action::NoAction &&
+            protocol_version >= SyncConnection::JSON_ERROR_ACTION_PROTOCOL_VERSION) {
+            if (m_error_last_integrated_client_version) {
+                logger.detail("Sending: JSON_ERROR(error_code=%1, message_size=%2, try_again=%3, action=%4, "
+                              "last_integrated_client_version=%5)",
+                              int(error_code), message_size, try_again, action,
+                              *m_error_last_integrated_client_version); // Throws
+            }
+            else {
+                logger.detail("Sending: JSON_ERROR(error_code=%1, message_size=%2, try_again=%3, action=%4)",
+                              int(error_code), message_size, try_again, action); // Throws
+            }
+            protocol.make_json_error_message(out, error_code, {message, message_size}, try_again, action,
+                                             m_session_ident, m_error_last_integrated_client_version); // Throws
+        }
+        else {
+            logger.detail("Sending: ERROR(error_code=%1, message_size=%2, try_again=%3)", int(error_code),
+                          message_size, try_again); // Throws
+            protocol.make_error_message(protocol_version, out, error_code, message, message_size, try_again,
+                                        m_session_ident); // Throws
+        }
+        m_connection.initiate_write_output_buffer(); // Throws
 
         m_error_message_sent = true;
         // Protocol state is now WaitForUnbindErr
@@ -3129,6 +3774,7 @@ private:
         }
         if (m_file_ident_request != 0)
             file.cancel_file_ident_request(m_file_ident_request);
+        m_state_download.reset();
         m_server_file.reset();
     }
 
@@ -3202,37 +3848,281 @@ ServerFile::~ServerFile() noexcept
 {
     REALM_ASSERT(m_unidentified_sessions.empty());
     REALM_ASSERT(m_identified_sessions.empty());
-    REALM_ASSERT(m_file_ident_request == 0);
 }
 
 
 void ServerFile::initialize()
 {
-    const ServerHistory& history = access().history; // Throws
-    file_ident_type partial_file_ident = 0;
-    version_type partial_progress_reference_version = 0;
-    bool has_upstream_sync_status;
-    history.get_status(m_version_info, has_upstream_sync_status, partial_file_ident,
-                       partial_progress_reference_version); // Throws
-    REALM_ASSERT(!has_upstream_sync_status);
-    REALM_ASSERT(partial_file_ident == 0);
+    const ServerHistory& history = access().history;             // Throws
+    history.get_status(m_version_info);                          // Throws
+    m_history_base_version = history.get_history_base_version(); // Throws
 }
 
 
-void ServerFile::activate() {}
+bool ServerFile::state_realms_known() const noexcept
+{
+    return m_state_realms_scanned || m_state_realm_failed || !m_server.get_state_realm_maker();
+}
+
+
+void ServerFile::activate()
+{
+    update_state_realm();     // Throws
+    arm_history_trim_timer(); // Throws
+}
 
 
 // This function must be called only after a completed invocation of
 // initialize(). Both functinos must only ever be called by the network event
 // loop thread.
-void ServerFile::register_client_access(file_ident_type) {}
+void ServerFile::register_client_access(file_ident_type client_file_ident)
+{
+    // The accesses are only ever drained by trimming
+    if (m_server.get_config().history_ttl.count() == 0 || !m_server.get_state_realm_maker())
+        return;
+    std::time_t now = Clock::clock::to_time_t(m_server.server_history_get_now());
+    m_last_client_accesses[client_file_ident] = now; // Throws
+}
 
 
-auto ServerFile::request_file_ident(FileIdentReceiver& receiver, file_ident_type proxy_file,
-                                    ClientType client_type) -> file_ident_request_type
+// Without state Realms, the history is never trimmed, so neither are clients
+// expired, nor their accesses recorded.
+void ServerFile::schedule_history_trim_if_due()
+{
+    const Server::Config& config = m_server.get_config();
+    if (config.history_ttl.count() == 0 || !m_server.get_state_realm_maker())
+        return;
+    Clock::time_point now = m_server.server_history_get_now();
+    if (now < m_next_history_trim)
+        return;
+
+    // A client that is connected is seen now
+    for (const auto& entry : m_identified_sessions)
+        register_client_access(entry.first); // Throws
+
+    m_work.trim_history = true;
+    m_work.has_primary_work = true;
+    m_work.max_trimmed_version = get_history_trim_limit();
+    m_work.client_accesses.reserve(m_last_client_accesses.size()); // Throws
+    for (const auto& [client_file_ident, timestamp] : m_last_client_accesses)
+        m_work.client_accesses.push_back({client_file_ident, timestamp}); // Throws
+    m_last_client_accesses.clear();
+
+    // The random delay makes it unlikely that many files are trimmed at the
+    // same time.
+    std::chrono::seconds interval = config.history_trim_interval;
+    auto delay = std::uniform_int_distribution<std::int_fast64_t>(0, interval.count() / 2)(m_server.get_random());
+    m_next_history_trim = now + interval + std::chrono::seconds(delay);
+}
+
+
+// Trimming rides along with the work that modifies the file, but when nobody
+// uploads, this timer has a trim done on its own, so that the times when the
+// clients were last seen are recorded in the file at least about once per
+// `history_trim_interval`. A restart of the server forgets those that were not.
+void ServerFile::arm_history_trim_timer()
+{
+    const Server::Config& config = m_server.get_config();
+    if (config.history_ttl.count() == 0 || !m_server.get_state_realm_maker())
+        return;
+    if (!m_history_trim_timer)
+        m_history_trim_timer.emplace(m_server.get_service()); // Throws
+    // Not a busy loop, if the interval is zero
+    std::chrono::milliseconds period =
+        std::max<std::chrono::milliseconds>(config.history_trim_interval, std::chrono::seconds(1));
+    m_history_trim_timer->async_wait(period, [this](Status status) {
+        if (status == ErrorCodes::OperationAborted)
+            return;
+        if (m_server.server_history_get_now() >= m_next_history_trim)
+            on_work_added();      // Throws
+        arm_history_trim_timer(); // Throws
+    });                           // Throws
+}
+
+
+// Make a new state Realm if one is due, and the StateRealmMaker is not
+// already busy with this file. Otherwise, if one will be due, check again
+// then.
+void ServerFile::update_state_realm()
+{
+    _impl::StateRealmMaker* maker = m_server.get_state_realm_maker();
+    if (!maker || m_state_realm_job_in_progress)
+        return;
+
+    if (m_pending_state_realm)
+        return; // Up to date, once it is adopted
+    if (m_state_realms_scanned) {
+        version_type latest_version = (m_state_realm ? m_state_realm->info.server_version.version : 0);
+        if (get_sync_version() == latest_version)
+            return; // Up to date
+    }
+
+    // Also the first job waits, if it is a retry after a failure
+    SteadyTimePoint now = steady_clock_now();
+    if (now < m_next_state_realm) {
+        if (!m_state_realm_timer_armed) {
+            if (!m_state_realm_timer)
+                m_state_realm_timer.emplace(m_server.get_service()); // Throws
+            m_state_realm_timer->async_wait(m_next_state_realm - now, [this](Status status) {
+                if (status == ErrorCodes::OperationAborted)
+                    return;
+                m_state_realm_timer_armed = false;
+                update_state_realm(); // Throws
+            });                       // Throws
+            m_state_realm_timer_armed = true;
+        }
+        return;
+    }
+
+    _impl::StateRealmMaker::Job job;
+    job.scan = !m_state_realms_scanned;
+    if (m_state_realm)
+        job.latest = m_state_realm->info.server_version;
+    job.realm_path = get_real_path(); // Throws
+    job.virt_path = get_virt_path();  // Throws
+    job.disable_sync_to_disk = m_server.get_config().disable_sync_to_disk;
+    m_state_realm_job_in_progress = true;
+    network::Service& service = m_server.get_service();
+    maker->enqueue(std::move(job), [this, &service](_impl::StateRealmMaker::Result result) {
+        // FIXME: The safety of capturing `this` here, relies on the fact
+        // that ServerFile objects currently are not destroyed until the
+        // server object is destroyed.
+        service.post([this, result = std::move(result)](Status) mutable {
+            on_state_realm_job_done(std::move(result)); // Throws
+        });                                             // Throws
+    });                                                 // Throws
+}
+
+
+void ServerFile::on_state_realm_job_done(_impl::StateRealmMaker::Result result)
+{
+    REALM_ASSERT(m_state_realm_job_in_progress);
+    m_state_realm_job_in_progress = false;
+    std::chrono::milliseconds interval = m_server.get_config().state_realm_interval;
+
+    // A job that failed may still have found one left by an earlier run
+    if (result.scanned)
+        m_state_realms_scanned = true;
+    m_state_realm_failed = bool(result.error);
+    if (result.error) {
+        try {
+            std::rethrow_exception(result.error);
+        }
+        catch (const std::exception& e) {
+            logger.error("Failed to make state Realm: %1", e.what()); // Throws
+        }
+        // Try again later
+        m_next_state_realm = steady_clock_now() + std::max<SteadyClock::duration>(interval, std::chrono::seconds(10));
+    }
+
+    if (result.latest) {
+        std::string path = util::File::resolve(_impl::get_state_realm_file_name(result.latest->server_version),
+                                               _impl::get_state_realm_dir(get_real_path()));      // Throws
+        auto state_realm = std::make_shared<StateRealm>(std::move(path), *result.latest, logger); // Throws
+        if (state_realm->info.server_version.version > get_sync_version()) {
+            logger.debug("State Realm at server version %1, which is not exposed yet",
+                         state_realm->info.server_version.version); // Throws
+            m_pending_state_realm = std::move(state_realm);
+        }
+        else {
+            adopt_state_realm(std::move(state_realm)); // Throws
+        }
+    }
+    if (result.made) {
+        // Making state Realms should take no more than a small part of the
+        // time
+        constexpr int max_share = 20;
+        m_next_state_realm =
+            steady_clock_now() + std::max<SteadyClock::duration>(interval, max_share * result.duration);
+    }
+
+    notify_state_realm_waiters(); // Throws
+    update_state_realm();         // Throws
+}
+
+
+void ServerFile::adopt_state_realm(std::shared_ptr<StateRealm> state_realm)
+{
+    REALM_ASSERT(state_realm->info.server_version.version <= get_sync_version());
+    REALM_ASSERT(!m_state_realm ||
+                 m_state_realm->info.server_version.version < state_realm->info.server_version.version);
+    if (m_unreadable_state_realm_version) {
+        const SaltedVersion& unreadable = *m_unreadable_state_realm_version;
+        if (unreadable.version == state_realm->info.server_version.version &&
+            unreadable.salt == state_realm->info.server_version.salt) {
+            state_realm->resumable = false;
+        }
+    }
+    // The one before the previous one is no longer kept
+    if (m_state_realm) {
+        if (m_previous_state_realm)
+            m_previous_state_realm->set_obsolete();
+        m_previous_state_realm = std::move(m_state_realm);
+    }
+    m_state_realm = std::move(state_realm);
+    version_type version = m_state_realm->info.server_version.version;
+    logger.debug("State Realm at server version %1", version); // Throws
+    if (const auto& callback = m_server.get_config().state_realm_callback)
+        callback(get_virt_path(), version); // Throws
+}
+
+
+// Once the network event loop thread has seen its server version
+void ServerFile::adopt_pending_state_realm()
+{
+    if (!m_pending_state_realm || m_pending_state_realm->info.server_version.version > get_sync_version())
+        return;
+    adopt_state_realm(std::move(m_pending_state_realm)); // Throws
+    m_pending_state_realm.reset();
+    notify_state_realm_waiters(); // Throws
+    update_state_realm();         // Throws
+}
+
+
+// Sessions download state Realms before they are identified
+void ServerFile::notify_state_realm_waiters()
+{
+    std::vector<Session*> sessions(m_unidentified_sessions.begin(), m_unidentified_sessions.end()); // Throws
+    for (Session* sess : sessions) {
+        if (m_unidentified_sessions.count(sess) != 0)
+            sess->on_state_realm_update(); // Throws
+    }
+}
+
+
+// The file is gone or damaged, so a new one is made at once. The old one is not
+// removed, as the new one may take its place, at the same server version, but
+// it is not resumed (see StateRealm::resumable). Sessions that wait meanwhile
+// are served when it is there.
+void ServerFile::on_state_realm_unreadable(const StateRealm& state_realm)
+{
+    if (m_state_realm.get() != &state_realm)
+        return; // Already dropped
+    logger.warn("State Realm at server version %1 cannot be read, so a new one is made",
+                state_realm.info.server_version.version); // Throws
+    m_unreadable_state_realm_version = state_realm.info.server_version;
+    m_state_realm.reset();
+    m_next_state_realm = {};
+    update_state_realm(); // Throws
+}
+
+
+// The history can be trimmed up to the newest state Realm, as that is what a
+// new client starts from. A client that is downloading an older one has a
+// client file entry, which holds the history back by itself until the client
+// has caught up, or its entry has expired.
+auto ServerFile::get_history_trim_limit() const noexcept -> version_type
+{
+    if (m_state_realm)
+        return m_state_realm->info.server_version.version;
+    return 0;
+}
+
+
+auto ServerFile::request_file_ident(FileIdentReceiver& receiver) -> file_ident_request_type
 {
     auto request = ++m_last_file_ident_request;
-    m_file_ident_requests[request] = {&receiver, proxy_file, client_type}; // Throws
+    m_file_ident_requests[request] = {&receiver}; // Throws
 
     on_work_added(); // Throws
     return request;
@@ -3277,6 +4167,13 @@ void ServerFile::remove_identified_session(file_ident_type client_file_ident) no
 {
     REALM_ASSERT(m_identified_sessions.count(client_file_ident) == 1);
     m_identified_sessions.erase(client_file_ident);
+    // The client was seen until it went away. Failing to record that only
+    // makes it look older than it is, as it was recorded at its IDENT.
+    try {
+        register_client_access(client_file_ident); // Throws
+    }
+    catch (...) {
+    }
 }
 
 
@@ -3339,7 +4236,7 @@ void ServerFile::add_changesets_from_downstream(file_ident_type client_file_iden
 
 BootstrapError ServerFile::bootstrap_client_session(SaltedFileIdent client_file_ident,
                                                     DownloadCursor download_progress, SaltedVersion server_version,
-                                                    ClientType client_type, UploadCursor& upload_progress,
+                                                    UploadCursor& upload_progress,
                                                     version_type& locked_server_version, Logger& logger)
 {
     // The Realm file may contain a later snapshot than the one reflected by
@@ -3349,8 +4246,7 @@ BootstrapError ServerFile::bootstrap_client_session(SaltedFileIdent client_file_
 
     const ServerHistory& hist = access().history; // Throws
     BootstrapError error = hist.bootstrap_client_session(client_file_ident, download_progress, server_version,
-                                                         client_type, upload_progress, locked_server_version,
-                                                         logger); // Throws
+                                                         upload_progress, locked_server_version, logger); // Throws
 
     // FIXME: Rather than taking previously buffered changesets from the same
     // client file into account when determining the upload progress, and then
@@ -3400,6 +4296,9 @@ void ServerFile::worker_process_work_unit(WorkerState& state)
 
         if (!m_work.changesets_from_downstream.empty())
             worker_integrate_changes_from_downstream(state); // Throws
+
+        if (m_work.trim_history)
+            worker_trim_history(); // Throws
     }
 
     wlogger.debug("Work unit execution completed"); // Throws
@@ -3483,14 +4382,6 @@ void ServerFile::unblock_work()
     std::size_t n = m_file_ident_requests.size();
     if (n > 0) {
         m_work.file_ident_alloc_slots.resize(n); // Throws
-        std::size_t i = 0;
-        for (const auto& pair : m_file_ident_requests) {
-            const FileIdentRequestInfo& info = pair.second;
-            FileIdentAllocSlot& slot = m_work.file_ident_alloc_slots[i];
-            slot.proxy_file = info.proxy_file;
-            slot.client_type = info.client_type;
-            ++i;
-        }
         m_work.has_primary_work = true;
     }
 
@@ -3513,6 +4404,10 @@ void ServerFile::unblock_work()
 
     m_num_changesets_from_downstream = 0;
     m_has_blocked_work = false;
+
+    // Trimming rides along with the work that modifies the file, or is the
+    // work, when it is due (see arm_history_trim_timer()).
+    schedule_history_trim_if_due(); // Throws
 }
 
 
@@ -3528,17 +4423,15 @@ void ServerFile::resume_download() noexcept
 void ServerFile::recognize_external_change()
 {
     VersionInfo prev_version_info = m_version_info;
-    const ServerHistory& history = access().history;       // Throws
-    bool has_upstream_status;                              // Dummy
-    sync::file_ident_type partial_file_ident;              // Dummy
-    sync::version_type partial_progress_reference_version; // Dummy
-    history.get_status(m_version_info, has_upstream_status, partial_file_ident,
-                       partial_progress_reference_version); // Throws
+    const ServerHistory& history = access().history; // Throws
+    history.get_status(m_version_info);              // Throws
 
     REALM_ASSERT(m_version_info.realm_version >= prev_version_info.realm_version);
     REALM_ASSERT(m_version_info.sync_version.version >= prev_version_info.sync_version.version);
     if (m_version_info.sync_version.version > prev_version_info.sync_version.version) {
         REALM_ASSERT(m_version_info.realm_version > prev_version_info.realm_version);
+        adopt_pending_state_realm(); // Throws
+        update_state_realm();        // Throws
         resume_download();
     }
 }
@@ -3552,6 +4445,25 @@ void ServerFile::worker_allocate_file_identifiers()
     ServerHistory& hist = worker_access().history;                                      // Throws
     hist.allocate_file_identifiers(m_work.file_ident_alloc_slots, m_work.version_info); // Throws
     m_work.produced_new_realm_version = true;
+}
+
+
+// NOTE: This function is executed by the worker thread
+void ServerFile::worker_trim_history()
+{
+    const Server::Config& config = m_server.get_config();
+    ServerHistory& hist = worker_access().history; // Throws
+    version_type max_base_version = m_work.max_trimmed_version;
+    VersionInfo version_info;
+    m_work.trim_result = hist.trim_history(m_work.client_accesses, config.history_ttl, max_base_version, version_info,
+                                           wlogger); // Throws
+    if (m_work.trim_result.changed) {
+        // Trimming adds no server version
+        REALM_ASSERT(m_work.version_info.realm_version == 0 ||
+                     version_info.sync_version.version == m_work.version_info.sync_version.version);
+        m_work.version_info = version_info;
+        m_work.produced_new_realm_version = true;
+    }
 }
 
 
@@ -3642,11 +4554,13 @@ void ServerFile::finalize_work_stage_1()
         file_ident_type client_file_ident = entry.first;
         ExtendedIntegrationError error = entry.second;
         ProtocolError error_2 = ProtocolError::other_session_error;
+        auto action = ProtocolErrorInfo::Action::NoAction;
         switch (error) {
             case ExtendedIntegrationError::client_file_expired:
                 logger.debug("Changeset integration failed: Client file entry "
                              "expired during session"); // Throws
                 error_2 = ProtocolError::client_file_expired;
+                action = ProtocolErrorInfo::Action::ClientReset;
                 break;
             case ExtendedIntegrationError::bad_origin_file_ident:
                 error_2 = ProtocolError::bad_origin_file_ident;
@@ -3659,7 +4573,7 @@ void ServerFile::finalize_work_stage_1()
         if (i != m_identified_sessions.end()) {
             Session& sess = *i->second;
             SyncConnection& conn = sess.get_connection();
-            conn.protocol_error(error_2, &sess); // Throws
+            conn.protocol_error(error_2, &sess, action); // Throws
         }
         const IntegratableChangesetList& list = m_changesets_from_downstream[client_file_ident];
         std::size_t num_changesets = list.changesets.size();
@@ -3697,8 +4611,23 @@ void ServerFile::finalize_work_stage_2()
         REALM_ASSERT(m_work.version_info.sync_version.version >= m_version_info.sync_version.version);
         m_version_info = m_work.version_info;
     }
+    adopt_pending_state_realm(); // Throws
 
     bool resume_download_and_upload = m_work.produced_new_sync_version;
+    if (m_work.produced_new_sync_version)
+        update_state_realm(); // Throws
+
+    const ServerHistory::TrimResult& trim_result = m_work.trim_result;
+    if (trim_result.num_trimmed_entries > 0 || trim_result.num_expired_client_files > 0) {
+        logger.info("History trimmed: %1 entries removed, %2 client files expired, history now begins at version %3",
+                    trim_result.num_trimmed_entries, trim_result.num_expired_client_files,
+                    trim_result.base_version); // Throws
+    }
+    if (trim_result.num_trimmed_entries > 0) {
+        // The cached DOWNLOAD body for new clients may contain removed entries
+        m_download_cache.body = {};
+        m_history_base_version = trim_result.base_version;
+    }
 
     // Deliver allocated file identifiers to requesters
     REALM_ASSERT(m_file_ident_requests.size() >= m_work.file_ident_alloc_slots.size());
@@ -3706,8 +4635,6 @@ void ServerFile::finalize_work_stage_2()
     auto i = begin;
     for (const FileIdentAllocSlot& slot : m_work.file_ident_alloc_slots) {
         FileIdentRequestInfo& info = i->second;
-        REALM_ASSERT(info.proxy_file == slot.proxy_file);
-        REALM_ASSERT(info.client_type == slot.client_type);
         if (FileIdentReceiver* receiver = info.receiver) {
             info.receiver = nullptr;
             receiver->receive_file_ident(slot.file_ident); // Throws
@@ -3749,6 +4676,12 @@ std::mt19937_64& Worker::server_history_get_random() noexcept
 }
 
 
+Clock::time_point Worker::server_history_get_now() const noexcept
+{
+    return m_server.server_history_get_now();
+}
+
+
 void Worker::run()
 {
     for (;;) {
@@ -3787,6 +4720,7 @@ ServerImpl::ServerImpl(const std::string& root_dir, util::Optional<sync::PKey> p
     , m_config{std::move(config)}
     , m_max_upload_backlog{determine_max_upload_backlog(config)}
     , m_root_dir{root_dir} // Throws
+    , m_has_public_key{bool(pkey)}
     , m_access_control{std::move(pkey)}
     , m_protocol_version_range{determine_protocol_version_range(config)}                 // Throws
     , m_file_access_cache{m_config.max_open_files, logger, *this, config.encryption_key} // Throws
@@ -3795,6 +4729,13 @@ ServerImpl::ServerImpl(const std::string& root_dir, util::Optional<sync::PKey> p
     , m_server_protocol{}       // Throws
     , m_compress_memory_arena{} // Throws
 {
+    // State Realms cannot be encrypted
+    if (!m_config.encryption_key) {
+        std::size_t block_size = m_config.state_realm_block_size;
+        if (block_size == 0)
+            block_size = _impl::state_realm_default_block_size;
+        m_state_realm_maker.emplace(logger_ptr, block_size); // Throws
+    }
     if (m_config.ssl) {
         m_ssl_context = std::make_unique<network::ssl::Context>();                // Throws
         m_ssl_context->use_certificate_chain_file(m_config.ssl_certificate_path); // Throws
@@ -3846,6 +4787,23 @@ void ServerImpl::start()
             logger.info("%1: No", lead_text); // Throws
         }
     }
+    if (m_state_realm_maker) {
+        logger.info("State Realms: Yes, at most one per %1 ms", m_config.state_realm_interval.count()); // Throws
+    }
+    else {
+        logger.info("State Realms: No, as they cannot be encrypted"); // Throws
+    }
+    if (m_config.history_ttl.count() != 0 && !m_state_realm_maker) {
+        logger.warn("History trimming: No, as it needs state Realms, which cannot be encrypted"); // Throws
+    }
+    else if (m_config.history_ttl.count() != 0) {
+        logger.info("History trimming: Yes, client files expire after %1 seconds, trimmed at most once per %2 "
+                    "seconds",
+                    m_config.history_ttl.count(), m_config.history_trim_interval.count()); // Throws
+    }
+    else {
+        logger.info("History trimming: No"); // Throws
+    }
     logger.info("Log level: %1", logger.get_level_threshold()); // Throws
     {
         const char* lead_text = "Disable sync to disk";
@@ -3870,6 +4828,18 @@ void ServerImpl::start()
     logger.info("Connection reaper interval: %1 ms", m_config.connection_reaper_interval); // Throws
     logger.info("Connection soft close timeout: %1 ms", m_config.soft_close_timeout);      // Throws
     logger.debug("Authorization header name: %1", m_config.authorization_header_name);     // Throws
+    if (m_config.allow_unauthenticated) {
+        logger.warn("Access token verification is DISABLED (allow_unauthenticated = true). "
+                    "Any client can read and write every Realm on this server."); // Throws
+    }
+    else if (!m_has_public_key) {
+        logger.error("No public key for access token verification was provided, and "
+                     "allow_unauthenticated is false: every sync connection will be rejected."); // Throws
+    }
+    else {
+        logger.info("Access token verification: enabled (require token expiry: %1)",
+                    m_config.require_token_expiry); // Throws
+    }
 
     m_realm_names = _impl::find_realm_files(m_root_dir); // Throws
 
@@ -3894,9 +4864,23 @@ void ServerImpl::run()
             worker_thread.start_with_signals_blocked(); // Throws
         }
 
+        std::optional<util::ThreadExecGuardWithParent<_impl::StateRealmMaker, ServerImpl>> state_realm_thread;
+        if (m_state_realm_maker) {
+            state_realm_thread.emplace(*m_state_realm_maker, *this); // Throws
+            std::string state_name;
+            if (util::Thread::get_name(state_name)) {
+                state_realm_thread->start_with_signals_blocked(state_name + "-state"); // Throws
+            }
+            else {
+                state_realm_thread->start_with_signals_blocked(); // Throws
+            }
+        }
+
         m_service.run(); // Throws
 
-        worker_thread.stop_and_rethrow(); // Throws
+        if (state_realm_thread)
+            state_realm_thread->stop_and_rethrow(); // Throws
+        worker_thread.stop_and_rethrow();           // Throws
     }
 
     logger.info("Realm sync server stopped");
@@ -3938,6 +4922,14 @@ void ServerImpl::dec_byte_size_for_pending_downstream_changesets(std::size_t byt
 std::mt19937_64& ServerImpl::server_history_get_random() noexcept
 {
     return get_random();
+}
+
+
+Clock::time_point ServerImpl::server_history_get_now() const noexcept
+{
+    if (const Clock* clock = m_config.history_clock)
+        return clock->now();
+    return Clock::clock::now();
 }
 
 
@@ -4187,8 +5179,52 @@ void SyncConnection::initiate()
     m_last_activity_at = steady_clock_now();
     logger.debug("Sync Connection initiated");
     m_websocket.initiate_server_websocket_after_handshake();
+    initiate_token_expiry_timer(); // Throws
     send_log_message(util::Logger::Level::info, "Client connection established with server", 0,
                      m_appservices_request_id);
+}
+
+
+// The timer runs on the steady clock, but expiry is judged by the system clock
+// (or Config::token_expiration_clock), which may be stepped back or advance at
+// another pace. So when the timer fires before the token has expired, it is
+// started again for the time that is left. A delay longer than a day is cut
+// to a day, which also keeps the timer's deadline within its clock's range.
+void SyncConnection::initiate_token_expiry_timer()
+{
+    if (!m_access_token)
+        return;
+    auto expires_at = m_access_token->expiry_time();
+    if (!expires_at)
+        return;
+    auto now = m_server.token_expiration_clock_now();
+    // In milliseconds, the difference of any two system_clock time points fits.
+    using milliseconds = std::chrono::milliseconds;
+    auto remaining = std::chrono::floor<milliseconds>(expires_at->time_since_epoch()) -
+                     std::chrono::floor<milliseconds>(now.time_since_epoch());
+    // Add one second, because AccessToken::expired() is true only strictly
+    // after the expiry time.
+    milliseconds delay =
+        std::clamp<milliseconds>(remaining + std::chrono::seconds(1), milliseconds::zero(), std::chrono::hours(24));
+    m_token_expiry_timer.emplace(m_server.get_service());
+    m_token_expiry_timer->async_wait(delay, [this](Status status) {
+        if (status == ErrorCodes::OperationAborted)
+            return;
+        if (check_access_token_not_expired()) // Throws
+            initiate_token_expiry_timer();    // Throws
+    });                                       // Throws
+}
+
+
+bool SyncConnection::check_access_token_not_expired()
+{
+    if (!m_access_token || !m_access_token->expired(m_server.token_expiration_clock_now()))
+        return true;
+    if (!m_is_closing) {
+        logger.detail("Access token expired, closing connection"); // Throws
+        initiate_soft_close();                                     // Throws
+    }
+    return false;
 }
 
 
@@ -4256,6 +5292,8 @@ void SyncConnection::receive_bind_message(session_ident_type session_ident, std:
                                           std::string signed_user_token, bool need_client_file_ident,
                                           bool is_subserver)
 {
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
     auto p = m_sessions.emplace(session_ident, nullptr); // Throws
     bool was_inserted = p.second;
     if (REALM_UNLIKELY(!was_inserted)) {
@@ -4283,11 +5321,63 @@ void SyncConnection::receive_bind_message(session_ident_type session_ident, std:
 }
 
 
+void SyncConnection::receive_state_request_message(session_ident_type session_ident,
+                                                   SaltedVersion resume_server_version,
+                                                   std::uint_fast64_t resume_block_index, int min_file_format_version,
+                                                   int max_file_format_version)
+{
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
+    if (REALM_UNLIKELY(m_client_protocol_version < get_state_realm_protocol_version())) {
+        logger.error("STATE_REQUEST message is not allowed in protocol version %1",
+                     m_client_protocol_version);        // Throws
+        protocol_error(ProtocolError::unknown_message); // Throws
+        return;
+    }
+    auto i = m_sessions.find(session_ident);
+    if (REALM_UNLIKELY(i == m_sessions.end())) {
+        bad_session_ident("STATE_REQUEST", session_ident); // Throws
+        return;
+    }
+    Session& sess = *i->second;
+    if (REALM_UNLIKELY(sess.unbind_message_received())) {
+        message_after_unbind("STATE_REQUEST", session_ident); // Throws
+        return;
+    }
+    if (REALM_UNLIKELY(sess.error_occurred())) {
+        // Protocol state is SendError or WaitForUnbindErr. In these states, all
+        // messages, other than UNBIND, must be ignored.
+        return;
+    }
+    // The client must have its client file identifier, and must not have
+    // sent the IDENT message yet.
+    if (REALM_UNLIKELY(sess.must_send_ident_message() || sess.need_client_file_ident())) {
+        logger.error("Received STATE_REQUEST message before IDENT message was sent"); // Throws
+        protocol_error(ProtocolError::bad_message_order);                             // Throws
+        return;
+    }
+    if (REALM_UNLIKELY(sess.ident_message_received())) {
+        logger.error("Received STATE_REQUEST message after IDENT message"); // Throws
+        protocol_error(ProtocolError::bad_message_order);                   // Throws
+        return;
+    }
+
+    ProtocolError error = {};
+    bool success = sess.receive_state_request_message(resume_server_version, resume_block_index,
+                                                      min_file_format_version, max_file_format_version,
+                                                      error); // Throws
+    if (REALM_UNLIKELY(!success))
+        protocol_error(error, &sess); // Throws
+}
+
+
 void SyncConnection::receive_ident_message(session_ident_type session_ident, file_ident_type client_file_ident,
                                            salt_type client_file_ident_salt, version_type scan_server_version,
                                            version_type scan_client_version, version_type latest_server_version,
                                            salt_type latest_server_version_salt)
 {
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
     auto i = m_sessions.find(session_ident);
     if (REALM_UNLIKELY(i == m_sessions.end())) {
         bad_session_ident("IDENT", session_ident); // Throws
@@ -4315,17 +5405,20 @@ void SyncConnection::receive_ident_message(session_ident_type session_ident, fil
     }
 
     ProtocolError error = {};
+    auto action = ProtocolErrorInfo::Action::NoAction;
     bool success = sess.receive_ident_message(client_file_ident, client_file_ident_salt, scan_server_version,
                                               scan_client_version, latest_server_version, latest_server_version_salt,
-                                              error); // Throws
-    if (REALM_UNLIKELY(!success))                     // Throws
-        protocol_error(error, &sess);                 // Throws
+                                              error, action); // Throws
+    if (REALM_UNLIKELY(!success))                             // Throws
+        protocol_error(error, &sess, action);                 // Throws
 }
 
 void SyncConnection::receive_upload_message(session_ident_type session_ident, version_type progress_client_version,
                                             version_type progress_server_version, version_type locked_server_version,
                                             const UploadChangesets& upload_changesets)
 {
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
     auto i = m_sessions.find(session_ident);
     if (REALM_UNLIKELY(i == m_sessions.end())) {
         bad_session_ident("UPLOAD", session_ident); // Throws
@@ -4356,6 +5449,8 @@ void SyncConnection::receive_upload_message(session_ident_type session_ident, ve
 
 void SyncConnection::receive_mark_message(session_ident_type session_ident, request_ident_type request_ident)
 {
+    if (REALM_UNLIKELY(!check_access_token_not_expired())) // Throws
+        return;
     auto i = m_sessions.find(session_ident);
     if (REALM_UNLIKELY(i == m_sessions.end())) {
         bad_session_ident("MARK", session_ident);
@@ -4649,7 +5744,7 @@ void SyncConnection::handle_write_error(std::error_code ec)
 // errors, the specified session will have been destroyed upon return from
 // protocol_error() if, and only if the negotiated protocol version is less than
 // 23.
-void SyncConnection::protocol_error(ProtocolError error_code, Session* sess)
+void SyncConnection::protocol_error(ProtocolError error_code, Session* sess, ProtocolErrorInfo::Action action)
 {
     REALM_ASSERT(!m_is_closing);
     bool session_level = is_session_level_error(error_code);
@@ -4662,7 +5757,7 @@ void SyncConnection::protocol_error(ProtocolError error_code, Session* sess)
     }
     session_ident_type session_ident = (session_level ? sess->get_session_ident() : 0);
     if (session_level) {
-        sess->initiate_deactivation(error_code); // Throws
+        sess->initiate_deactivation(error_code, action); // Throws
         return;
     }
     do_initiate_soft_close(error_code, session_ident); // Throws

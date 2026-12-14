@@ -105,8 +105,13 @@ void transfer_group(const Transaction& group_src, Transaction& group_dst, util::
             throw ClientResetFailed(util::format("Client reset requires a primary key column in %1 table '%2'",
                                                  (has_pk_src ? "dest" : "source"), table_name));
         }
-        if (!has_pk_src)
+        if (!has_pk_src) {
+            if (!table_src->is_embedded() || !table_dst->is_embedded()) {
+                throw ClientResetFailed(
+                    util::format("Client reset requires a primary key column in table '%1'", table_name));
+            }
             continue;
+        }
 
         // Now the tables both have primary keys. Check type.
         if (pk_col_src.get_type() != pk_col_dst.get_type()) {
@@ -532,7 +537,12 @@ bool perform_client_reset_diff(DB& db_local, sync::ClientReset& reset_config, ut
     transfer_group(*tr_remote, *wt_local, logger, false);
 
     // now that the state of the fresh and local Realms are identical,
-    // reset the local sync history and steal the fresh Realm's ident
+    // reset the local sync history and steal the fresh Realm's ident. The
+    // client versions of the local Realm do not follow on from those of the
+    // fresh one, so this relies on the fresh Realm never having uploaded
+    // anything, not even progress (see Session::Config::fresh_realm_download),
+    // as the server takes the client versions that it has recorded for the
+    // ident as integrated already.
     history_local.set_history_adjustments(logger, wt_local->get_version(), fresh_file_ident, fresh_server_version,
                                           recovered);
 

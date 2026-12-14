@@ -41,12 +41,6 @@
 #include <chrono>
 #include <vector>
 
-// disable the tests that rely on having baas available on the network
-// but allow opt-in by building with REALM_ENABLE_AUTH_TESTS=1
-#ifndef REALM_ENABLE_AUTH_TESTS
-#define REALM_ENABLE_AUTH_TESTS 0
-#endif
-
 #if REALM_ENABLE_SYNC
 #define REALM_REGISTER_SYNC_CLIENT_HOOK_EVENT(X) realm::SyncClientHookEvent::X
 CATCH_REGISTER_ENUM(realm::SyncClientHookEvent,
@@ -127,12 +121,9 @@ util::Future<T> wait_for_future(util::Future<T>&& input, std::chrono::millisecon
 
 struct ExpectedRealmPaths {
     ExpectedRealmPaths(const std::string& base_path, const std::string& app_id, const std::string& user_identity,
-                       const std::vector<std::string>& legacy_identities, const std::string& partition);
+                       const std::string& realm_file_name);
     std::string current_preferred_path;
     std::string fallback_hashed_path;
-    std::string legacy_local_id_path;
-    std::string legacy_sync_path;
-    std::vector<std::string> legacy_sync_directories_to_make;
 };
 
 // Takes a string_view of a possibly quoted string (i.e. the string begins with '"' and ends with '"')
@@ -150,10 +141,10 @@ sync::SubscriptionSet subscribe_to_all(Realm& realm);
 void subscribe_to_all_and_bootstrap(Realm& realm);
 
 #if REALM_APP_SERVICES
+// Credentials with a random username and password. The fake issuer in
+// UnitTestTransport accepts any of them.
 struct AutoVerifiedEmailCredentials : app::AppCredentials {
     AutoVerifiedEmailCredentials();
-    std::string email;
-    std::string password;
 };
 
 AutoVerifiedEmailCredentials create_user_and_log_in(app::SharedApp app);
@@ -163,12 +154,6 @@ void log_in_user(app::SharedApp app, app::AppCredentials creds);
 
 #endif // REALM_APP_SERVICES
 
-#if REALM_ENABLE_AUTH_TESTS
-void wait_for_sessions_to_close(const TestAppSession& test_app_session);
-
-std::string get_compile_time_base_url();
-std::string get_compile_time_admin_url();
-#endif // REALM_ENABLE_AUTH_TESTS
 
 void wait_for_advance(Realm& realm);
 
@@ -350,28 +335,6 @@ protected:
 
 #if REALM_ENABLE_SYNC
 
-#if REALM_ENABLE_AUTH_TESTS
-std::unique_ptr<TestClientReset> make_baas_client_reset(const Realm::Config& local_config,
-                                                        const Realm::Config& remote_config,
-                                                        TestAppSession& test_app_session);
-
-std::unique_ptr<TestClientReset> make_baas_flx_client_reset(const Realm::Config& local_config,
-                                                            const Realm::Config& remote_config,
-                                                            const TestAppSession& test_app_session);
-
-void wait_for_object_to_persist_to_atlas(std::shared_ptr<app::User> user, const AppSession& app_session,
-                                         const std::string& schema_name, const bson::BsonDocument& filter_bson);
-
-void wait_for_num_objects_in_atlas(std::shared_ptr<app::User> user, const AppSession& app_session,
-                                   const std::string& schema_name, size_t expected_size);
-
-std::pair<util::Future<ClientResyncMode>, std::function<void(SharedRealm, ThreadSafeReference, bool)>>
-make_client_reset_handler();
-
-void trigger_client_reset(const AppSession& app_session, const SyncSession& sync_session);
-void trigger_client_reset(const AppSession& app_session, const SharedRealm& realm);
-
-#endif // REALM_ENABLE_AUTH_TESTS
 
 #endif // REALM_ENABLE_SYNC
 

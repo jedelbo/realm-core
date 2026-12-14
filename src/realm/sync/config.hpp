@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace realm {
@@ -35,10 +36,6 @@ class SyncUser;
 class SyncSession;
 class Realm;
 class ThreadSafeReference;
-
-namespace bson {
-class Bson;
-}
 
 namespace sync {
 using port_type = std::uint_fast16_t;
@@ -138,7 +135,9 @@ enum class ClientResyncMode : unsigned char {
     X(IdentMessageSent),                         \
     X(ClientResetMergeComplete),                 \
     X(BootstrapBatchAboutToProcess),             \
-    X(UploadMessageSent)
+    X(UploadMessageSent),                        \
+    X(StateBlockReceived),                       \
+    X(StateRealmApplied)
 // clang-format on
 
 enum class SyncClientHookEvent {
@@ -191,7 +190,22 @@ struct SyncConfig {
                                    const char* pem_data, size_t pem_size, int preverify_ok, int depth);
 
     std::shared_ptr<SyncUser> user;
-    std::string partition_value;
+
+    // Which of the Realms of the user's App to sync. The sync server keeps an App's Realms below the path given
+    // by the "path" claim of the user's access token (or "/<app id>" if the token has none), so a partition
+    // "teams/red" of the app "notes" is the Realm "/notes/teams/red". A user may sync every partition of the
+    // apps they have been granted. The local file is named after the partition, too. Partitions that differ
+    // only by case are the same Realm: the sync server compares Realm paths in lower case, and the local file
+    // is named in lower case.
+    //
+    // One or more segments separated by "/", each of characters from [A-Za-z0-9._-], not starting with "."
+    // and not ending with ".realm", ".realm.lock" or ".realm.management"; at most 128 characters in all.
+    std::string partition{default_partition};
+    static constexpr std::string_view default_partition = "default";
+    static bool is_valid_partition(std::string_view) noexcept;
+    // Throws InvalidArgument with ErrorCodes::BadSyncPartitionValue unless is_valid_partition().
+    static void validate_partition(std::string_view);
+
     SyncSessionStopPolicy stop_policy = SyncSessionStopPolicy::AfterChangesUploaded;
     std::function<SyncSessionErrorHandler> error_handler;
     bool flx_sync_requested = false;
@@ -248,9 +262,8 @@ struct SyncConfig {
     bool rerun_init_subscription_on_open{false};
 
     SyncConfig() = default;
-    explicit SyncConfig(std::shared_ptr<SyncUser> user, bson::Bson partition);
+    explicit SyncConfig(std::shared_ptr<SyncUser> user);
     explicit SyncConfig(std::shared_ptr<SyncUser> user, std::string partition);
-    explicit SyncConfig(std::shared_ptr<SyncUser> user, const char* partition);
     explicit SyncConfig(std::shared_ptr<SyncUser> user, FLXSyncEnabled);
 };
 

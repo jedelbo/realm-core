@@ -19,7 +19,6 @@
 #include "util/test_file.hpp"
 
 #include "util/test_utils.hpp"
-#include "util/sync/baas_admin_api.hpp"
 #include "util/sync/sync_test_utils.hpp"
 #include "../util/crypt_key.hpp"
 #include "../util/test_path.hpp"
@@ -32,11 +31,11 @@
 #include <realm/object-store/impl/realm_coordinator.hpp>
 #include <realm/util/base64.hpp>
 #include <realm/util/file.hpp>
+#if REALM_ENABLE_SYNC
+#include <realm/sync/noinst/server/server_history.hpp>
+#endif
 
 #if REALM_ENABLE_SYNC
-#include <realm/object-store/sync/mongo_client.hpp>
-#include <realm/object-store/sync/mongo_database.hpp>
-#include <realm/object-store/sync/mongo_collection.hpp>
 #include <realm/object-store/sync/sync_manager.hpp>
 #include <realm/object-store/sync/sync_session.hpp>
 #include <realm/object-store/sync/sync_user.hpp>
@@ -133,22 +132,22 @@ static const std::string fake_refresh_token = ENCODE_FAKE_JWT("not_a_real_token"
 static const std::string fake_access_token = ENCODE_FAKE_JWT("also_not_real");
 static const std::string fake_device_id = "123400000000000000000000";
 
-SyncTestFile::SyncTestFile(TestSyncManager& tsm, std::string name, std::string user_name)
-    : SyncTestFile(tsm.fake_user(user_name), bson::Bson(name))
+SyncTestFile::SyncTestFile(TestSyncManager& tsm)
+    : SyncTestFile(tsm.fake_user("test"))
 {
 }
 
 #if REALM_APP_SERVICES
-SyncTestFile::SyncTestFile(OfflineAppSession& oas, std::string name)
-    : SyncTestFile(oas.make_user(), bson::Bson(name))
+SyncTestFile::SyncTestFile(OfflineAppSession& oas)
+    : SyncTestFile(oas.make_user())
 {
 }
 #endif // REALM_APP_SERVICES
 
-SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, bson::Bson partition, util::Optional<Schema> schema)
+SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, util::Optional<Schema> schema)
 {
     REALM_ASSERT(user);
-    sync_config = std::make_shared<realm::SyncConfig>(user, partition);
+    sync_config = std::make_shared<realm::SyncConfig>(user);
     sync_config->stop_policy = SyncSessionStopPolicy::Immediately;
     sync_config->error_handler = [](std::shared_ptr<SyncSession>, SyncError error) {
         util::format(std::cerr, "An unexpected sync error was caught by the default SyncTestFile handler: '%1'\n",
@@ -160,12 +159,11 @@ SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, bson::Bson partition,
     schema_mode = SchemaMode::AdditiveExplicit;
 }
 
-SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, bson::Bson partition,
-                           realm::util::Optional<realm::Schema> schema,
+SyncTestFile::SyncTestFile(std::shared_ptr<SyncUser> user, realm::util::Optional<realm::Schema> schema,
                            std::function<SyncSessionErrorHandler>&& error_handler)
 {
     REALM_ASSERT(user);
-    sync_config = std::make_shared<realm::SyncConfig>(user, partition);
+    sync_config = std::make_shared<realm::SyncConfig>(user);
     sync_config->stop_policy = SyncSessionStopPolicy::Immediately;
     sync_config->error_handler = std::move(error_handler);
     schema_version = 1;
@@ -189,8 +187,8 @@ SyncTestFile::SyncTestFile(std::shared_ptr<realm::SyncUser> user, realm::Schema 
     schema_mode = SchemaMode::AdditiveExplicit;
 }
 
-SyncTestFile::SyncTestFile(TestSyncManager& tsm, bson::Bson partition, Schema schema)
-    : SyncTestFile(tsm.fake_user("test"), std::move(partition), std::move(schema))
+SyncTestFile::SyncTestFile(TestSyncManager& tsm, Schema schema)
+    : SyncTestFile(tsm.fake_user("test"), std::move(schema))
 {
 }
 
@@ -205,8 +203,15 @@ SyncServer::SyncServer(const SyncServer::Config& config)
                    sync::Server::Config c;
                    c.logger = m_logger;
                    c.token_expiration_clock = this;
+                   // This test server runs without a public key.
+                   c.allow_unauthenticated = true;
                    c.listen_address = "127.0.0.1";
                    c.disable_sync_to_disk = true;
+                   c.state_realm_interval = config.state_realm_interval;
+                   c.state_realm_callback = config.state_realm_callback;
+                   c.history_ttl = config.history_ttl;
+                   c.history_trim_interval = config.history_trim_interval;
+                   c.history_clock = &m_history_clock;
                    c.ssl = config.ssl;
                    if (c.ssl) {
                        c.ssl_certificate_path = test_util::get_test_resource_path() + "test_util_network_ssl_ca.pem";
@@ -251,6 +256,29 @@ std::string SyncServer::url_for_realm(StringData realm_name) const
 int SyncServer::port() const
 {
     return static_cast<int>(m_server.listen_endpoint().port());
+}
+
+sync::version_type SyncServer::get_history_base_version(const std::string& virt_path)
+{
+    class Context : public _impl::ServerHistory::Context {
+    public:
+        std::mt19937_64& server_history_get_random() noexcept override
+        {
+            return m_random;
+        }
+
+    private:
+        std::mt19937_64 m_random;
+    };
+    std::string real_path;
+    if (!m_server.map_virtual_to_real_path(virt_path, real_path))
+        throw std::runtime_error("Bad virtual path");
+    Context context;
+    _impl::ServerHistory history{context};
+    DBOptions options;
+    options.durability = DBOptions::Durability::Unsafe; // As the server opens it
+    DBRef db = DB::create(history, real_path, options);
+    return history.get_history_base_version();
 }
 
 struct WaitForSessionState {
@@ -302,199 +330,18 @@ void set_app_config_defaults(app::AppConfig& app_config,
 {
     if (!app_config.transport)
         app_config.transport = transport;
-    if (app_config.device_info.platform_version.empty())
-        app_config.device_info.platform_version = "Object Store Test Platform Version";
-    if (app_config.device_info.sdk_version.empty())
-        app_config.device_info.sdk_version = "SDK Version";
-    if (app_config.device_info.sdk.empty())
-        app_config.device_info.sdk = "SDK Name";
-    if (app_config.device_info.device_name.empty())
-        app_config.device_info.device_name = "Device Name";
-    if (app_config.device_info.device_version.empty())
-        app_config.device_info.device_version = "Device Version";
-    if (app_config.device_info.framework_name.empty())
-        app_config.device_info.framework_name = "Framework Name";
-    if (app_config.device_info.framework_version.empty())
-        app_config.device_info.framework_version = "Framework Version";
-    if (app_config.device_info.bundle_id.empty())
-        app_config.device_info.bundle_id = "Bundle Id";
     if (app_config.app_id.empty())
         app_config.app_id = "app_id";
+    // App requires the token issuer's URL; the fake issuer in
+    // UnitTestTransport answers on any host
+    if (!app_config.base_url)
+        app_config.base_url = "https://issuer.fake.url";
     app_config.metadata_mode = app::AppConfig::MetadataMode::InMemory;
 }
 #endif // REALM_APP_SERVICES
 
 // MARK: - TestAppSession
 
-#if REALM_ENABLE_AUTH_TESTS
-
-TestAppSession::TestAppSession()
-    // Don't delete the global runtime app session
-    : TestAppSession(get_runtime_app_session(), {}, DeleteApp{false})
-{
-}
-
-TestAppSession::TestAppSession(AppSession session)
-    : TestAppSession(session, {}, DeleteApp{true})
-{
-}
-
-TestAppSession::TestAppSession(AppSession session, Config config, DeleteApp delete_app, bool delete_storage)
-    : m_app_session(std::make_unique<AppSession>(session))
-    , m_config(config)
-    , m_delete_app(delete_app)
-    , m_delete_storage(delete_storage)
-{
-    if (!m_config.storage_path || m_config.storage_path->empty()) {
-        m_config.storage_path.emplace(util::make_temp_dir() + random_string(10));
-    }
-    REALM_ASSERT(m_config.storage_path);
-    util::try_make_dir(*m_config.storage_path);
-
-    if (!m_config.transport) {
-        m_config.transport = instance_of<SynchronousTestTransport>;
-    }
-    realm::app::AppConfig app_config = get_config(m_config.transport, *m_app_session);
-    set_app_config_defaults(app_config, m_config.transport);
-    // If a base URL was provided, set it in the app config
-    if (m_config.base_url) {
-        app_config.base_url = *m_config.base_url;
-    }
-    app_config.base_file_path = *m_config.storage_path;
-    app_config.metadata_mode = m_config.metadata_mode;
-    app_config.sync_client_config.reconnect_mode = m_config.reconnect_mode;
-    // With multiplexing enabled, the linger time controls how long a
-    // connection is kept open for reuse. In tests, we want to shut
-    // down sync clients immediately.
-    app_config.sync_client_config.timeouts.connection_linger_time = 0;
-    app_config.sync_client_config.socket_provider = m_config.socket_provider;
-    if (m_config.logger) {
-        app_config.sync_client_config.logger_factory = [logger = m_config.logger](util::Logger::Level) {
-            return logger;
-        };
-    }
-
-    m_app = app::App::get_app(app::App::CacheMode::Disabled, app_config);
-
-    // initialize sync client
-    m_app->sync_manager()->get_sync_client();
-    // If no user creds are supplied, then create the user and log in
-    if (!m_config.user_creds) {
-        auto result = create_user_and_log_in();
-        REALM_ASSERT(result.is_ok());
-        m_config.user_creds = result.get_value();
-    }
-    // If creds are supplied, it is up to the caller to log in separately
-}
-
-TestAppSession::~TestAppSession()
-{
-    if (m_app) {
-        m_app->sync_manager()->tear_down_for_testing();
-        m_app.reset();
-    }
-    app::App::clear_cached_apps();
-    // If the app session is being deleted or the config tells us to, delete the storage path
-    if ((m_delete_app || m_delete_storage) && util::File::exists(*m_config.storage_path)) {
-        try {
-            util::try_remove_dir_recursive(*m_config.storage_path);
-        }
-        catch (const std::exception& ex) {
-            std::cerr << "Error tearing down TestAppSession(" << m_app_session->config.app_name << "): " << ex.what()
-                      << "\n";
-        }
-    }
-    if (m_delete_app && m_app_session) {
-        m_app_session->admin_api.delete_app(m_app_session->server_app_id);
-    }
-}
-
-StatusWith<realm::app::AppCredentials> TestAppSession::create_user_and_log_in()
-{
-    REALM_ASSERT(m_app);
-    AutoVerifiedEmailCredentials creds;
-    auto pf = util::make_promise_future<void>();
-    m_app->provider_client<app::App::UsernamePasswordProviderClient>().register_email(
-        creds.email, creds.password,
-        [this, &creds, promise = util::CopyablePromiseHolder<void>(std::move(pf.promise))](
-            util::Optional<app::AppError> error) mutable {
-            if (error) {
-                promise.get_promise().set_error(error->to_status());
-                return;
-            }
-            auto result = log_in_user(creds);
-            if (!result.is_ok()) {
-                promise.get_promise().set_error(result.get_status());
-                return;
-            }
-            promise.get_promise().emplace_value();
-        });
-    auto result = pf.future.get_no_throw();
-    if (!result.is_ok()) {
-        return result;
-    }
-    return creds;
-}
-
-StatusWith<std::shared_ptr<realm::SyncUser>>
-TestAppSession::log_in_user(std::optional<realm::app::AppCredentials> user_creds)
-{
-    REALM_ASSERT(m_app);
-    REALM_ASSERT((user_creds || m_config.user_creds));
-    auto pf = util::make_promise_future<std::shared_ptr<realm::SyncUser>>();
-    m_app->log_in_with_credentials(
-        *user_creds, [promise = util::CopyablePromiseHolder<std::shared_ptr<realm::SyncUser>>(std::move(pf.promise))](
-                         std::shared_ptr<realm::SyncUser> user, util::Optional<app::AppError> error) mutable {
-            if (error) {
-                promise.get_promise().set_error(error->to_status());
-                return;
-            }
-            promise.get_promise().emplace_value(user);
-        });
-    return pf.future.get_no_throw();
-}
-
-std::vector<bson::BsonDocument> TestAppSession::get_documents(app::User& user, const std::string& object_type,
-                                                              size_t expected_count) const
-{
-    app::MongoClient remote_client = user.mongo_client("BackingDB");
-    app::MongoDatabase db = remote_client.db(m_app_session->config.mongo_dbname);
-    app::MongoCollection collection = db[object_type];
-    int sleep_time = 10;
-    timed_wait_for(
-        [&] {
-            uint64_t count = 0;
-            collection.count({}, [&](uint64_t c, util::Optional<app::AppError> error) {
-                REQUIRE(!error);
-                count = c;
-            });
-            if (count < expected_count) {
-                // querying the server too frequently makes it take longer to process the sync changesets we're
-                // waiting for
-                millisleep(sleep_time);
-                if (sleep_time < 500) {
-                    sleep_time *= 2;
-                }
-                return false;
-            }
-            return true;
-        },
-        std::chrono::minutes(5));
-
-    std::vector<bson::BsonDocument> documents;
-    collection.find({}, {}, [&](util::Optional<bson::BsonArray>&& result, util::Optional<app::AppError> error) {
-        REQUIRE(result);
-        REQUIRE(!error);
-        REQUIRE(result->size() == expected_count);
-        documents.reserve(result->size());
-        for (auto&& bson : *result) {
-            REQUIRE(bson.type() == bson::Bson::Type::Document);
-            documents.push_back(std::move(static_cast<const bson::BsonDocument&>(bson)));
-        }
-    });
-    return documents;
-}
-#endif // REALM_ENABLE_AUTH_TESTS
 
 // MARK: - TestSyncManager
 

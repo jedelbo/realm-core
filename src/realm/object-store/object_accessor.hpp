@@ -257,7 +257,7 @@ ValueType Object::get_property_value_impl(ContextType& ctx, const Property& prop
         case PropertyType::Object: {
             auto linkObjectSchema = m_realm->schema().find(property.object_type);
             auto linked = const_cast<Obj&>(m_obj).get_linked_object(column);
-            return ctx.box(Object(m_realm, *linkObjectSchema, linked, m_obj, column));
+            return ctx.box(Object(m_realm, *linkObjectSchema, linked));
         }
         case PropertyType::LinkingObjects: {
             auto target_object_schema = m_realm->schema().find(property.object_type);

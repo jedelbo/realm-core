@@ -2,6 +2,7 @@
 #ifndef REALM_NOINST_SERVER_HISTORY_HPP
 #define REALM_NOINST_SERVER_HISTORY_HPP
 
+#include <chrono>
 #include <cstdint>
 #include <ctime>
 #include <random>
@@ -97,11 +98,41 @@ namespace _impl {
 // 11..19 Reserved
 //
 // 20  ObjectIDHistoryState enhanced with m_table_map
+//
+// 21  The continuous transactions history (`ct_history`) was removed from the
+//     history's root array. The server never advances a transaction, so
+//     nothing read it.
+//
+//     Support for star topology server clusters (upstream servers,
+//     subservers and their indirect clients) and for partial views
+//     (query-based sync) was removed. This removed the optional arrays
+//     `upstream_status` and `partial_sync` from the root array, and the
+//     columns `proxy_files` and `client_types` from the `client_files`
+//     table.
+//
+//     The `schema_versions` table was removed from the root array. It was
+//     only ever written, never read, and recorded migrations but not the
+//     creation it was documented to record.
+//
+//     The unused slots `object_id_history_state`, `compacted_until_version`
+//     and `last_compaction_at` were removed from the root array.
+//
+//     The slots after each removed one moved down.
+//
+//     The history can now be trimmed: `history_base_version` and
+//     `base_version_salt` can be nonzero, and the cumulative byte sizes count
+//     from the base version. `last_seen` holds real UNIX timestamps. Entries
+//     written before that have 1 there, which means "unknown", and the first
+//     trim replaces it with the time of the trim (see trim_history()).
 
 constexpr int get_server_history_schema_version() noexcept
 {
-    return 20;
+    return 21;
 }
+
+// The `last_seen` value of a client file entry that was written before the
+// history could be trimmed: zero means "expired", and this, "unknown".
+constexpr std::int_fast64_t g_unknown_last_seen_timestamp = 1;
 
 
 class ServerHistory : public sync::SyncReplication,
@@ -122,6 +153,12 @@ public:
     using RemoteChangeset        = sync::RemoteChangeset;
     // clang-format on
 
+    // Most of these errors mean that the client knows of state that the
+    // server no longer has, typically because the server was restored from a
+    // backup, or because the client's entry expired. The client can recover
+    // from those by a client reset. `download_before_history_base` and
+    // `server_version_before_download` are protocol violations, which a client
+    // reset would not fix.
     enum class BootstrapError {
         no_error = 0,
         client_file_expired,
@@ -131,7 +168,8 @@ public:
         bad_download_client_version,
         bad_server_version,
         bad_server_version_salt,
-        bad_client_type
+        download_before_history_base,
+        server_version_before_download,
     };
 
     struct HistoryEntryHandler {
@@ -139,23 +177,7 @@ public:
         virtual ~HistoryEntryHandler() {}
     };
 
-    // See table at top of `server_history.cpp`.
-    //
-    // CAUTION: The values of these are fixed by the history schema.
-    enum class ClientType {
-        // clang-format off
-        upstream  = 0, // Reachable via upstream server
-        self      = 6, // The file itself
-        indirect  = 1, // Client of subserver
-        legacy    = 5, // Precise type is unknown
-        regular   = 2, // Direct regular client
-        subserver = 4, // Direct subserver
-        // clang-format on
-    };
-
     struct FileIdentAllocSlot {
-        file_ident_type proxy_file;
-        ClientType client_type;
         SaltedFileIdent file_ident;
     };
 
@@ -198,8 +220,7 @@ public:
     };
 
     /// Key is identifier of client file from which the changes were
-    /// received. That client file is not necessarily the client file from which
-    /// the changes originated (star topology).
+    /// received.
     using IntegratableChangesets = std::map<file_ident_type, IntegratableChangesetList>;
 
     struct IntegrationResult {
@@ -218,22 +239,58 @@ public:
         sync::VersionInfo version_info;
     };
 
+    /// An access by a client that was seen by the server, but not yet recorded
+    /// in the client's entry in the "client files" table.
+    struct ClientAccess {
+        file_ident_type client_file_ident;
+        std::time_t timestamp; // Seconds since the UNIX epoch
+    };
+
+    struct TrimResult {
+        /// True if a new Realm version was produced. When false, the version
+        /// info passed to trim_history() is left unmodified.
+        bool changed = false;
+        /// The base version of the history after the call.
+        version_type base_version = 0;
+        /// The number of history entries that were removed.
+        std::size_t num_trimmed_entries = 0;
+        /// The number of client file entries that were expired.
+        std::size_t num_expired_client_files = 0;
+        /// The client file that kept the history from being trimmed further,
+        /// or zero if none did.
+        file_ident_type limiting_client_file = 0;
+    };
+
     class IntegrationReporter;
     class Context;
-
-    static constexpr bool is_direct_client(ClientType) noexcept;
 
     ServerHistory(Context&);
 
     /// Get the current Realm version and server version.
-    ///
-    /// If this file has been initiated as a partial view, \a partial_file_ident
-    /// is set to the file identifier allocated in the reference file for this
-    /// partial view, and \a partial_progress_reference_version is set to the
-    /// last sync version of the reference file that has been integrated into
-    /// the partial view. Otherwise both are set to zero.
-    void get_status(sync::VersionInfo&, bool& has_upstream_status, file_ident_type& partial_file_ident,
-                    version_type& partial_progress_reference_version) const;
+    void get_status(sync::VersionInfo&) const;
+
+    /// Start a read transaction, and get the server version that it is at. The
+    /// history stays bound to the transaction, so the functions that read the
+    /// history without starting one, such as has_server_version(), can be used
+    /// while it lasts.
+    TransactionRef start_read(SaltedVersion& server_version) const;
+
+    /// Whether the history still holds the specified server version with that
+    /// salt: it is no earlier than the base version of the history, no later
+    /// than the current server version, and its salt matches. The history
+    /// must be up to date, as after start_read().
+    bool has_server_version(SaltedVersion) const noexcept;
+
+    /// The base version of the history, which is nonzero once the history has
+    /// been trimmed (see trim_history()).
+    version_type get_history_base_version() const;
+
+    /// The upload progress of the specified client file: the client version up
+    /// to which its changes have been integrated, which may be past the last
+    /// changeset, as a client also reports progress past versions without
+    /// changes. Kept also when the entry has expired. Zero if nothing has been
+    /// integrated, or if there is no such client file.
+    version_type get_last_integrated_client_version(file_ident_type client_file_ident) const;
 
     /// Validate the specified client file identifier, download progress, and
     /// server version as received in an IDENT message. If they are valid, fetch
@@ -241,76 +298,23 @@ public:
     /// specified client file.
     ///
     /// The validation step in this function will fail if `server_version`
-    /// refers to an earlier server version than `download_progress`, and it
-    /// will fail if the server history has been trimmed, and
-    /// `download_progress` refers to an earlier server version than the base
-    /// version of the history.
-    ///
-    /// On entry, the download progress (`download_progress`) should be as
-    /// specified by the client in the IDENT message. If
-    /// `download_progress.server_version` is zero, and the history base version
-    /// is not zero, and the history was not trimmed, then
-    /// `download_progress.server_version` will be set to the base version of
-    /// the history before being checked as described above. In all other cases,
-    /// `download_progress` will be checked as specified.
-    ///
-    /// \param client_type Must be one for which is_direct_client() returns
-    /// true, and must not be ClientType::legacy. If the actual type stored in
-    /// the `client_files` entry for the specified client file is not
-    /// ClientType::legacy, this function generates
-    /// BootstrapError::bad_client_type if the stored type differs from the
-    /// specified type.
+    /// refers to an earlier server version than `download_progress`. It fails
+    /// with `client_file_expired` if the client file entry has expired, or if
+    /// the history has been trimmed and `download_progress` refers to an
+    /// earlier server version than the base version of the history.
     ///
     /// \param upload_progress Will be set to the position in the client-side
     /// history corresponding to the last client version that has been
     /// integrated on the server side.
     BootstrapError bootstrap_client_session(SaltedFileIdent client_file_ident, DownloadCursor download_progress,
-                                            SaltedVersion server_version, ClientType client_type,
-                                            UploadCursor& upload_progress, version_type& locked_server_version,
-                                            util::Logger&) const;
+                                            SaltedVersion server_version, UploadCursor& upload_progress,
+                                            version_type& locked_server_version, util::Logger&) const;
 
-    /// Allocate new file identifiers.
-    ///
-    /// This function must not be used with files that are either associated
-    /// with an upstream server, or initialized as a partial view. It throws
-    /// std::exception if used with any such file.
+    /// Allocate new client file identifiers.
     ///
     /// This function is guaranteed to never introduce a new synchronization
     /// version (sync::VersionInfo::sync_version).
     void allocate_file_identifiers(FileIdentAllocSlots&, sync::VersionInfo&);
-
-    /// Register a file identifier in the local file, that has been allocated by
-    /// an upstream server, or in case of partial sync, one that has been
-    /// allocated in the context of the reference file.
-    ///
-    /// In any case, the specified identifier must be valid (greater than 0),
-    /// and greater than any previously registered file identifier, including
-    /// any origin file identifier of an integrated changeset that was
-    /// downloaded from the upstream server, and including the implicit
-    /// registration of the root server's own file identifier (with value 1). If
-    /// it is not, this function shall return false.
-    ///
-    /// If the identifier was requested on behalf of a direct client (regular
-    /// client, subserver, or partial view), \a proxy_file_ident must be zero,
-    /// and \a client_type must be set to indicate the type of the direct
-    /// client.
-    ///
-    /// If the identifier was requested on behalf of a client of a direct
-    /// client, including on behalf of a client of a subserver, and on behalf of
-    /// a client of a partial view of this file, \a proxy_file_ident must
-    /// specify the direct client, and \a client_type must be set to
-    /// ClientType::indirect.
-    ///
-    /// When, and only when true is returned, \a file_ident_salt is set to the
-    /// salt that was assigned to the registered identifier in the context of
-    /// this file, and \a version_info is set to reflect the produced Realm
-    /// snapshot.
-    ///
-    /// This function must be called only on histories with upstream sync
-    /// status, or files that are initialized as partial views.
-    bool register_received_file_identifier(file_ident_type received_file_ident, file_ident_type proxy_file_ident,
-                                           ClientType client_type, salt_type& file_ident_salt,
-                                           sync::VersionInfo& version_info);
 
     /// FIXME: Fully document this function.
     ///
@@ -384,15 +388,28 @@ public:
                              std::uint_fast64_t& cumulative_byte_size_total,
                              std::size_t accum_byte_size_soft_limit = 0x20000) const;
 
-    /// The application must call this function before using the history as an
-    /// upstream client history.
+    /// Remove the history entries that no client file needs any longer, up to
+    /// \a max_base_version (or the current server version, if that is lower),
+    /// expiring the client files that hold the history back, but have not been
+    /// seen for longer than \a time_to_live.
     ///
-    /// This function must be called at most once for each Realm file. Use
-    /// get_status() to determine whether it has been called already.
+    /// First, the accesses in \a accesses are recorded as the time that each
+    /// client was last seen. An expired client file is never brought back.
     ///
-    /// This function throws std::runtime_error if the history is nonempty or if
-    /// new client file identifiers have already been allocated from this file.
-    void add_upstream_sync_status();
+    /// A client file may still need the history from `min(rh_base_version,
+    /// locked_server_version)`. One that needs it from before the target
+    /// version, and was not seen for longer than the time-to-live, is expired.
+    /// Others keep the history from being trimmed past what they need. So no
+    /// client file is expired when nothing could be trimmed anyway, as when \a
+    /// max_base_version is no later than the current base version.
+    ///
+    /// A client whose file was expired, or whose download progress precedes
+    /// the new base version, can only continue by a client reset: it gets
+    /// `client_file_expired` at its next IDENT, download or upload. A new
+    /// client starts from a state Realm, which must therefore be at
+    /// \a max_base_version or later.
+    TrimResult trim_history(const std::vector<ClientAccess>& accesses, std::chrono::seconds time_to_live,
+                            version_type max_base_version, sync::VersionInfo&, util::Logger&);
 
     /// Perform a transaction on the shared group associated with this
     /// history. If the handler returns true, the transaction will be comitted,
@@ -414,9 +431,9 @@ public:
             std::uint_fast64_t ident_salt;
             std::uint_fast64_t client_version;
             std::uint_fast64_t rh_base_version;
-            std::int_fast64_t proxy_file;
-            std::int_fast64_t client_type;
             std::uint_fast64_t locked_server_version;
+            // Zero if the entry has expired. Not compared by operator==().
+            std::int_fast64_t last_seen_timestamp;
             std::vector<util::Optional<std::string>> reciprocal_history;
         };
 
@@ -442,6 +459,10 @@ public:
     // The contents of the entire Realm is returned in a HistoryContents object.
     // This function is used for testing the backup and for debugging.
     HistoryContents get_history_contents() const;
+
+    // For testing: set the `last_seen` value of a client file entry, such as
+    // to what an older version of the server wrote.
+    void set_last_seen_timestamp_for_testing(file_ident_type client_file_ident, std::int_fast64_t value);
 
     // FIXME: This function was not designed to be public. At least document the
     // special conditions under which it can be called!
@@ -469,13 +490,16 @@ public:
         if (REALM_LIKELY(m_acc)) {
             _impl::GroupFriend::set_history_parent(*m_group, m_acc->root);
         }
-
-        m_local_file_ident = group->get_sync_file_id();
     }
 
     // Overriding member functions in _impl::History
+    //
+    // The server keeps no continuous transactions history: every transaction
+    // on a server file is started fresh and never advanced, so no changesets
+    // are ever asked for. get_changesets() terminates if called, and there is
+    // nothing for set_oldest_bound_version() to trim.
     void get_changesets(version_type, version_type, BinaryIterator*) const noexcept override;
-    void set_oldest_bound_version(version_type) override;
+    void set_oldest_bound_version(version_type) override {}
     void verify() const override;
 
 private:
@@ -489,35 +513,23 @@ private:
     // clang-format off
 
     // Sizes of fixed-size arrays
-    static constexpr int s_root_size = 11;
-    static constexpr int s_client_files_size = 8;
+    static constexpr int s_root_size = 4;
+    static constexpr int s_client_files_size = 6;
     static constexpr int s_sync_history_size = 6;
-    static constexpr int s_upstream_status_size = 8;
-    static constexpr int s_partial_sync_size = 5;
-    static constexpr int s_schema_versions_size = 4;
 
     // Slots in root array of history compartment
     static constexpr int s_client_files_iip = 0;              // table ref
     static constexpr int s_history_base_version_iip = 1;      // version
     static constexpr int s_base_version_salt_iip = 2;         // salt
     static constexpr int s_sync_history_iip = 3;              // table ref
-    static constexpr int s_ct_history_iip = 4;                // column ref
-    static constexpr int s_object_id_history_state_iip = 5;   // ref
-    static constexpr int s_upstream_status_iip = 6;           // optional array ref
-    static constexpr int s_partial_sync_iip = 7;              // optional array ref
-    static constexpr int s_compacted_until_version_iip = 8;   // version
-    static constexpr int s_last_compaction_timestamp_iip = 9; // UNIX timestamp (in seconds)
-    static constexpr int s_schema_versions_iip = 10;          // ref
 
     // Slots in root array of `client_files` table
     static constexpr int s_cf_ident_salts_iip = 0;            // column ref
     static constexpr int s_cf_client_versions_iip = 1;        // column ref
     static constexpr int s_cf_rh_base_versions_iip = 2;       // column ref
     static constexpr int s_cf_recip_hist_refs_iip = 3;        // column ref
-    static constexpr int s_cf_proxy_files_iip = 4;            // column ref
-    static constexpr int s_cf_client_types_iip = 5;           // column ref
-    static constexpr int s_cf_last_seen_timestamps_iip = 6;   // column ref (UNIX timestamps in seconds)
-    static constexpr int s_cf_locked_server_versions_iip = 7; // column ref
+    static constexpr int s_cf_last_seen_timestamps_iip = 4;   // column ref (UNIX timestamps in seconds)
+    static constexpr int s_cf_locked_server_versions_iip = 5; // column ref
 
     // Slots in root array of `sync_history` table
     static constexpr int s_sh_version_salts_iip = 0;    // column ref
@@ -527,46 +539,18 @@ private:
     static constexpr int s_sh_changesets_iip = 4;       // column ref
     static constexpr int s_sh_cumul_byte_sizes_iip = 5; // column_ref
 
-    // Slots in `upstream_status` array
-    static constexpr int s_us_client_file_ident_iip = 0;                   // file ident
-    static constexpr int s_us_client_file_ident_salt_iip = 1;              // salt
-    static constexpr int s_us_progress_latest_server_version_iip = 2;      // version
-    static constexpr int s_us_progress_latest_server_version_salt_iip = 3; // salt
-    static constexpr int s_us_progress_download_server_version_iip = 4;    // version
-    static constexpr int s_us_progress_download_client_version_iip = 5;    // version
-    static constexpr int s_us_progress_upload_client_version_iip = 6;      // version
-    static constexpr int s_us_progress_upload_server_version_iip = 7;      // version
-
-    // Slots in `partial_sync` array
-    static constexpr int s_ps_partial_file_ident_iip = 0;              // file ident
-    static constexpr int s_ps_partial_file_ident_salt_iip = 1;         // salt
-    static constexpr int s_ps_progress_partial_version_iip = 2;        // version
-    static constexpr int s_ps_progress_reference_version_iip = 3;      // version
-    static constexpr int s_ps_progress_reference_version_salt_iip = 4; // salt
-
-    // Slots in root array of `schema_versions` table
-    static constexpr int s_sv_schema_versions_iip = 0;   // integer
-    static constexpr int s_sv_library_versions_iip = 1;  // ref
-    static constexpr int s_sv_snapshot_versions_iip = 2; // integer (version_type)
-    static constexpr int s_sv_timestamps_iip = 3;        // integer (seconds since epoch)
-
     // clang-format on
 
     struct Accessors {
         Array root;
         Array client_files;    // List of columns
         Array sync_history;    // List of columns
-        Array upstream_status; // Optional
-        Array partial_sync;    // Optional
-        Array schema_versions;
 
         // Columns of Accessors::client_files
         BPlusTree<int64_t> cf_ident_salts;
         BPlusTree<int64_t> cf_client_versions;
         BPlusTree<int64_t> cf_rh_base_versions;
         BPlusTree<ref_type> cf_recip_hist_refs;
-        BPlusTree<int64_t> cf_proxy_files;
-        BPlusTree<int64_t> cf_client_types;
         BPlusTree<int64_t> cf_last_seen_timestamps;
         BPlusTree<int64_t> cf_locked_server_versions;
 
@@ -577,9 +561,6 @@ private:
         BPlusTree<int64_t> sh_timestamps;
         BinaryColumn sh_changesets;
         BPlusTree<int64_t> sh_cumul_byte_sizes;
-
-        // Continuous transactions history
-        BinaryColumn ct_history;
 
         Accessors(Allocator&) noexcept;
 
@@ -605,22 +586,6 @@ private:
 
     DB* m_db = nullptr;
 
-    version_type m_version_of_oldest_bound_snapshot = 0;
-
-    // The identifier of the local Realm file. If this file is used on a subtier
-    // node of a star topology server cluster, the identifier is allocated in
-    // the context of a different Realm file.
-    //
-    // In a file on a subtier node of a star topology server cluster, that is
-    // not used as a partila view, it will be 1 until a file identifier is
-    // allocated.
-    //
-    // In a file that is not used as a partial view, and is not on a subtier
-    // node of a star topology server cluster, it is always equal to 1.
-    //
-    // It is never zero.
-    mutable file_ident_type m_local_file_ident;
-
     // Current number of client file entries (Array::client_files). A cache of
     // `m_cf_ident_salts.size()`.
     mutable std::size_t m_num_client_files;
@@ -637,19 +602,6 @@ private:
     // Salt associated with current server version (get_server_version()).
     mutable salt_type m_server_version_salt;
 
-    /// Realm version (snapshot number) on which the changeset associated with
-    /// the first entry in the continuous transactions history is based, or if
-    /// that history is empty, the version associated with the currently bound
-    /// snapshot. In general, the version associated with currently bound
-    /// snapshot is equal to `m_ct_base_version + m_ct_history_size`, but after
-    /// add_core_history_entry() is called, the snapshot version is equal to
-    /// `m_ct_base_version + m_ct_history_size - 1`.
-    mutable version_type m_ct_base_version;
-
-    // Current number of entries in the continuous transaction history. A cache
-    // of `m_ct_history.size()`.
-    mutable std::size_t m_ct_history_size;
-
     // The construction of the array accessors need to be delayed, because the
     // allocator (Allocator) is not known at the time of construction of the
     // ServerHistory object.
@@ -664,10 +616,7 @@ private:
     void create_empty_history();
     version_type get_server_version() const noexcept;
     salt_type get_server_version_salt(version_type server_version) const noexcept;
-    bool is_valid_proxy_file_ident(file_ident_type) const noexcept;
-    void add_core_history_entry(BinaryData);
     void add_sync_history_entry(const HistoryEntry&);
-    void trim_cont_transact_history();
     ChunkedBinaryData get_changeset(version_type server_version) const noexcept;
     version_type find_history_entry(file_ident_type remote_file_ident, version_type begin_version,
                                     version_type end_version, HistoryEntry&) const noexcept;
@@ -677,18 +626,16 @@ private:
     HistoryEntry get_history_entry(version_type server_version) const noexcept;
     bool received_from(const HistoryEntry&, file_ident_type remote_file_ident) const noexcept;
 
-    SaltedFileIdent allocate_file_ident(file_ident_type proxy_file_ident, ClientType);
-    void register_assigned_file_ident(file_ident_type file_ident);
-    bool try_register_file_ident(file_ident_type file_ident, file_ident_type proxy_file_ident, ClientType,
-                                 salt_type& file_ident_salt);
-    salt_type register_client_file_by_index(std::size_t file_index, file_ident_type proxy_file_ident, ClientType);
-    bool ensure_upstream_file_ident(file_ident_type file_ident);
-    void add_client_file(salt_type file_ident_salt, file_ident_type proxy_file_ident, ClientType);
-    void save_upstream_sync_progress(const SyncProgress&);
+    SaltedFileIdent allocate_file_ident();
+    void add_client_file(salt_type file_ident_salt);
+    void expire_client_file(std::size_t client_file_index);
+    void trim_sync_history(version_type new_base_version);
+    std::int_fast64_t get_last_seen_timestamp_now() const noexcept;
+    static std::int_fast64_t to_last_seen_timestamp(std::time_t) noexcept;
 
     BootstrapError do_bootstrap_client_session(SaltedFileIdent client_file_ident, DownloadCursor download_progress,
-                                               SaltedVersion server_version, ClientType client_type,
-                                               UploadCursor& upload_progress, version_type& locked_server_version,
+                                               SaltedVersion server_version, UploadCursor& upload_progress,
+                                               version_type& locked_server_version,
                                                util::Logger& logger) const noexcept;
 
     /// Behaviour is undefined if `last_integrated_local_version` of any
@@ -701,10 +648,9 @@ private:
     /// changeset is greater than the current server version (as returned by
     /// get_server_version()).
     ///
-    /// \param remote_file_ident The identifier of the remote file from which
-    /// the changes were received, or zero if the changes were received from the
-    /// upstream server. It is an error to specify a client file whose entry in
-    /// the "client files" table is expired.
+    /// \param remote_file_ident The identifier of the client file from which
+    /// the changes were received. It is an error to specify a client file
+    /// whose entry in the "client files" table is expired.
     ///
     /// \return True if, and only if changes were made to the Realm file (state
     /// or history compartment).
@@ -724,17 +670,16 @@ private:
 
     bool update_upload_progress(version_type orig_client_version, ReciprocalHistory& recip_hist,
                                 UploadCursor upload_progress);
-
-    void fixup_state_and_changesets_for_assigned_file_ident(Transaction&, file_ident_type);
-
-    void record_current_schema_version();
-    static void record_current_schema_version(Array& schema_versions, version_type snapshot_version);
 };
 
 
 class ServerHistory::Context {
 public:
     virtual std::mt19937_64& server_history_get_random() noexcept = 0;
+
+    /// The time used for the "last seen" timestamps of client files. The
+    /// default implementation returns the current time of the system clock.
+    virtual sync::Clock::time_point server_history_get_now() const noexcept;
 
 protected:
     Context() noexcept = default;
@@ -746,21 +691,6 @@ bool operator==(const ServerHistory::HistoryContents&, const ServerHistory::Hist
 
 
 // Implementation
-
-constexpr bool ServerHistory::is_direct_client(ClientType client_type) noexcept
-{
-    switch (client_type) {
-        case ClientType::legacy:
-        case ClientType::regular:
-        case ClientType::subserver:
-            return true;
-        case ClientType::upstream:
-        case ClientType::indirect:
-        case ClientType::self:
-            break;
-    }
-    return false;
-}
 
 inline ServerHistory::IntegratableChangeset::IntegratableChangeset(file_ident_type cfi, timestamp_type ot,
                                                                    file_ident_type ofi, UploadCursor uc,
@@ -795,19 +725,15 @@ bool ServerHistory::transact(H handler, sync::VersionInfo& version_info)
     return false;
 }
 
+
 inline ServerHistory::Accessors::Accessors(Allocator& alloc) noexcept
     : root{alloc}
     , client_files{alloc}
     , sync_history{alloc}
-    , upstream_status{alloc}
-    , partial_sync{alloc}
-    , schema_versions{alloc}
     , cf_ident_salts{alloc}
     , cf_client_versions{alloc}
     , cf_rh_base_versions{alloc}
     , cf_recip_hist_refs{alloc}
-    , cf_proxy_files{alloc}
-    , cf_client_types{alloc}
     , cf_last_seen_timestamps{alloc}
     , cf_locked_server_versions{alloc}
     , sh_version_salts{alloc}
@@ -816,20 +742,14 @@ inline ServerHistory::Accessors::Accessors(Allocator& alloc) noexcept
     , sh_timestamps{alloc}
     , sh_changesets{alloc}
     , sh_cumul_byte_sizes{alloc}
-    , ct_history{alloc}
 {
     client_files.set_parent(&root, s_client_files_iip);
     sync_history.set_parent(&root, s_sync_history_iip);
-    upstream_status.set_parent(&root, s_upstream_status_iip);
-    partial_sync.set_parent(&root, s_partial_sync_iip);
-    schema_versions.set_parent(&root, s_schema_versions_iip);
 
     cf_ident_salts.set_parent(&client_files, s_cf_ident_salts_iip);
     cf_client_versions.set_parent(&client_files, s_cf_client_versions_iip);
     cf_rh_base_versions.set_parent(&client_files, s_cf_rh_base_versions_iip);
     cf_recip_hist_refs.set_parent(&client_files, s_cf_recip_hist_refs_iip);
-    cf_proxy_files.set_parent(&client_files, s_cf_proxy_files_iip);
-    cf_client_types.set_parent(&client_files, s_cf_client_types_iip);
     cf_last_seen_timestamps.set_parent(&client_files, s_cf_last_seen_timestamps_iip);
     cf_locked_server_versions.set_parent(&client_files, s_cf_locked_server_versions_iip);
 
@@ -839,8 +759,6 @@ inline ServerHistory::Accessors::Accessors(Allocator& alloc) noexcept
     sh_timestamps.set_parent(&sync_history, s_sh_timestamps_iip);
     sh_changesets.set_parent(&sync_history, s_sh_changesets_iip);
     sh_cumul_byte_sizes.set_parent(&sync_history, s_sh_cumul_byte_sizes_iip);
-
-    ct_history.set_parent(&root, s_ct_history_iip);
 }
 
 inline void ServerHistory::Accessors::set_parent(ArrayParent* parent, size_t index) noexcept

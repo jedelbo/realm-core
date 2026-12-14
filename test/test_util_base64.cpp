@@ -69,6 +69,15 @@ TEST(Base64_Decode)
 }
 
 
+TEST(Base64_Decode_EmptyInputAndBuffer)
+{
+    std::vector<char> empty;
+    auto result = base64_decode(Span<const char>(), Span<char>(empty.data(), empty.size()));
+    CHECK(result);
+    CHECK_EQUAL(*result, 0);
+}
+
+
 TEST(Base64_Decode_AdjacentBuffers)
 {
     char buffer[10] = "Zg==\0"; // "f" + blank space + terminating zero

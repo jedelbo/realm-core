@@ -37,7 +37,6 @@ namespace realm::app {
 class App;
 struct AppError;
 class MetadataStore;
-class MongoClient;
 
 struct UserProfile {
     // The full name of the user.
@@ -184,23 +183,8 @@ public:
     // ------------------------------------------------------------------------
     // SDK public API
 
-    /// Returns true if the user's only identity is anonymous.
-    bool is_anonymous() const REQUIRES(!m_mutex);
-
-    std::string device_id() const REQUIRES(!m_mutex);
-    bool has_device_id() const REQUIRES(!m_mutex);
-    UserProfile user_profile() const REQUIRES(!m_mutex);
-    std::vector<UserIdentity> identities() const REQUIRES(!m_mutex);
-
-    // Custom user data embedded in the access token.
-    std::optional<bson::BsonDocument> custom_data() const REQUIRES(!m_mutex);
-
     // Get the app instance that this user belongs to.
     std::shared_ptr<app::App> app() const REQUIRES(!m_mutex);
-
-    /// Retrieves a general-purpose service client for the Realm Cloud service
-    /// @param service_name The name of the cluster
-    app::MongoClient mongo_client(const std::string& service_name) REQUIRES(!m_mutex);
 
     // Log the user out and mark it as such. This will also close its associated Sessions.
     void log_out() REQUIRES(!m_mutex);
@@ -250,8 +234,6 @@ private:
     const std::string m_user_id;
     UserData m_data GUARDED_BY(m_mutex);
     std::atomic<int> m_seconds_to_adjust_time_for_testing = 0;
-
-    bool do_is_anonymous() const REQUIRES(m_mutex);
 };
 
 } // namespace realm::app

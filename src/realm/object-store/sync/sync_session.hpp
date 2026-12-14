@@ -41,7 +41,6 @@ class SyncUser;
 
 namespace sync {
 class Session;
-class MigrationStore;
 } // namespace sync
 
 namespace _impl {
@@ -404,19 +403,12 @@ private:
     static util::UniqueFunction<void(std::optional<app::AppError>)>
     handle_refresh(const std::shared_ptr<SyncSession>&, bool);
 
-    // Initialize or tear down the subscription store based on whether or not flx_sync_requested is true
-    void update_subscription_store(bool flx_sync_requested, std::optional<sync::SubscriptionSet> new_subs)
-        REQUIRES(!m_state_mutex);
     void create_subscription_store() REQUIRES(m_state_mutex);
     void set_write_validator_factory(std::weak_ptr<sync::SubscriptionStore> weak_sub_mgr);
-    // Update the sync config after a PBS->FLX migration or FLX->PBS rollback occurs
-    void apply_sync_config_after_migration_or_rollback() REQUIRES(!m_config_mutex, !m_state_mutex);
-    void save_sync_config_after_migration_or_rollback() REQUIRES(!m_config_mutex);
 
     void download_fresh_realm(const sync::SessionErrorInfo& error_info)
         REQUIRES(!m_config_mutex, !m_state_mutex, !m_connection_state_mutex);
-    void handle_fresh_realm_downloaded(DBRef db, Status result, const sync::SessionErrorInfo& cr_error_info,
-                                       std::optional<sync::SubscriptionSet> new_subs = std::nullopt)
+    void handle_fresh_realm_downloaded(DBRef db, Status result, const sync::SessionErrorInfo& cr_error_info)
         REQUIRES(!m_state_mutex, !m_config_mutex, !m_connection_state_mutex);
     void handle_error(sync::SessionErrorInfo) REQUIRES(!m_state_mutex, !m_config_mutex, !m_connection_state_mutex);
     void handle_bad_auth(const std::shared_ptr<SyncUser>& user, Status status)
@@ -502,14 +494,8 @@ private:
     const std::shared_ptr<DB> m_db;
     // The subscription store base is lazily created when needed, but never destroyed
     std::shared_ptr<sync::SubscriptionStore> m_subscription_store_base GUARDED_BY(m_state_mutex);
-    // m_flx_subscription_store will either point to m_subscription_store_base if currently using FLX
-    // or set to nullptr if currently using PBS (mutable for client PBS->FLX migration)
+    // m_flx_subscription_store points to m_subscription_store_base if using FLX, and is nullptr otherwise
     std::shared_ptr<sync::SubscriptionStore> m_flx_subscription_store GUARDED_BY(m_state_mutex);
-    // Original sync config for reverting back to PBS if FLX migration is rolled back
-    const std::shared_ptr<SyncConfig> m_original_sync_config; // does not change after construction
-    std::shared_ptr<SyncConfig> m_migrated_sync_config GUARDED_BY(m_config_mutex);
-    const std::shared_ptr<sync::MigrationStore> m_migration_store;
-    std::optional<int64_t> m_migration_sentinel_query_version GUARDED_BY(m_state_mutex);
     std::optional<sync::SessionErrorInfo> m_client_reset_error GUARDED_BY(m_state_mutex);
     DBRef m_client_reset_fresh_copy GUARDED_BY(m_state_mutex);
     _impl::SyncClient& m_client;

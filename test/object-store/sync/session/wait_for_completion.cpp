@@ -40,7 +40,7 @@ TEST_CASE("SyncSession: wait_for_download_completion() API", "[sync][pbs][sessio
     SECTION("works properly when called after the session is bound") {
         server.start();
         auto user = tsm.fake_user();
-        auto session = sync_session(user, "/async-wait-download-1", [](auto, auto) {});
+        auto session = sync_session(user, [](auto, auto) {});
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
         });
@@ -56,7 +56,7 @@ TEST_CASE("SyncSession: wait_for_download_completion() API", "[sync][pbs][sessio
     SECTION("works properly when called on a logged-out session") {
         server.start();
         auto user = tsm.fake_user();
-        auto session = sync_session(user, "/user-async-wait-download-3", [](auto, auto) {});
+        auto session = sync_session(user, [](auto, auto) {});
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
         });
@@ -85,7 +85,7 @@ TEST_CASE("SyncSession: wait_for_download_completion() API", "[sync][pbs][sessio
     SECTION("aborts properly when queued and the session errors out") {
         auto user = tsm.fake_user();
         std::atomic<int> error_count(0);
-        std::shared_ptr<SyncSession> session = sync_session(user, "/async-wait-download-4", [&](auto, auto) {
+        std::shared_ptr<SyncSession> session = sync_session(user, [&](auto, auto) {
             ++error_count;
         });
         Status err_status(ErrorCodes::SyncProtocolInvariantFailed, "Not a real error message");
@@ -118,7 +118,7 @@ TEST_CASE("SyncSession: wait_for_upload_completion() API", "[sync][pbs][session]
     SECTION("works properly when called after the session is bound") {
         server.start();
         auto user = tsm.fake_user();
-        auto session = sync_session(user, "/async-wait-upload-1", [](auto, auto) {});
+        auto session = sync_session(user, [](auto, auto) {});
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
         });
@@ -134,7 +134,7 @@ TEST_CASE("SyncSession: wait_for_upload_completion() API", "[sync][pbs][session]
     SECTION("works properly when called on a logged-out session") {
         server.start();
         auto user = tsm.fake_user();
-        auto session = sync_session(user, "/user-async-wait-upload-3", [](auto, auto) {});
+        auto session = sync_session(user, [](auto, auto) {});
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
         });
@@ -167,7 +167,7 @@ TEST_CASE("SyncSession: wait_for_upload_completion() API", "[sync][pbs][session]
     //        auto user = SyncManager::shared().get_user("user-async-wait-upload-4",
     //        ENCODE_FAKE_JWT("not_a_real_token"), ENCODE_FAKE_JWT("not_a_real_token"),
     //        dummy_device_id); std::atomic<int> error_count(0); std::shared_ptr<SyncSession> session =
-    //        sync_session(user, "/async-wait-upload-4",
+    //        sync_session(user,
     //                                                            [&](auto e) {
     //            ++error_count;
     //        });

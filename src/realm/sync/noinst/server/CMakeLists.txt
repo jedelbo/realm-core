@@ -5,6 +5,7 @@ set(SERVER_SOURCES
     server_dir.cpp
     server_file_access_cache.cpp
     server_history.cpp
+    state_realm.cpp
 )
 
 set(SERVER_HEADERS
@@ -18,6 +19,7 @@ set(SERVER_HEADERS
     server_file_access_cache.hpp
     server_history.hpp
     server_impl_base.hpp
+    state_realm.hpp
 )
 
 
@@ -35,4 +37,22 @@ elseif(REALM_HAVE_OPENSSL)
     target_sources(SyncServer PRIVATE crypto_server_openssl.cpp)
 else()
     target_sources(SyncServer PRIVATE crypto_server_stub.cpp)
+endif()
+
+# The sync server as a standalone program.
+add_executable(RealmSyncServer EXCLUDE_FROM_ALL sync_server_tool.cpp)
+set_target_properties(RealmSyncServer PROPERTIES OUTPUT_NAME "realm-sync-server")
+target_link_libraries(RealmSyncServer SyncServer)
+
+# Token issuing service: exchanges a username and password for an access
+# token signed with the private key matching the sync server's public key.
+# Needs OpenSSL (for scrypt password hashing and RSA signing).
+if(REALM_HAVE_OPENSSL)
+    add_library(TokenIssuer STATIC EXCLUDE_FROM_ALL token_issuer.cpp token_issuer.hpp)
+    add_library(Realm::TokenIssuer ALIAS TokenIssuer)
+    target_link_libraries(TokenIssuer PUBLIC SyncServer OpenSSL::Crypto)
+
+    add_executable(RealmTokenIssuer EXCLUDE_FROM_ALL token_issuer_tool.cpp)
+    set_target_properties(RealmTokenIssuer PROPERTIES OUTPUT_NAME "realm-token-issuer")
+    target_link_libraries(RealmTokenIssuer TokenIssuer)
 endif()

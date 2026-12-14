@@ -116,13 +116,8 @@ const char* get_protocol_error_message(int error_code) noexcept
         case ProtocolError::compensating_write:
             return "Client attempted a write that is disallowed by permissions, or modifies an object outside the "
                    "current query, and the server undid the change";
-        case ProtocolError::migrate_to_flx:
-            return "Server migrated to flexible sync - migrating client to use flexible sync";
         case ProtocolError::bad_progress:
             return "Bad progress information (DOWNLOAD)";
-        case ProtocolError::revert_to_pbs:
-            return "Server rolled back after flexible sync migration - reverting client to partition based "
-                   "sync";
         case ProtocolError::bad_schema_version:
             return "Client tried to open a session with an invalid schema version (BIND)";
         case ProtocolError::schema_version_changed:
@@ -215,17 +210,20 @@ Status protocol_error_to_status(ProtocolError error_code, std::string_view msg)
                 return ErrorCodes::SyncCompensatingWrite;
             case ProtocolError::bad_progress:
                 return ErrorCodes::SyncProtocolInvariantFailed;
-            case ProtocolError::migrate_to_flx:
-                [[fallthrough]];
-            case ProtocolError::revert_to_pbs:
-                return ErrorCodes::WrongSyncType;
             case ProtocolError::bad_schema_version:
                 [[fallthrough]];
             case ProtocolError::schema_version_changed:
                 return ErrorCodes::SyncSchemaMigrationError;
 
             case ProtocolError::limits_exceeded:
-                [[fallthrough]];
+                return ErrorCodes::LimitExceeded;
+            case ProtocolError::unsupported_session_feature:
+                // Such as a state Realm in a file format that the client cannot
+                // read, when it cannot do without one
+                return ErrorCodes::SyncProtocolNegotiationFailed;
+
+            // Codes that the server does not send. A client must not crash on
+            // what a server sends, so they are reported as unknown errors.
             case ProtocolError::token_expired:
                 [[fallthrough]];
             case ProtocolError::bad_authentication:
@@ -236,8 +234,6 @@ Status protocol_error_to_status(ProtocolError error_code, std::string_view msg)
                 [[fallthrough]];
             case ProtocolError::partial_sync_disabled:
                 [[fallthrough]];
-            case ProtocolError::unsupported_session_feature:
-                [[fallthrough]];
             case ProtocolError::too_many_sessions:
                 [[fallthrough]];
             case ProtocolError::server_file_deleted:
@@ -247,7 +243,7 @@ Status protocol_error_to_status(ProtocolError error_code, std::string_view msg)
             case ProtocolError::user_blacklisted:
                 [[fallthrough]];
             case ProtocolError::transact_before_upload:
-                REALM_UNREACHABLE();
+                return ErrorCodes::UnknownError;
         }
         return ErrorCodes::UnknownError;
     }();

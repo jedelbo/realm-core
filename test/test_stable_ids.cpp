@@ -50,7 +50,7 @@ struct MakeServerHistory {
 } // unnamed namespace
 
 
-TEST_TYPES(InstructionReplication_CreateIdColumnInNewTables, MakeClientHistory, MakeServerHistory)
+TEST_TYPES(InstructionReplication_RefusesTableWithoutPrimaryKey, MakeClientHistory, MakeServerHistory)
 {
     SHARED_GROUP_TEST_PATH(test_dir);
     auto history = TEST_TYPE::make_history();
@@ -58,24 +58,32 @@ TEST_TYPES(InstructionReplication_CreateIdColumnInNewTables, MakeClientHistory, 
 
     {
         WriteTransaction wt{sg};
-        wt.get_or_add_table("class_foo");
+        CHECK_THROW(wt.get_or_add_table("class_foo"), IllegalOperation);
+        // The refusal leaves the group untouched, so the transaction can go on
+        CHECK_NOT(wt.has_table("class_foo"));
+        CHECK_EQUAL(wt.get_group().size(), 0);
+        // Tables that are not synchronized need no primary key
+        wt.get_or_add_table("foo");
+        wt.get_group().add_table_with_primary_key("class_bar", type_Int, "_id");
+        wt.get_group().add_table("class_embedded", Table::Type::Embedded);
         wt.commit();
     }
 
-    // Check that only the AddTable instruction is emitted
+    // Check that the AddTable instructions are emitted for the synchronized tables only
     Changeset result;
     auto buffer = history->get_instruction_encoder().release();
     util::SimpleInputStream stream{buffer};
     sync::parse_changeset(stream, result);
-    CHECK_EQUAL(result.size(), 1);
-    CHECK_EQUAL(result.begin()->type(), Instruction::Type::AddTable);
-    auto& instr = result.begin()->get_as<Instruction::AddTable>();
-    CHECK_EQUAL(result.get_string(instr.table), "foo");
+    CHECK_EQUAL(result.size(), 2);
+    for (auto instr : result) {
+        CHECK_EQUAL(instr->type(), Instruction::Type::AddTable);
+    }
 
     auto rt = sg->start_read();
-    ConstTableRef foo = rt->get_table("class_foo");
-    CHECK(foo);
-    CHECK_EQUAL(foo->get_column_count(), 0);
+    rt->verify();
+    CHECK_EQUAL(rt->size(), 3);
+    CHECK_NOT(rt->has_table("class_foo"));
+    CHECK(rt->has_table("foo"));
 }
 
 TEST_TYPES(InstructionReplication_PopulatesObjectIdColumn, MakeClientHistory, MakeServerHistory)
@@ -85,20 +93,6 @@ TEST_TYPES(InstructionReplication_PopulatesObjectIdColumn, MakeClientHistory, Ma
 
     DBRef sg = DB::create(*history, test_dir);
 
-    auto client_file_ident = sg->start_read()->get_sync_file_id();
-
-    // Tables without primary keys:
-    {
-        WriteTransaction wt{sg};
-        TableRef t0 = wt.get_or_add_table("class_t0");
-
-        auto obj0 = t0->create_object();
-        auto obj1 = t0->create_object();
-
-        // Object IDs should be peerID plus a sequence number
-        CHECK_EQUAL(obj0.get_object_id(), GlobalKey(client_file_ident, 0));
-        CHECK_EQUAL(obj1.get_object_id(), GlobalKey(client_file_ident, 1));
-    }
 
     // Tables with integer primary keys:
     {
@@ -147,115 +141,6 @@ TEST_TYPES(InstructionReplication_PopulatesObjectIdColumn, MakeClientHistory, Ma
 
     // Attempting to create a table that already exists causes an assertion failure if different primary key name,
     // type, or nullability is specified. This is not currently testable.
-}
-
-TEST(StableIDs_ChangesGlobalObjectIdWhenPeerIdReceived)
-{
-    SHARED_GROUP_TEST_PATH(test_dir);
-    auto repl = make_client_replication();
-
-    DBRef sg = DB::create(*repl, test_dir);
-
-    ColKey link_col;
-    {
-        WriteTransaction wt{sg};
-        TableRef t0 = wt.get_or_add_table("class_t0");
-        TableRef t1 = wt.get_or_add_table("class_t1");
-        link_col = t0->add_column(*t1, "link");
-
-        Obj t1_k1 = t1->create_object();
-        Obj t0_k1 = t0->create_object().set(link_col, t1_k1.get_key());
-        Obj t0_k2 = t0->create_object();
-
-        // Object IDs should be peerID plus a sequence number
-        CHECK_EQUAL(t0_k1.get_object_id(), GlobalKey(0, 0));
-        CHECK_EQUAL(t0_k2.get_object_id(), GlobalKey(0, 1));
-        wt.commit();
-    }
-
-    bool fix_up_object_ids = true;
-    auto& history = repl->get_history();
-    history.set_client_file_ident({1, 123}, fix_up_object_ids);
-
-    // Save the changeset to replay later
-    UploadCursor upload_cursor{0, 0};
-    std::vector<ClientHistory::UploadChangeset> changesets;
-    version_type locked_server_version; // Dummy
-    history.find_uploadable_changesets(upload_cursor, 2, changesets, locked_server_version);
-    CHECK_GREATER_EQUAL(changesets.size(), 1);
-    auto& changeset = changesets[0].changeset;
-    ChunkedBinaryInputStream stream{changeset};
-    Changeset result;
-    sync::parse_changeset(stream, result);
-
-    // Check that ObjectIds gets translated correctly
-    {
-        ReadTransaction rt{sg};
-        ConstTableRef t0 = rt.get_table("class_t0");
-        ConstTableRef t1 = rt.get_table("class_t1");
-        auto it = t0->begin();
-        GlobalKey oid0 = it->get_object_id();
-        ObjKey link_ndx = it->get<ObjKey>(link_col);
-        ++it;
-        GlobalKey oid1 = it->get_object_id();
-        CHECK_EQUAL(oid0, GlobalKey(1, 0));
-        CHECK_EQUAL(oid1, GlobalKey(1, 1));
-        GlobalKey oid2 = t1->get_object_id(link_ndx);
-        CHECK_EQUAL(oid2.hi(), 1);
-        CHECK_EQUAL(oid2, t1->begin()->get_object_id());
-    }
-
-    // Replay the transaction to see that the instructions were modified.
-    {
-        SHARED_GROUP_TEST_PATH(test_dir_2);
-        auto history_2 = make_client_replication();
-        DBRef sg_2 = DB::create(*history_2, test_dir_2);
-
-        WriteTransaction wt{sg_2};
-        InstructionApplier applier{wt};
-        applier.apply(result);
-        wt.commit();
-
-        // Check same invariants as above.
-        ReadTransaction rt{sg_2};
-        ConstTableRef t0 = rt.get_table("class_t0");
-        ConstTableRef t1 = rt.get_table("class_t1");
-        auto it = t0->begin();
-        GlobalKey oid0 = it->get_object_id();
-        ObjKey link_ndx = it->get<ObjKey>(link_col);
-        ++it;
-        GlobalKey oid1 = it->get_object_id();
-        CHECK_EQUAL(oid0, GlobalKey(1, 0));
-        CHECK_EQUAL(oid1, GlobalKey(1, 1));
-        GlobalKey oid2 = t1->get_object_id(link_ndx);
-        CHECK_EQUAL(oid2.hi(), 1);
-        CHECK_EQUAL(oid2, t1->begin()->get_object_id());
-    }
-}
-
-TEST_TYPES(StableIDs_PersistPerTableSequenceNumber, MakeClientHistory, MakeServerHistory)
-{
-    SHARED_GROUP_TEST_PATH(test_dir);
-    {
-        auto history = TEST_TYPE::make_history();
-        DBRef sg = DB::create(*history, test_dir);
-        WriteTransaction wt{sg};
-        TableRef t0 = wt.get_or_add_table("class_t0");
-        t0->create_object();
-        t0->create_object();
-        CHECK_EQUAL(t0->size(), 2);
-        wt.commit();
-    }
-    {
-        auto history = TEST_TYPE::make_history();
-        DBRef sg = DB::create(*history, test_dir);
-        WriteTransaction wt{sg};
-        TableRef t0 = wt.get_or_add_table("class_t0");
-        t0->create_object();
-        t0->create_object();
-        CHECK_EQUAL(t0->size(), 4);
-        wt.commit();
-    }
 }
 
 TEST_TYPES(StableIDs_CollisionMapping, MakeClientHistory, MakeServerHistory)

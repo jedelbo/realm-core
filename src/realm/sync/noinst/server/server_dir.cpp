@@ -1,6 +1,7 @@
 #include <locale>
 
 #include <realm/sync/noinst/server/server_dir.hpp>
+#include <realm/util/ascii_case.hpp>
 
 using namespace realm;
 
@@ -14,10 +15,12 @@ bool valid_virt_path_segment(const std::string& seg)
     if (seg.front() == '.')
         return false;
     // Prevent spurious clashes between directory names and file names
-    // created by appending `.realm`, `.realm.lock`, or `.realm.management`
-    // to the last component of client specified virtual paths.
-    bool possible_clash = (StringData(seg).ends_with(".realm") || StringData(seg).ends_with(".realm.lock") ||
-                           StringData(seg).ends_with(".realm.management"));
+    // created by appending `.realm`, `.realm.lock`, `.realm.management`, or
+    // `.realm.state` (see _impl::get_state_realm_dir()) to the last component
+    // of client specified virtual paths.
+    bool possible_clash =
+        (StringData(seg).ends_with(".realm") || StringData(seg).ends_with(".realm.lock") ||
+         StringData(seg).ends_with(".realm.management") || StringData(seg).ends_with(".realm.state"));
     if (possible_clash)
         return false;
     std::locale c_loc = std::locale::classic();
@@ -56,6 +59,10 @@ _impl::VirtualPathComponents _impl::parse_virtual_path(const std::string& root_p
         // Parition key style paths will be surrounded in quotes, which Windows
         // doesn't allow in paths.
         segment.erase(std::remove(segment.begin(), segment.end(), '"'), segment.end());
+        // The sync server keeps a Realm in a file named in lower case, so
+        // that it is the same file whether or not the filesystem is
+        // case-sensitive (see SyncConnection's BIND handling).
+        segment = util::to_lower_ascii(segment);
 
         if (!valid_virt_path_segment(segment))
             return result;

@@ -212,9 +212,12 @@ if(REALM_ENABLE_SYNC)
         test_sync.cpp
         test_sync_auth.cpp
         test_sync_history_migration.cpp
+        test_sync_history_trimming.cpp
+    test_sync_state_realm.cpp
         test_sync_protocol_codec.cpp
         test_sync_subscriptions.cpp
         test_sync_pending_bootstraps.cpp
+        test_sync_server_standalone.cpp
         test_sync_error_backoff.cpp
         test_transform_collections_mixed.cpp
         test_transform.cpp
@@ -252,6 +255,10 @@ if(REALM_ENABLE_SYNC)
     add_library(SyncTestLib OBJECT ${SYNC_TESTS} ${SYNC_TEST_HEADERS} ${SYNC_TEST_RESOURCES})
     enable_stdfilesystem(SyncTestLib)
     target_link_libraries(SyncTestLib Sync SyncServer Storage)
+    if(REALM_HAVE_OPENSSL)
+        target_sources(SyncTestLib PRIVATE test_token_issuer.cpp)
+        target_link_libraries(SyncTestLib TokenIssuer)
+    endif()
 
     add_executable(SyncTests main.cpp test_all.cpp ${SYNC_TEST_RESOURCES})
     set_target_properties(SyncTests PROPERTIES OUTPUT_NAME "realm-sync-tests")

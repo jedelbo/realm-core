@@ -186,27 +186,21 @@ Instruction::Payload::Type SyncReplication::get_payload_type(DataType type) cons
 
 void SyncReplication::add_class(TableKey tk, StringData name, Table::Type table_type)
 {
-    Replication::add_class(tk, name, table_type);
+    // Called before the table is added to the group, so the table name must be checked rather than the key.
+    bool is_class = Group::table_name_is_public(name);
 
-    bool is_class = m_transaction->table_is_public(tk);
+    // Objects are identified by their primary key in sync, so a synchronized top-level table must have one.
+    if (is_class && !m_short_circuit && table_type != Table::Type::Embedded) {
+        throw IllegalOperation(
+            util::format("Synchronized table '%1' must have a primary key", Group::table_name_to_class_name(name)));
+    }
+
+    Replication::add_class(tk, name, table_type);
 
     if (is_class && !m_short_circuit) {
         Instruction::AddTable instr;
         instr.table = emit_class_name(name);
-        if (table_type == Table::Type::Embedded) {
-            instr.type = Instruction::AddTable::EmbeddedTable{};
-        }
-        else {
-            auto field = m_encoder.intern_string(""); // FIXME: Should this be "_id"?
-            const bool is_nullable = false;
-            bool is_asymmetric = (table_type == Table::Type::TopLevelAsymmetric);
-            instr.type = Instruction::AddTable::TopLevelTable{
-                field,
-                Instruction::Payload::Type::GlobalKey,
-                is_nullable,
-                is_asymmetric,
-            };
-        }
+        instr.type = Instruction::AddTable::EmbeddedTable{};
         emit(instr);
     }
 }
@@ -234,22 +228,12 @@ void SyncReplication::add_class_with_primary_key(TableKey tk, StringData name, D
 
 void SyncReplication::create_object(const Table* table, GlobalKey oid)
 {
-    if (table->is_embedded()) {
-        unsupported_instruction(); // FIXME: TODO
-    }
-
-    Replication::create_object(table, oid);
+    // A table without a primary key can only be synchronized if it predates the refusal in add_class().
     if (select_table(*table)) {
-        if (table->get_primary_key_column()) {
-            // Trying to create object without a primary key in a table that
-            // has a primary key column.
-            unsupported_instruction();
-        }
-        Instruction::CreateObject instr;
-        instr.table = m_last_class_name;
-        instr.object = oid;
-        emit(instr);
+        throw IllegalOperation(
+            util::format("Synchronized table '%1' must have a primary key", table->get_class_name()));
     }
+    Replication::create_object(table, oid);
 }
 
 Instruction::PrimaryKey SyncReplication::as_primary_key(Mixed value)
@@ -737,12 +721,12 @@ Instruction::PrimaryKey SyncReplication::primary_key_for_object(const Table& tab
     bool should_emit = select_table(table);
     REALM_ASSERT(should_emit);
 
-    if (table.get_primary_key_column()) {
-        return as_primary_key(table.get_primary_key(key));
+    // Only a table that predates the refusal in add_class() can lack a primary key
+    if (!table.get_primary_key_column()) {
+        throw IllegalOperation(
+            util::format("Synchronized table '%1' must have a primary key", table.get_class_name()));
     }
-
-    GlobalKey global_key = table.get_object_id(key);
-    return global_key;
+    return as_primary_key(table.get_primary_key(key));
 }
 
 void SyncReplication::populate_path_instr(Instruction::PathInstruction& instr, const Table& table, ObjKey key,

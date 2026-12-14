@@ -40,7 +40,7 @@ using realm::util::File;
 
 namespace {
 const std::string base_path = util::make_temp_dir() + "realm_objectstore_sync_metadata.test-dir";
-const std::string metadata_path = base_path + "/mongodb-realm/app%20id/server-utility/metadata/sync_metadata.realm";
+const std::string metadata_path = base_path + "/realm-sync/app%20id/server-utility/metadata/sync_metadata.realm";
 constexpr const char* user_id = "user_id";
 constexpr const char* device_id = "device_id";
 constexpr const char* app_id = "app id";
@@ -601,8 +601,8 @@ TEST_CASE("app metadata: persisted", "[sync][metadata]") {
         }
 
         // Create some files in the user's directory without tracking them
-        auto path_1 = file_manager.realm_file_path(user_id, {}, "file 1", "partition 1");
-        auto path_2 = file_manager.realm_file_path(user_id, {}, "file 2", "partition 2");
+        auto path_1 = file_manager.realm_file_path(user_id, "file 1");
+        auto path_2 = file_manager.realm_file_path(user_id, "file 2");
         File{path_1, File::mode_Write};
         File{path_2, File::mode_Write};
 

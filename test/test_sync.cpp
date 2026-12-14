@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -1563,6 +1564,38 @@ TEST(Sync_FailingReadsOnServerSide)
 }
 
 
+// The sync server takes Realm paths that differ only by case for the same
+// Realm, kept in a file named in lower case, so that it is the same file
+// whether or not the filesystem is case-sensitive.
+TEST(Sync_RealmPathsDifferingOnlyByCaseAreTheSameRealm)
+{
+    TEST_DIR(server_dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+
+    ClientServerFixture fixture(server_dir, test_context);
+    fixture.start();
+    std::string real_path_1 = fixture.map_virtual_to_real_path("/Teams/Red");
+    std::string real_path_2 = fixture.map_virtual_to_real_path("/teams/red");
+    CHECK_EQUAL(real_path_1, real_path_2);
+    CHECK(StringData(real_path_2).ends_with(util::File::resolve("red.realm", "teams")));
+
+    Session session_1 = fixture.make_bound_session(db_1, "/Teams/Red");
+    {
+        WriteTransaction wt{db_1};
+        wt.get_group().add_table_with_primary_key("class_table", type_Int, "id");
+        wt.commit();
+    }
+    session_1.wait_for_upload_complete_or_client_stopped();
+
+    Session session_2 = fixture.make_bound_session(db_2, "/teams/red");
+    session_2.wait_for_download_complete_or_client_stopped();
+    ReadTransaction rt{db_2};
+    CHECK(rt.get_group().get_table("class_table"));
+    CHECK(util::File::exists(real_path_2));
+}
+
+
 TEST(Sync_ErrorAfterServerRestore_BadClientFileIdent)
 {
     TEST_DIR(server_dir);
@@ -1590,13 +1623,15 @@ TEST(Sync_ErrorAfterServerRestore_BadClientFileIdent)
     bool did_fail = false;
     {
         ClientServerFixture fixture(server_dir, test_context);
-        auto error_handler = [&](Status status, bool is_fatal) {
-            CHECK_EQUAL(status, ErrorCodes::SyncClientResetRequired);
-            CHECK(is_fatal);
+        fixture.set_client_side_error_info_handler([&](const SessionErrorInfo& error_info) {
+            CHECK_EQUAL(error_info.status, ErrorCodes::SyncClientResetRequired);
+            CHECK(error_info.is_fatal);
+            // The server asks the client to reset, so that SyncSession
+            // performs an automatic client reset
+            CHECK_EQUAL(error_info.server_requests_action, ProtocolErrorInfo::Action::ClientReset);
             did_fail = true;
             fixture.stop();
-        };
-        fixture.set_client_side_error_handler(error_handler);
+        });
         Session session = fixture.make_bound_session(db, server_path);
         fixture.start();
         session.wait_for_download_complete_or_client_stopped();
@@ -1798,13 +1833,13 @@ TEST(Sync_ErrorAfterServerRestore_BadServerVersion)
     bool did_fail = false;
     {
         ClientServerFixture fixture(server_dir, test_context);
-        auto error_handler = [&](Status status, bool is_fatal) {
-            CHECK_EQUAL(status, ErrorCodes::SyncClientResetRequired);
-            CHECK(is_fatal);
+        fixture.set_client_side_error_info_handler([&](const SessionErrorInfo& error_info) {
+            CHECK_EQUAL(error_info.status, ErrorCodes::SyncClientResetRequired);
+            CHECK(error_info.is_fatal);
+            CHECK_EQUAL(error_info.server_requests_action, ProtocolErrorInfo::Action::ClientReset);
             did_fail = true;
             fixture.stop();
-        };
-        fixture.set_client_side_error_handler(error_handler);
+        });
         Session session = fixture.make_bound_session(db, server_path);
         fixture.start();
         session.wait_for_download_complete_or_client_stopped();
@@ -1873,13 +1908,13 @@ TEST(Sync_ErrorAfterServerRestore_BadClientVersion)
     bool did_fail = false;
     {
         ClientServerFixture fixture(server_dir, test_context);
-        auto error_handler = [&](Status status, bool is_fatal) {
-            CHECK_EQUAL(status, ErrorCodes::SyncClientResetRequired);
-            CHECK(is_fatal);
+        fixture.set_client_side_error_info_handler([&](const SessionErrorInfo& error_info) {
+            CHECK_EQUAL(error_info.status, ErrorCodes::SyncClientResetRequired);
+            CHECK(error_info.is_fatal);
+            CHECK_EQUAL(error_info.server_requests_action, ProtocolErrorInfo::Action::ClientReset);
             did_fail = true;
             fixture.stop();
-        };
-        fixture.set_client_side_error_handler(error_handler);
+        });
         Session session = fixture.make_bound_session(db_1, server_path);
         fixture.start();
         session.wait_for_download_complete_or_client_stopped();
@@ -1939,13 +1974,13 @@ TEST(Sync_ErrorAfterServerRestore_BadClientFileIdentSalt)
     bool did_fail = false;
     {
         ClientServerFixture fixture(server_dir, test_context);
-        auto error_handler = [&](Status status, bool is_fatal) {
-            CHECK_EQUAL(status, ErrorCodes::SyncClientResetRequired);
-            CHECK(is_fatal);
+        fixture.set_client_side_error_info_handler([&](const SessionErrorInfo& error_info) {
+            CHECK_EQUAL(error_info.status, ErrorCodes::SyncClientResetRequired);
+            CHECK(error_info.is_fatal);
+            CHECK_EQUAL(error_info.server_requests_action, ProtocolErrorInfo::Action::ClientReset);
             did_fail = true;
             fixture.stop();
-        };
-        fixture.set_client_side_error_handler(error_handler);
+        });
         Session session = fixture.make_bound_session(db_2, server_path);
         fixture.start();
         session.wait_for_download_complete_or_client_stopped();
@@ -2020,13 +2055,13 @@ TEST(Sync_ErrorAfterServerRestore_BadServerVersionSalt)
     bool did_fail = false;
     {
         ClientServerFixture fixture(server_dir, test_context);
-        auto error_handler = [&](Status status, bool is_fatal) {
-            CHECK_EQUAL(status, ErrorCodes::SyncClientResetRequired);
-            CHECK(is_fatal);
+        fixture.set_client_side_error_info_handler([&](const SessionErrorInfo& error_info) {
+            CHECK_EQUAL(error_info.status, ErrorCodes::SyncClientResetRequired);
+            CHECK(error_info.is_fatal);
+            CHECK_EQUAL(error_info.server_requests_action, ProtocolErrorInfo::Action::ClientReset);
             did_fail = true;
             fixture.stop();
-        };
-        fixture.set_client_side_error_handler(error_handler);
+        });
         Session session = fixture.make_bound_session(db_2, server_path);
         fixture.start();
         session.wait_for_download_complete_or_client_stopped();
@@ -2194,7 +2229,7 @@ TEST(Sync_MultipleServers)
 }
 
 
-TEST_IF(Sync_ReadOnlyClient, false)
+TEST(Sync_ReadOnlyClient)
 {
     TEST_CLIENT_DB(db_1);
     TEST_CLIENT_DB(db_2);
@@ -2834,13 +2869,40 @@ TEST(Sync_SSL_Certificate_Verify_Callback_2)
 }
 
 
+// The PEM blocks ("-----BEGIN CERTIFICATE-----" to "-----END CERTIFICATE-----\n")
+// in a certificate chain file, in order. `openssl ca` writes a text dump of each
+// certificate before its PEM block; that is skipped.
+std::vector<std::string> read_pem_certificates(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string text = ss.str();
+    const std::string begin = "-----BEGIN CERTIFICATE-----";
+    const std::string end = "-----END CERTIFICATE-----\n";
+    std::vector<std::string> blocks;
+    for (std::size_t i = text.find(begin); i != std::string::npos; i = text.find(begin, i)) {
+        std::size_t j = text.find(end, i);
+        if (j == std::string::npos)
+            break;
+        blocks.push_back(text.substr(i, j + end.size() - i));
+        i = j + end.size();
+    }
+    return blocks;
+}
+
 // This test checks that the verify callback function receives the expected
-// certificates.
+// certificates: the server's at depth 0 and the signing CA's at depth 1, as in
+// the chain the server presents.
 TEST(Sync_SSL_Certificate_Verify_Callback_3)
 {
     TEST_DIR(server_dir);
     TEST_CLIENT_DB(db);
     std::string ca_dir = get_test_resource_path();
+    std::vector<std::string> chain = read_pem_certificates(ca_dir + "localhost-chain.crt.pem");
+    CHECK_EQUAL(chain.size(), 2);
+    if (chain.size() != 2)
+        return;
 
     Session::port_type server_port_ssl = 0;
     auto ssl_verify_callback = [&](const std::string server_address, Session::port_type server_port,
@@ -2849,17 +2911,10 @@ TEST(Sync_SSL_Certificate_Verify_Callback_3)
         server_port_ssl = server_port;
 
         CHECK(depth == 0 || depth == 1);
-        if (depth == 1) {
-            CHECK_EQUAL(pem_size, 2082);
-            CHECK_EQUAL(pem_data[93], 'G');
-        }
-        else {
-            CHECK_EQUAL(pem_size, 1700);
+        if (depth == 0 || depth == 1)
+            CHECK_EQUAL(std::string(pem_data, pem_size), chain[depth]);
+        if (depth == 0)
             CHECK_EQUAL(preverify_ok, 1);
-            CHECK_EQUAL(pem_data[1667], 'J');
-            CHECK_EQUAL(pem_data[1698], '-');
-            CHECK_EQUAL(pem_data[1699], '\n');
-        }
 
         return true;
     };
@@ -2921,7 +2976,7 @@ TEST_IF(Sync_SSL_Certificate_Verify_Callback_External, false)
     session_config.ssl_trust_certificate_path = util::none;
     session_config.ssl_verify_callback = ssl_verify_callback;
 
-    Session session(client, db, nullptr, nullptr, std::move(session_config));
+    Session session(client, db, nullptr, std::move(session_config));
     session.wait_for_download_complete_or_client_stopped();
 
     client.shutdown_and_wait();
@@ -3313,7 +3368,7 @@ TEST(Sync_UploadDownloadProgress_3)
         server.run();
     });
 
-    Session session(client, db, nullptr, nullptr, std::move(config));
+    Session session(client, db, nullptr, std::move(config));
 
     session.wait_for_upload_complete_or_client_stopped();
     session.wait_for_download_complete_or_client_stopped();
@@ -3388,6 +3443,7 @@ TEST(Sync_UploadDownloadProgress_4)
 
     ClientServerFixture::Config config;
     config.max_download_size = size_t(1e5);
+    config.disable_state_realm_bootstrap = true; // Download the changesets
     ClientServerFixture fixture(server_dir, test_context, std::move(config));
     fixture.start();
 
@@ -3558,7 +3614,7 @@ TEST(Sync_UploadDownloadProgress_6)
         session_pf.future.get()->reset();
         complete_pf.promise.emplace_value();
     };
-    auto session = std::make_unique<Session>(client, db, nullptr, nullptr, std::move(session_config));
+    auto session = std::make_unique<Session>(client, db, nullptr, std::move(session_config));
     session_pf.promise.emplace_value(&session);
     complete_pf.future.get();
     CHECK(!session);
@@ -3608,7 +3664,7 @@ TEST(Sync_UploadDownloadProgress_7)
     session_config.realm_identifier = "/test";
     session_config.signed_user_token = g_signed_test_user_token;
 
-    Session session(client, db, nullptr, nullptr, std::move(session_config));
+    Session session(client, db, nullptr, std::move(session_config));
 
     client.shutdown_and_wait();
     server.stop();
@@ -4548,6 +4604,7 @@ TEST(Sync_UploadLogCompactionEnabled)
 
     ClientServerFixture::Config config;
     config.disable_upload_compaction = false;
+    config.disable_state_realm_bootstrap = true; // Download the changesets
     ClientServerFixture fixture(server_dir, test_context, std::move(config));
     fixture.start();
 
@@ -4603,7 +4660,7 @@ TEST(Sync_UploadLogCompactionDisabled)
 
     ClientServerFixture::Config config;
     config.disable_upload_compaction = true;
-    config.disable_history_compaction = true;
+    config.disable_state_realm_bootstrap = true; // Download the changesets
     ClientServerFixture fixture{server_dir, test_context, std::move(config)};
     fixture.start();
 
@@ -5001,7 +5058,7 @@ TEST_IF(Sync_SSL_Certificates, false)
             }
         };
 
-        Session session{client, db, nullptr, nullptr, std::move(session_config)};
+        Session session{client, db, nullptr, std::move(session_config)};
         session.wait_for_download_complete_or_client_stopped();
     }
 }
@@ -6880,7 +6937,7 @@ TEST(Sync_SetAndGetEmptyReciprocalChangeset)
     TEST_CLIENT_DB(db);
 
     auto& history = get_history(db);
-    history.set_client_file_ident(SaltedFileIdent{1, 0x1234567812345678}, false);
+    history.set_client_file_ident(SaltedFileIdent{1, 0x1234567812345678});
     timestamp_type timestamp{1};
     history.set_local_origin_timestamp_source([&] {
         return ++timestamp;
@@ -6956,7 +7013,7 @@ TEST(Sync_SetEmptyReciprocalChangesetAfterNonEmptyReciprocalChangeset)
     TEST_CLIENT_DB(db);
 
     auto& history = get_history(db);
-    history.set_client_file_ident(SaltedFileIdent{1, 0x1234567812345678}, false);
+    history.set_client_file_ident(SaltedFileIdent{1, 0x1234567812345678});
     timestamp_type timestamp{1};
     history.set_local_origin_timestamp_source([&] {
         return ++timestamp;
@@ -7045,7 +7102,7 @@ TEST(Sync_GetEmptyReciprocalChangesetFromCache)
     TEST_CLIENT_DB(db);
 
     auto& history = get_history(db);
-    history.set_client_file_ident(SaltedFileIdent{1, 0x1234567812345678}, false);
+    history.set_client_file_ident(SaltedFileIdent{1, 0x1234567812345678});
     timestamp_type timestamp{1};
     history.set_local_origin_timestamp_source([&] {
         return ++timestamp;
@@ -7175,7 +7232,7 @@ TEST(Sync_GetEmptyReciprocalChangesetFromArray)
     TEST_CLIENT_DB(db);
 
     auto& history = get_history(db);
-    history.set_client_file_ident(SaltedFileIdent{1, 0x1234567812345678}, false);
+    history.set_client_file_ident(SaltedFileIdent{1, 0x1234567812345678});
     timestamp_type timestamp{1};
     history.set_local_origin_timestamp_source([&] {
         return ++timestamp;
@@ -7302,7 +7359,7 @@ TEST(Sync_InvalidChangesetFromServer)
     TEST_CLIENT_DB(db);
 
     auto& history = get_history(db);
-    history.set_client_file_ident(SaltedFileIdent{2, 0x1234567812345678}, false);
+    history.set_client_file_ident(SaltedFileIdent{2, 0x1234567812345678});
 
     instr::CreateObject bad_instr;
     bad_instr.object = InternString{1};
@@ -7332,7 +7389,7 @@ TEST(Sync_ServerVersionsSkippedFromDownloadCursor)
     TEST_CLIENT_DB(db);
 
     auto& history = get_history(db);
-    history.set_client_file_ident(SaltedFileIdent{2, 0x1234567812345678}, false);
+    history.set_client_file_ident(SaltedFileIdent{2, 0x1234567812345678});
     timestamp_type timestamp{1};
     history.set_local_origin_timestamp_source([&] {
         return ++timestamp;
@@ -7392,7 +7449,7 @@ TEST(Sync_NonIncreasingServerVersions)
     TEST_CLIENT_DB(db);
 
     auto& history = get_history(db);
-    history.set_client_file_ident(SaltedFileIdent{2, 0x1234567812345678}, false);
+    history.set_client_file_ident(SaltedFileIdent{2, 0x1234567812345678});
     timestamp_type timestamp{1};
     history.set_local_origin_timestamp_source([&] {
         return ++timestamp;
@@ -7465,7 +7522,7 @@ TEST(Sync_DanglingLinksCountInPriorSize)
     ClientReplication repl;
     auto local_db = realm::DB::create(repl, path);
     auto& history = repl.get_history();
-    history.set_client_file_ident(sync::SaltedFileIdent{1, 123456}, true);
+    history.set_client_file_ident(sync::SaltedFileIdent{1, 123456});
 
     version_type last_version, last_version_observed = 0;
     auto dump_uploadable = [&] {
@@ -7540,48 +7597,6 @@ TEST(Sync_DanglingLinksCountInPriorSize)
     CHECK_EQUAL(changeset.get_string(mpark::get<InternString>(arr_insert_instr.value.data.link.target)),
                 StringData("target3"));
     CHECK_EQUAL(arr_insert_instr.prior_size, 2);
-}
-
-// This test calls row_for_object_id() for various object ids and tests that
-// the right value is returned including that no assertions are hit.
-TEST(Sync_RowForGlobalKey)
-{
-    TEST_CLIENT_DB(db);
-
-    {
-        WriteTransaction wt(db);
-        TableRef table = wt.add_table("class_foo");
-        table->add_column(type_Int, "i");
-        wt.commit();
-    }
-
-    // Check that various object_ids are not in the table.
-    {
-        ReadTransaction rt(db);
-        ConstTableRef table = rt.get_table("class_foo");
-        CHECK(table);
-
-        // Default constructed GlobalKey
-        {
-            GlobalKey object_id;
-            auto row_ndx = table->get_objkey(object_id);
-            CHECK_NOT(row_ndx);
-        }
-
-        // GlobalKey with small lo and hi values
-        {
-            GlobalKey object_id{12, 24};
-            auto row_ndx = table->get_objkey(object_id);
-            CHECK_NOT(row_ndx);
-        }
-
-        // GlobalKey with lo and hi values past the 32 bit limit.
-        {
-            GlobalKey object_id{uint_fast64_t(1) << 50, uint_fast64_t(1) << 52};
-            auto row_ndx = table->get_objkey(object_id);
-            CHECK_NOT(row_ndx);
-        }
-    }
 }
 
 TEST(Sync_FirstPromoteToWriteAdvancesRead)

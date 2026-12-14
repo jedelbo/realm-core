@@ -31,8 +31,7 @@ TEST_CASE("sync: Connection state changes", "[sync][session][connection change]"
     auto user = tsm.fake_user();
 
     SECTION("register connection change listener") {
-        auto session = sync_session(
-            user, "/connection-state-changes-1", [](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded);
+        auto session = sync_session(user, [](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded);
 
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
@@ -54,8 +53,7 @@ TEST_CASE("sync: Connection state changes", "[sync][session][connection change]"
     }
 
     SECTION("unregister connection change listener") {
-        auto session = sync_session(
-            user, "/connection-state-changes-2", [](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded);
+        auto session = sync_session(user, [](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded);
 
         EventLoop::main().run_until([&] {
             return sessions_are_active(*session);
@@ -88,8 +86,7 @@ TEST_CASE("sync: Connection state changes", "[sync][session][connection change]"
 
     SECTION("unregister connection change listener during callback") {
         int listener1_call_cnt = 0;
-        auto session = sync_session(
-            user, "/connection-state-changes-3", [](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded);
+        auto session = sync_session(user, [](auto, auto) {}, SyncSessionStopPolicy::AfterChangesUploaded);
         std::mutex mutex;
         std::unique_lock lock(mutex);
         uint64_t token1 = session->register_connection_change_callback(

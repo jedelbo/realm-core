@@ -285,6 +285,10 @@ public:
         return table_name_to_class_name(get_table_name(key));
     }
     bool table_is_public(TableKey key) const;
+    static bool table_name_is_public(StringData table_name) noexcept
+    {
+        return table_name.begins_with(g_class_name_prefix);
+    }
     static StringData table_name_to_class_name(StringData table_name)
     {
         if (table_name.begins_with(g_class_name_prefix)) {
@@ -366,6 +370,13 @@ public:
     /// util::File::Exists will be thrown if the file exists already.
     void write(const std::string& path, const char* encryption_key = nullptr, uint64_t version = 0,
                bool write_history = true) const;
+
+    /// Write this database to the specified output stream, as a full fledged
+    /// Realm file like the overload above with a nonzero version does. The
+    /// file is written in streaming form, without encryption, and from start
+    /// to end without seeking back, so the stream may compress or send it as it
+    /// goes.
+    void write(std::ostream& out, uint64_t version, bool write_history) const;
 
     /// Write this database to a memory buffer.
     ///
@@ -919,7 +930,7 @@ inline StringData Group::get_table_name(TableKey key) const
 
 inline bool Group::table_is_public(TableKey key) const
 {
-    return get_table_name(key).begins_with(g_class_name_prefix);
+    return table_name_is_public(get_table_name(key));
 }
 
 inline bool Group::has_table(StringData name) const noexcept

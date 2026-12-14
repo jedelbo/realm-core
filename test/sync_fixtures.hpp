@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <condition_variable>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -406,6 +409,39 @@ private:
 };
 
 
+// Keeps track of the newest state Realm of each Realm of a server, by way of
+// Server::Config::state_realm_callback. Must outlive the server.
+class StateRealmWatcher {
+public:
+    std::function<Server::StateRealmCallback> callback()
+    {
+        return [this](std::string_view virt_path, sync::version_type server_version) {
+            std::lock_guard lock{m_mutex};
+            m_versions[std::string(virt_path)] = server_version;
+            m_cond.notify_all();
+        };
+    }
+
+    // Wait until the newest state Realm of the specified Realm is at the
+    // specified server version or later. Returns false if it did not happen
+    // within the timeout.
+    bool wait_for(const std::string& virt_path, sync::version_type server_version,
+                  std::chrono::milliseconds timeout = std::chrono::seconds(30))
+    {
+        std::unique_lock lock{m_mutex};
+        return m_cond.wait_for(lock, timeout, [&] {
+            auto i = m_versions.find(virt_path);
+            return i != m_versions.end() && i->second >= server_version;
+        });
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cond;
+    std::map<std::string, sync::version_type> m_versions;
+};
+
+
 class MultiClientServerFixture {
 public:
     enum class ClusterTopology { separate_nodes, two_tiers, one_node_per_tier };
@@ -432,10 +468,16 @@ public:
 
         bool disable_upload_compaction = false;
 
-        bool disable_history_compaction = false;
-        std::chrono::seconds history_ttl = std::chrono::seconds::max();
-        std::chrono::seconds history_compaction_interval = std::chrono::seconds{3600};
-        const Clock* history_compaction_clock = nullptr;
+        // See Server::Config. Zero disables history trimming.
+        std::chrono::seconds history_ttl = std::chrono::seconds{0};
+        std::chrono::seconds history_trim_interval = std::chrono::seconds{3600};
+        Clock* history_clock = nullptr;
+
+        // See Server::Config
+        std::chrono::milliseconds server_state_realm_interval = std::chrono::seconds(10);
+        std::function<Server::StateRealmCallback> server_state_realm_callback;
+        std::size_t server_state_realm_block_size = 0;
+        std::function<Server::StateBlockCallback> server_state_block_callback;
 
         size_t max_download_size = 0x1000000; // 16 MB as in Server::Config
 
@@ -446,6 +488,10 @@ public:
 #endif
 
         bool disable_upload_activation_delay = false;
+
+        // See Client::Config
+        bool disable_state_realm_bootstrap = false;
+        int client_state_realm_file_format_version = 0;
 
         ClusterTopology cluster_topology = ClusterTopology::separate_nodes;
 
@@ -515,6 +561,9 @@ public:
             if (!config.server_public_key_path.empty())
                 public_key = PKey::load_public(config.server_public_key_path);
             Server::Config config_2;
+            // Without a public key the server rejects every connection unless
+            // authentication is explicitly turned off.
+            config_2.allow_unauthenticated = !public_key;
             config_2.max_open_files = config.server_max_open_files;
             config_2.logger = m_server_loggers[i];
             config_2.token_expiration_clock = &m_fake_token_expiration_clock;
@@ -524,6 +573,13 @@ public:
             config_2.connection_reaper_timeout = config.server_connection_reaper_timeout;
             config_2.connection_reaper_interval = config.server_connection_reaper_interval;
             config_2.max_download_size = config.max_download_size;
+            config_2.history_ttl = config.history_ttl;
+            config_2.history_trim_interval = config.history_trim_interval;
+            config_2.history_clock = config.history_clock;
+            config_2.state_realm_interval = config.server_state_realm_interval;
+            config_2.state_realm_callback = config.server_state_realm_callback;
+            config_2.state_realm_block_size = config.server_state_realm_block_size;
+            config_2.state_block_callback = config.server_state_block_callback;
             config_2.tcp_no_delay = true;
             config_2.authorization_header_name = config.authorization_header_name;
             config_2.encryption_key = config.server_encryption_key;
@@ -549,7 +605,8 @@ public:
             config_2.pong_keepalive_timeout = config.client_pong_timeout;
             config_2.one_connection_per_session = config.one_connection_per_session;
             config_2.disable_upload_activation_delay = config.disable_upload_activation_delay;
-            config_2.fix_up_object_ids = true;
+            config_2.disable_state_realm_bootstrap = config.disable_state_realm_bootstrap;
+            config_2.state_realm_file_format_version = config.client_state_realm_file_format_version;
             m_clients[i] = std::make_unique<Client>(std::move(config_2));
         }
 
@@ -593,6 +650,22 @@ public:
                 return;
             REALM_ASSERT(error_info);
             handler(error_info->status, error_info->is_fatal);
+        };
+        m_connection_state_change_listeners[client_index] = std::move(handler_wrapped);
+    }
+
+    using ErrorInfoHandler = void(const SessionErrorInfo&);
+
+    // Like set_client_side_error_handler(), but \a handler gets all the
+    // information about the error, such as the action the server requested.
+    void set_client_side_error_info_handler(int client_index, std::function<ErrorInfoHandler> handler)
+    {
+        auto handler_wrapped = [handler = std::move(handler)](ConnectionState state,
+                                                              std::optional<SessionErrorInfo> error_info) {
+            if (state != ConnectionState::disconnected)
+                return;
+            REALM_ASSERT(error_info);
+            handler(*error_info);
         };
         m_connection_state_change_listeners[client_index] = std::move(handler_wrapped);
     }
@@ -698,6 +771,10 @@ public:
         //  connections, while BaaS does not.
         config.service_identifier = "/realm-sync";
         config.realm_identifier = std::move(realm_identifier);
+        // The server requires a valid access token. Tests that care about
+        // which token is used set it explicitly.
+        if (config.signed_user_token.empty())
+            config.signed_user_token = g_signed_test_user_token;
         config.server_port = m_server_ports[server_index];
         config.server_address = "localhost";
         if (m_connection_state_change_listeners[client_index]) {
@@ -717,7 +794,7 @@ public:
             config.connection_state_change_listener = fallback_listener;
         }
 
-        return Session{*m_clients[client_index], std::move(db), nullptr, nullptr, std::move(config)};
+        return Session{*m_clients[client_index], std::move(db), nullptr, std::move(config)};
     }
 
     Session make_bound_session(int client_index, DBRef db, int server_index, std::string server_path,
@@ -861,6 +938,11 @@ public:
     void set_client_side_error_handler(std::function<ErrorHandler> handler)
     {
         MultiClientServerFixture::set_client_side_error_handler(0, std::move(handler));
+    }
+
+    void set_client_side_error_info_handler(std::function<ErrorInfoHandler> handler)
+    {
+        MultiClientServerFixture::set_client_side_error_info_handler(0, std::move(handler));
     }
 
     // Must be called before start().

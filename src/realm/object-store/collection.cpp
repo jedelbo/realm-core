@@ -18,7 +18,6 @@
 
 #include <realm/object-store/collection.hpp>
 
-#include <realm/object-store/audit.hpp>
 #include <realm/object-store/impl/list_notifier.hpp>
 #include <realm/object-store/impl/realm_coordinator.hpp>
 #include <realm/object-store/object_schema.hpp>
@@ -225,23 +224,6 @@ NotificationToken Collection::add_notification_callback(CollectionChangeCallback
         _impl::RealmCoordinator::register_notifier(m_notifier);
     }
     return {m_notifier, m_notifier->add_callback(std::move(callback), std::move(key_path_array))};
-}
-
-void Collection::record_audit_read(const Obj& obj) const
-{
-    if (auto audit = m_realm->audit_context()) {
-        audit->record_read(m_realm->read_transaction_version(), obj, m_coll_base->get_obj(),
-                           m_coll_base->get_col_key());
-    }
-}
-
-void Collection::record_audit_read(const Mixed& value) const
-{
-    if (auto audit = m_realm->audit_context(); audit && value.is_type(type_TypedLink)) {
-        audit->record_read(m_realm->read_transaction_version(),
-                           m_realm->read_group().get_object(value.get<ObjLink>()), m_coll_base->get_obj(),
-                           m_coll_base->get_col_key());
-    }
 }
 
 namespace {

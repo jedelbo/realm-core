@@ -19,7 +19,6 @@
 #if REALM_APP_SERVICES
 #include <realm/object-store/sync/app.hpp>
 #include <realm/object-store/sync/app_user.hpp>
-#include <realm/object-store/sync/mongo_collection.hpp>
 #endif // REALM_APP_SERVICES
 
 #include <realm/object-store/sync/impl/sync_client.hpp>
@@ -682,13 +681,6 @@ struct realm_app_user_subscription_token : realm::c_api::WrapC {
 struct realm_app_credentials : realm::c_api::WrapC, realm::app::AppCredentials {
     realm_app_credentials(realm::app::AppCredentials credentials)
         : realm::app::AppCredentials{std::move(credentials)}
-    {
-    }
-};
-
-struct realm_mongodb_collection : realm::c_api::WrapC, realm::app::MongoCollection {
-    realm_mongodb_collection(realm::app::MongoCollection collection)
-        : realm::app::MongoCollection(std::move(collection))
     {
     }
 };

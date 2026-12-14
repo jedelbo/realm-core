@@ -57,8 +57,7 @@ using ProxyConfig                     = SyncConfig::ProxyConfig;
 // executed.
 class SessionWrapper final : public util::AtomicRefCountBase, DB::CommitListener {
 public:
-    SessionWrapper(ClientImpl&, DBRef db, std::shared_ptr<SubscriptionStore>, std::shared_ptr<MigrationStore>,
-                   Session::Config&&);
+    SessionWrapper(ClientImpl&, DBRef db, std::shared_ptr<SubscriptionStore>, Session::Config&&);
     ~SessionWrapper() noexcept;
 
     ClientReplication& get_replication() noexcept;
@@ -67,8 +66,6 @@ public:
     bool has_flx_subscription_store() const;
     SubscriptionStore* get_flx_subscription_store();
     PendingBootstrapStore* get_flx_pending_bootstrap_store();
-
-    MigrationStore* get_migration_store();
 
     // Immediately initiate deactivation of the wrapped session. Sets m_closed
     // but *not* m_finalized.
@@ -178,7 +175,6 @@ private:
 
     std::shared_ptr<SubscriptionStore> m_flx_subscription_store;
     std::unique_ptr<PendingBootstrapStore> m_flx_pending_bootstrap_store;
-    std::shared_ptr<MigrationStore> m_migration_store;
 
     // Set to true when this session wrapper is actualized (i.e. the wrapped
     // session is created), or when the wrapper is finalized before actualization.
@@ -210,6 +206,12 @@ private:
     // reliable. Before that, a lot of time may have passed, so our record of
     // the download progress is likely completely out of date.
     bool m_reliable_download_progress = false;
+
+    // Bytes of the Realm file received so far, and in all, while the session
+    // downloads a state Realm to start from, and zero otherwise. Added to the
+    // download progress.
+    std::uint_fast64_t m_state_downloaded = 0;
+    std::uint_fast64_t m_state_downloadable = 0;
 
     // Set to point to an activated session object during actualization of the
     // session wrapper. Set to null during finalization of the session
@@ -932,13 +934,6 @@ SubscriptionStore* SessionImpl::get_flx_subscription_store()
     return m_wrapper.get_flx_subscription_store();
 }
 
-MigrationStore* SessionImpl::get_migration_store()
-{
-    // Should never be called if session is not active
-    REALM_ASSERT_EX(m_state == State::Active, m_state);
-    return m_wrapper.get_migration_store();
-}
-
 SyncClientHookAction SessionImpl::call_debug_hook(const SyncClientHookData& data)
 {
     // Should never be called if session is not active
@@ -1024,6 +1019,16 @@ void SessionImpl::enable_progress_notifications()
     m_wrapper.m_reliable_download_progress = true;
 }
 
+void SessionImpl::on_state_download_progress(std::uint_fast64_t downloaded, std::uint_fast64_t downloadable)
+{
+    m_wrapper.m_state_downloaded = downloaded;
+    m_wrapper.m_state_downloadable = downloadable;
+    if (downloadable == 0)
+        return; // Done, and the progress of the history takes over
+    m_wrapper.m_reliable_download_progress = true;
+    m_wrapper.check_progress(); // Throws
+}
+
 util::Future<std::string> SessionImpl::send_test_command(std::string body)
 {
     if (m_state != State::Active) {
@@ -1066,7 +1071,7 @@ util::Future<std::string> SessionImpl::send_test_command(std::string body)
 // provides a link to the ClientImpl::Session that creates and receives messages with the server with
 // the ClientImpl::Connection that owns the ClientImpl::Session.
 SessionWrapper::SessionWrapper(ClientImpl& client, DBRef db, std::shared_ptr<SubscriptionStore> flx_sub_store,
-                               std::shared_ptr<MigrationStore> migration_store, Session::Config&& config)
+                               Session::Config&& config)
     : m_client{client}
     , m_db(std::move(db))
     , m_replication(m_db->get_replication())
@@ -1096,7 +1101,6 @@ SessionWrapper::SessionWrapper(ClientImpl& client, DBRef db, std::shared_ptr<Sub
     , m_allow_upload_messages(!config.fresh_realm_download)
     , m_schema_version(config.schema_version)
     , m_flx_subscription_store(std::move(flx_sub_store))
-    , m_migration_store(std::move(migration_store))
 {
     REALM_ASSERT(m_db);
     REALM_ASSERT(m_db->get_replication());
@@ -1149,12 +1153,6 @@ PendingBootstrapStore* SessionWrapper::get_flx_pending_bootstrap_store()
 {
     REALM_ASSERT(!m_finalized);
     return m_flx_pending_bootstrap_store.get();
-}
-
-MigrationStore* SessionWrapper::get_migration_store()
-{
-    REALM_ASSERT(!m_finalized);
-    return m_migration_store.get();
 }
 
 inline bool SessionWrapper::mark_abandoned()
@@ -1376,9 +1374,8 @@ void SessionWrapper::force_close()
 
     // Delete the pending bootstrap store since it uses a reference to the logger in m_sess
     m_flx_pending_bootstrap_store.reset();
-    // Clear the subscription and migration store refs since they are owned by SyncSession
+    // Clear the subscription store ref since it is owned by SyncSession
     m_flx_subscription_store.reset();
-    m_migration_store.reset();
     m_sess = nullptr;
     // Everything is being torn down, no need to report connection state anymore
     m_connection_state_change_listener = {};
@@ -1610,6 +1607,12 @@ void SessionWrapper::report_progress(ReportedProgress& p, DownloadableProgress d
         // is only the remaining to download. This is confusing, so make them use
         // the same units.
         p.downloadable = downloadable.as_bytes() + p.downloaded;
+        if (m_state_downloadable > 0) {
+            // Downloading a state Realm, before the history
+            p.downloaded += m_state_downloaded;
+            p.downloadable += m_state_downloadable;
+            download_completed = false;
+        }
         if (!download_completed)
             p.download_estimate = calculate_progress(p.downloaded, p.downloadable, m_final_downloaded);
     }
@@ -1877,11 +1880,9 @@ bool Client::decompose_server_url(const std::string& url, ProtocolEnvelope& prot
 }
 
 
-Session::Session(Client& client, DBRef db, std::shared_ptr<SubscriptionStore> flx_sub_store,
-                 std::shared_ptr<MigrationStore> migration_store, Config&& config)
+Session::Session(Client& client, DBRef db, std::shared_ptr<SubscriptionStore> flx_sub_store, Config&& config)
 {
-    m_impl = new SessionWrapper{*client.m_impl, std::move(db), std::move(flx_sub_store), std::move(migration_store),
-                                std::move(config)}; // Throws
+    m_impl = new SessionWrapper{*client.m_impl, std::move(db), std::move(flx_sub_store), std::move(config)}; // Throws
 }
 
 

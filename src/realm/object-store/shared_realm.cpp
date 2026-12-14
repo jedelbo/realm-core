@@ -22,7 +22,6 @@
 #include <realm/object-store/impl/realm_coordinator.hpp>
 #include <realm/object-store/impl/transact_log_handler.hpp>
 
-#include <realm/object-store/audit.hpp>
 #include <realm/object-store/binding_context.hpp>
 #include <realm/object-store/list.hpp>
 #include <realm/object-store/object.hpp>
@@ -950,8 +949,6 @@ auto Realm::async_commit_transaction(util::UniqueFunction<void(std::exception_pt
     m_transaction->promote_to_async();
     REALM_ASSERT(m_transaction->holds_write_mutex());
     REALM_ASSERT(!m_notify_only);
-    // auditing is not supported
-    REALM_ASSERT(!audit_context());
     // grab a version lock on current version, push it along with the done block
     // do in-buffer-cache commit_transaction();
     auto handle = m_async_commit_handle++;
@@ -1064,11 +1061,6 @@ void Realm::commit_transaction()
         throw WrongTransactionState("Can't commit a non-existing write transaction");
     }
 
-    DB::VersionID prev_version = transaction().get_version_of_current_transaction();
-    if (auto audit = audit_context()) {
-        audit->prepare_for_write(prev_version);
-    }
-
     m_coordinator->commit_write(*this, /* commit_to_disk */ true);
     cache_new_schema();
 
@@ -1078,9 +1070,6 @@ void Realm::commit_transaction()
         call_completion_callbacks();
         // If we have pending async writes we need to rerequest the write mutex
         check_pending_write_requests();
-    }
-    if (auto audit = audit_context()) {
-        audit->record_write(prev_version, transaction().get_version_of_current_transaction());
     }
 }
 
@@ -1431,11 +1420,6 @@ void Realm::delete_files(const std::string& realm_file_path, bool* did_delete_re
             util::format("Cannot delete files of an open Realm: '%1' is still in use.", realm_file_path),
             realm_file_path);
     }
-}
-
-AuditInterface* Realm::audit_context() const noexcept
-{
-    return m_coordinator ? m_coordinator->audit_context() : nullptr;
 }
 
 namespace {

@@ -19,15 +19,11 @@
 #include <util/sync/sync_test_utils.hpp>
 
 #include <util/test_file.hpp>
-#include <util/sync/baas_admin_api.hpp>
 
 #include <realm/object-store/binding_context.hpp>
 #include <realm/object-store/object_store.hpp>
 #include <realm/object-store/impl/object_accessor_impl.hpp>
 #include <realm/object-store/sync/async_open_task.hpp>
-#include <realm/object-store/sync/mongo_client.hpp>
-#include <realm/object-store/sync/mongo_collection.hpp>
-#include <realm/object-store/sync/mongo_database.hpp>
 
 #include <realm/sync/client_base.hpp>
 #include <realm/sync/protocol.hpp>
@@ -107,54 +103,14 @@ auto do_hash = [](const std::string& name) -> std::string {
 };
 
 ExpectedRealmPaths::ExpectedRealmPaths(const std::string& base_path, const std::string& app_id,
-                                       const std::string& identity, const std::vector<std::string>& legacy_identities,
-                                       const std::string& partition)
+                                       const std::string& identity, const std::string& realm_file_name)
 {
-    // This is copied from SyncManager.cpp string_from_partition() in order to prevent
-    // us changing that function and therefore breaking user's existing paths unknowingly.
-    std::string cleaned_partition;
-    bson::Bson partition_value = bson::parse(partition);
-    switch (partition_value.type()) {
-        case bson::Bson::Type::Int32:
-            cleaned_partition = util::format("i_%1", static_cast<int32_t>(partition_value));
-            break;
-        case bson::Bson::Type::Int64:
-            cleaned_partition = util::format("l_%1", static_cast<int64_t>(partition_value));
-            break;
-        case bson::Bson::Type::String:
-            cleaned_partition = util::format("s_%1", static_cast<std::string>(partition_value));
-            break;
-        case bson::Bson::Type::ObjectId:
-            cleaned_partition = util::format("o_%1", static_cast<ObjectId>(partition_value).to_string());
-            break;
-        case bson::Bson::Type::Uuid:
-            cleaned_partition = util::format("u_%1", static_cast<UUID>(partition_value).to_string());
-            break;
-        case bson::Bson::Type::Null:
-            cleaned_partition = "null";
-            break;
-        default:
-            REALM_ASSERT(false);
-    }
-
-    std::string clean_name = cleaned_partition;
+    std::string clean_name = util::make_percent_encoded_string(realm_file_name);
     std::string cleaned_app_id = util::make_percent_encoded_string(app_id);
-    const auto manager_path = fs::path{base_path}.make_preferred() / "mongodb-realm" / cleaned_app_id;
+    const auto manager_path = fs::path{base_path}.make_preferred() / "realm-sync" / cleaned_app_id;
     const auto preferred_name = manager_path / identity / clean_name;
     current_preferred_path = preferred_name.string() + ".realm";
     fallback_hashed_path = (manager_path / do_hash(preferred_name.string())).string() + ".realm";
-
-    if (legacy_identities.size() < 1)
-        return;
-    auto& local_identity = legacy_identities[0];
-    legacy_sync_directories_to_make.push_back((manager_path / local_identity).string());
-    std::string encoded_partition = util::make_percent_encoded_string(partition);
-    legacy_local_id_path = (manager_path / local_identity / encoded_partition).concat(".realm").string();
-    auto dir_builder = manager_path / "realm-object-server";
-    legacy_sync_directories_to_make.push_back(dir_builder.string());
-    dir_builder /= local_identity;
-    legacy_sync_directories_to_make.push_back(dir_builder.string());
-    legacy_sync_path = (dir_builder / cleaned_partition).string();
 }
 
 std::string unquote_string(std::string_view possibly_quoted_string)
@@ -198,55 +154,19 @@ void subscribe_to_all_and_bootstrap(Realm& realm)
     wait_for_download(realm);
 }
 
-#if REALM_ENABLE_AUTH_TESTS
-
-void wait_for_sessions_to_close(const TestAppSession& test_app_session)
-{
-    timed_sleeping_wait_for(
-        [&]() -> bool {
-            return !test_app_session.sync_manager()->has_existing_sessions();
-        },
-        std::chrono::minutes(5), std::chrono::milliseconds(100));
-}
-
-std::string get_compile_time_base_url()
-{
-#ifdef REALM_MONGODB_ENDPOINT
-    // allows configuration with or without quotes
-    return unquote_string(REALM_QUOTE(REALM_MONGODB_ENDPOINT));
-#else
-    return {};
-#endif // REALM_MONGODB_ENDPOINT
-}
-
-std::string get_compile_time_admin_url()
-{
-#ifdef REALM_ADMIN_ENDPOINT
-    // allows configuration with or without quotes
-    return unquote_string(REALM_QUOTE(REALM_ADMIN_ENDPOINT));
-#else
-    return {};
-#endif // REALM_ADMIN_ENDPOINT
-}
-#endif // REALM_ENABLE_AUTH_TESTS
 
 #if REALM_APP_SERVICES
 AutoVerifiedEmailCredentials::AutoVerifiedEmailCredentials()
 {
-    // emails with this prefix will pass through the baas app due to the register function
-    email = util::format("realm_tests_do_autoverify%1@%2.com", random_string(10), random_string(10));
-    password = random_string(10);
-    static_cast<AppCredentials&>(*this) = AppCredentials::username_password(email, password);
+    // The token issuer only accepts usernames of letters, digits, '.', '_' and '-'
+    static_cast<AppCredentials&>(*this) = AppCredentials::username_password(
+        util::format("realm_tests_do_autoverify%1", random_string(10)), random_string(10));
 }
 
 AutoVerifiedEmailCredentials create_user_and_log_in(app::SharedApp app)
 {
     REQUIRE(app);
     AutoVerifiedEmailCredentials creds;
-    app->provider_client<app::App::UsernamePasswordProviderClient>().register_email(
-        creds.email, creds.password, [&](util::Optional<app::AppError> error) {
-            REQUIRE(!error);
-        });
     log_in_user(app, creds);
     return creds;
 }
@@ -452,366 +372,6 @@ private:
 
 #if REALM_ENABLE_SYNC
 
-#if REALM_ENABLE_AUTH_TESTS
-
-void wait_for_object_to_persist_to_atlas(std::shared_ptr<app::User> user, const AppSession& app_session,
-                                         const std::string& schema_name, const bson::BsonDocument& filter_bson)
-{
-    // While at this point the object has been sync'd successfully, we must also
-    // wait for it to appear in the backing database before terminating sync
-    // otherwise the translator may be terminated before it has a chance to
-    // integrate it into the backing database. If the server were to change
-    // the meaning of "upload complete" to include writing to atlas then this would
-    // not be necessary.
-    app::MongoClient remote_client = user->mongo_client("BackingDB");
-    app::MongoDatabase db = remote_client.db(app_session.config.mongo_dbname);
-    app::MongoCollection object_coll = db[schema_name];
-
-    timed_sleeping_wait_for(
-        [&]() -> bool {
-            auto pf = util::make_promise_future<uint64_t>();
-            object_coll.count(filter_bson, [promise = std::move(pf.promise)](
-                                               uint64_t count, util::Optional<app::AppError> error) mutable {
-                REQUIRE(!error);
-                if (error) {
-                    promise.set_error({ErrorCodes::RuntimeError, error->reason()});
-                }
-                else {
-                    promise.emplace_value(count);
-                }
-            });
-            return pf.future.get() > 0;
-        },
-        std::chrono::minutes(15), std::chrono::milliseconds(500));
-}
-
-void wait_for_num_objects_in_atlas(std::shared_ptr<app::User> user, const AppSession& app_session,
-                                   const std::string& schema_name, size_t expected_size)
-{
-    app::MongoClient remote_client = user->mongo_client("BackingDB");
-    app::MongoDatabase db = remote_client.db(app_session.config.mongo_dbname);
-    app::MongoCollection object_coll = db[schema_name];
-
-    const bson::BsonDocument& filter_bson{};
-    timed_sleeping_wait_for(
-        [&]() -> bool {
-            auto pf = util::make_promise_future<uint64_t>();
-            object_coll.count(filter_bson, [promise = std::move(pf.promise)](
-                                               uint64_t count, util::Optional<app::AppError> error) mutable {
-                REQUIRE(!error);
-                if (error) {
-                    promise.set_error({ErrorCodes::RuntimeError, error->reason()});
-                }
-                else {
-                    promise.emplace_value(count);
-                }
-            });
-            return pf.future.get() >= expected_size;
-        },
-        std::chrono::minutes(15), std::chrono::milliseconds(500));
-}
-
-std::pair<util::Future<ClientResyncMode>, std::function<void(SharedRealm, ThreadSafeReference, bool)>>
-make_client_reset_handler()
-{
-    auto [reset_promise, reset_future] = util::make_promise_future<ClientResyncMode>();
-    auto shared_promise = std::make_shared<decltype(reset_promise)>(std::move(reset_promise));
-    auto fn = [reset_promise = std::move(shared_promise)](SharedRealm, ThreadSafeReference, bool did_recover) {
-        reset_promise->emplace_value(did_recover ? ClientResyncMode::Recover : ClientResyncMode::DiscardLocal);
-    };
-    return std::make_pair(std::move(reset_future), std::move(fn));
-}
-
-void trigger_client_reset(const AppSession& app_session, const SyncSession& sync_session)
-{
-    auto file_ident = sync_session.get_file_ident();
-    REQUIRE(file_ident.ident != 0);
-    app_session.admin_api.trigger_client_reset(app_session.server_app_id, file_ident.ident);
-}
-
-void trigger_client_reset(const AppSession& app_session, const SharedRealm& realm)
-{
-    trigger_client_reset(app_session, *realm->sync_session());
-}
-
-struct BaasClientReset : public TestClientReset {
-    BaasClientReset(const Realm::Config& local_config, const Realm::Config& remote_config,
-                    TestAppSession& test_app_session)
-        : TestClientReset(local_config, remote_config)
-        , m_test_app_session(test_app_session)
-    {
-    }
-
-    TestClientReset* set_development_mode(bool enable) override
-    {
-        const AppSession& app_session = m_test_app_session.app_session();
-        app_session.admin_api.set_development_mode_to(app_session.server_app_id, enable);
-        return this;
-    }
-
-    void run() override
-    {
-        m_did_run = true;
-        const AppSession& app_session = m_test_app_session.app_session();
-        auto sync_manager = m_test_app_session.sync_manager();
-        std::string partition_value = m_local_config.sync_config->partition_value;
-        REALM_ASSERT(partition_value.size() > 2 && *partition_value.begin() == '"' &&
-                     *(partition_value.end() - 1) == '"');
-        partition_value = partition_value.substr(1, partition_value.size() - 2);
-        Partition partition = {app_session.config.partition_key.name, partition_value};
-
-        // There is a race in PBS where if initial sync is still in-progress while you're creating the initial
-        // object below, you may end up creating it in your local realm, uploading it, have the translator process
-        // the upload, then initial sync the processed object, and then send it back to you as an erase/create
-        // object instruction.
-        //
-        // So just don't try to do anything until initial sync is done and we're sure the server is in a stable
-        // state.
-        timed_sleeping_wait_for(
-            [&] {
-                return app_session.admin_api.is_initial_sync_complete(app_session.server_app_id, false);
-            },
-            std::chrono::seconds(30), std::chrono::seconds(1));
-
-        auto realm = Realm::get_shared_realm(m_local_config);
-        auto session = sync_manager->get_existing_session(realm->config().path);
-        const std::string object_schema_name = "object";
-        {
-            wait_for_download(*realm);
-            realm->begin_transaction();
-
-            if (m_on_setup) {
-                m_on_setup(realm);
-            }
-
-            auto obj = create_object(*realm, object_schema_name, {m_pk_driving_reset}, {partition});
-            auto table = obj.get_table();
-            auto col = table->get_column_key("value");
-            std::string pk_col_name = table->get_column_name(table->get_primary_key_column());
-            obj.set(col, 1);
-            obj.set(col, 2);
-            constexpr int64_t last_synced_value = 3;
-            obj.set(col, last_synced_value);
-            realm->commit_transaction();
-            wait_for_upload(*realm);
-            wait_for_download(*realm);
-
-            session->pause();
-
-            realm->begin_transaction();
-            obj.set(col, 4);
-            if (m_make_local_changes) {
-                m_make_local_changes(realm);
-            }
-            realm->commit_transaction();
-        }
-
-        trigger_client_reset(app_session, realm);
-
-        {
-            auto realm2 = Realm::get_shared_realm(m_remote_config);
-            wait_for_download(*realm2);
-
-            timed_sleeping_wait_for(
-                [&]() -> bool {
-                    realm2->begin_transaction();
-                    auto table = get_table(*realm2, object_schema_name);
-                    auto objkey = table->find_primary_key({m_pk_driving_reset});
-                    realm2->cancel_transaction();
-                    return bool(objkey);
-                },
-                std::chrono::seconds(60));
-
-            // expect the last sync'd object to be in place
-            realm2->begin_transaction();
-            auto table = get_table(*realm2, object_schema_name);
-            REQUIRE(table->size() >= 1);
-            auto obj = table->get_object_with_primary_key({m_pk_driving_reset});
-            REQUIRE(obj.is_valid());
-            auto col = table->get_column_key("value");
-            REQUIRE(obj.get_any(col) == Mixed{3});
-
-            // make a change
-            table->begin()->set(col, 6);
-            realm2->commit_transaction();
-            wait_for_upload(*realm2);
-            wait_for_download(*realm2);
-
-            realm2->begin_transaction();
-            if (m_make_remote_changes) {
-                m_make_remote_changes(realm2);
-            }
-            realm2->commit_transaction();
-            wait_for_upload(*realm2);
-            wait_for_download(*realm2);
-            realm2->close();
-        }
-
-        // Resuming sync on the first realm should now result in a client reset
-        session->resume();
-        if (m_on_post_local) {
-            m_on_post_local(realm);
-        }
-        if (!m_wait_for_reset_completion) {
-            return;
-        }
-        wait_for_upload(*realm);
-        if (m_on_post_reset) {
-            m_on_post_reset(realm);
-        }
-    }
-
-private:
-    TestAppSession& m_test_app_session;
-};
-
-struct BaasFLXClientReset : public TestClientReset {
-    BaasFLXClientReset(const Realm::Config& local_config, const Realm::Config& remote_config,
-                       const TestAppSession& test_app_session)
-        : TestClientReset(local_config, remote_config)
-        , m_test_app_session(test_app_session)
-    {
-        REALM_ASSERT(m_local_config.sync_config->flx_sync_requested);
-        REALM_ASSERT(m_remote_config.sync_config->flx_sync_requested);
-        REALM_ASSERT(m_local_config.schema->find(c_object_schema_name) != m_local_config.schema->end());
-    }
-
-    TestClientReset* set_development_mode(bool enable) override
-    {
-        const AppSession& app_session = m_test_app_session.app_session();
-        app_session.admin_api.set_development_mode_to(app_session.server_app_id, enable);
-        return this;
-    }
-
-    void run() override
-    {
-        m_did_run = true;
-        const AppSession& app_session = m_test_app_session.app_session();
-
-        auto realm = Realm::get_shared_realm(m_local_config);
-        auto session = realm->sync_session();
-        if (m_on_setup) {
-            m_on_setup(realm);
-        }
-
-        ObjectId pk_of_added_object = [&] {
-            if (m_populate_initial_object) {
-                return m_populate_initial_object(realm);
-            }
-
-            auto ret = ObjectId::gen();
-            constexpr bool create_object = true;
-            subscribe_to_object_by_id(realm, ret, create_object);
-            return ret;
-        }();
-
-        session->pause();
-
-        if (m_make_local_changes) {
-            m_make_local_changes(realm);
-        }
-
-        trigger_client_reset(app_session, realm);
-
-        {
-            auto realm2 = Realm::get_shared_realm(m_remote_config);
-            wait_for_download(*realm2);
-            load_initial_data(realm2);
-
-            timed_sleeping_wait_for(
-                [&]() -> bool {
-                    realm2->begin_transaction();
-                    auto table = get_table(*realm2, c_object_schema_name);
-                    auto objkey = table->find_primary_key({pk_of_added_object});
-                    realm2->cancel_transaction();
-                    return bool(objkey);
-                },
-                std::chrono::seconds(60));
-
-            // expect the last sync'd object to be in place
-            realm2->begin_transaction();
-            auto table = get_table(*realm2, c_object_schema_name);
-            REQUIRE(table->size() >= 1);
-            auto obj = table->get_object_with_primary_key({pk_of_added_object});
-            REQUIRE(obj.is_valid());
-            realm2->commit_transaction();
-
-            if (m_make_remote_changes) {
-                m_make_remote_changes(realm2);
-            }
-            wait_for_upload(*realm2);
-            auto subs = realm2->get_latest_subscription_set();
-            subs.get_state_change_notification(sync::SubscriptionSet::State::Complete).get();
-            realm2->close();
-        }
-
-        // Resuming sync on the first realm should now result in a client reset
-        session->resume();
-        if (m_on_post_local) {
-            m_on_post_local(realm);
-        }
-        wait_for_download(*realm);
-        if (m_on_post_reset) {
-            m_on_post_reset(realm);
-        }
-    }
-
-private:
-    void subscribe_to_object_by_id(SharedRealm realm, ObjectId pk, bool create_object = false)
-    {
-        auto mut_subs = realm->get_latest_subscription_set().make_mutable_copy();
-        Group::TableNameBuffer buffer;
-        auto class_name = Group::class_name_to_table_name(c_object_schema_name, buffer);
-        TableRef table = realm->read_group().get_table(class_name);
-        REALM_ASSERT(table);
-        ColKey id_col = table->get_column_key(c_id_col_name);
-        REALM_ASSERT(id_col);
-        ColKey str_col = table->get_column_key(c_str_col_name);
-        REALM_ASSERT(str_col);
-        Query query_for_added_object = table->where().equal(id_col, pk);
-        mut_subs.insert_or_assign(query_for_added_object);
-        auto subs = std::move(mut_subs).commit();
-        subs.get_state_change_notification(sync::SubscriptionSet::State::Complete).get();
-        if (create_object) {
-            realm->begin_transaction();
-            table->create_object_with_primary_key(pk, {{str_col, "initial value"}});
-            realm->commit_transaction();
-        }
-        wait_for_upload(*realm);
-    }
-
-    void load_initial_data(SharedRealm realm)
-    {
-        auto mut_subs = realm->get_latest_subscription_set().make_mutable_copy();
-        for (const auto& table : realm->schema()) {
-            Query query_for_table(realm->read_group().get_table(table.table_key));
-            mut_subs.insert_or_assign(query_for_table);
-        }
-        auto subs = std::move(mut_subs).commit();
-        subs.get_state_change_notification(sync::SubscriptionSet::State::Complete).get();
-    }
-
-    const TestAppSession& m_test_app_session;
-    constexpr static std::string_view c_object_schema_name = "TopLevel";
-    constexpr static std::string_view c_id_col_name = "_id";
-    constexpr static std::string_view c_str_col_name = "queryable_str_field";
-};
-
-std::unique_ptr<TestClientReset> make_baas_client_reset(const Realm::Config& local_config,
-                                                        const Realm::Config& remote_config,
-                                                        TestAppSession& test_app_session)
-{
-    return std::make_unique<BaasClientReset>(local_config, remote_config, test_app_session);
-}
-
-std::unique_ptr<TestClientReset> make_baas_flx_client_reset(const Realm::Config& local_config,
-                                                            const Realm::Config& remote_config,
-                                                            const TestAppSession& session)
-{
-    return std::make_unique<BaasFLXClientReset>(local_config, remote_config, session);
-}
-
-#endif // REALM_ENABLE_AUTH_TESTS
 
 #endif // REALM_ENABLE_SYNC
 

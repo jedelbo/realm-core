@@ -1,11 +1,14 @@
 #include <realm/sync/noinst/client_impl_base.hpp>
 
+#include <realm/chunked_binary.hpp>
 #include <realm/impl/simulated_failure.hpp>
 #include <realm/sync/changeset_parser.hpp>
 #include <realm/sync/impl/clock.hpp>
 #include <realm/sync/network/http.hpp>
 #include <realm/sync/network/websocket.hpp>
 #include <realm/sync/noinst/client_history_impl.hpp>
+#include <realm/sync/noinst/client_reset.hpp>
+#include <realm/sync/noinst/client_reset_recovery.hpp>
 #include <realm/sync/noinst/client_reset_operation.hpp>
 #include <realm/sync/noinst/sync_schema_migration.hpp>
 #include <realm/sync/protocol.hpp>
@@ -17,6 +20,8 @@
 #include <realm/util/safe_int_ops.hpp>
 #include <realm/util/scope_exit.hpp>
 #include <realm/util/to_string.hpp>
+#include <realm/util/compression.hpp>
+#include <realm/util/file_mapper.hpp>
 #include <realm/util/uri.hpp>
 #include <realm/version.hpp>
 
@@ -144,9 +149,10 @@ ClientImpl::ClientImpl(ClientConfig config)
     , m_fast_reconnect_limit{config.fast_reconnect_limit}
     , m_reconnect_backoff_info{config.reconnect_backoff_info}
     , m_disable_upload_activation_delay{config.disable_upload_activation_delay}
+    , m_disable_state_realm_bootstrap{config.disable_state_realm_bootstrap}
+    , m_state_realm_file_format_version{config.state_realm_file_format_version}
     , m_dry_run{config.dry_run}
     , m_enable_default_port_hack{config.enable_default_port_hack}
-    , m_fix_up_object_ids{config.fix_up_object_ids}
     , m_roundtrip_time_handler{std::move(config.roundtrip_time_handler)}
     , m_socket_provider{std::move(config.socket_provider)}
     , m_client_protocol{} // Throws
@@ -1391,6 +1397,18 @@ void Connection::receive_download_message(session_ident_type session_ident, cons
     }
 }
 
+void Connection::receive_state_message(session_ident_type session_ident, const StateMessage& message)
+{
+    Session* sess = find_and_validate_session(session_ident, "STATE");
+    if (REALM_UNLIKELY(!sess)) {
+        return;
+    }
+
+    if (auto status = sess->receive_state_message(message); !status.is_ok()) {
+        close_due_to_protocol_error(std::move(status));
+    }
+}
+
 void Connection::receive_mark_message(session_ident_type session_ident, request_ident_type request_ident)
 {
     Session* sess = find_and_validate_session(session_ident, "MARK");
@@ -1645,12 +1663,6 @@ void Session::on_changesets_integrated(version_type client_version, const SyncPr
 
     check_for_download_completion(); // Throws
 
-    // If the client migrated from PBS to FLX, create subscriptions when new tables are received from server.
-    if (auto migration_store = get_migration_store(); migration_store && m_is_flx_sync_session) {
-        auto& flx_subscription_store = *get_flx_subscription_store();
-        get_migration_store()->create_subscriptions(flx_subscription_store);
-    }
-
     // Since the deactivation process has not been initiated, the UNBIND
     // message cannot have been sent unless an ERROR message was received.
     REALM_ASSERT(m_suspended || m_error_message_received || !m_unbind_message_sent);
@@ -1663,6 +1675,13 @@ void Session::on_changesets_integrated(version_type client_version, const SyncPr
 Session::~Session()
 {
     //    REALM_ASSERT_EX(m_state == Unactivated || m_state == Deactivated, m_state);
+
+    // A download that was cut short cannot be resumed by a later session, as
+    // what it has downloaded is only known here
+    if (m_state_bootstrap) {
+        m_state_bootstrap->file.close();
+        remove_state_realm_files(m_state_bootstrap->path);
+    }
 }
 
 
@@ -1811,8 +1830,14 @@ void Session::send_message()
     }
 
     if (!m_ident_message_sent) {
-        if (have_client_file_ident())
-            send_ident_message(); // Throws
+        if (!have_client_file_ident())
+            return;
+        if (should_bootstrap_from_state_realm()) {
+            if (!m_state_request_sent)
+                send_state_request_message(); // Throws
+            return;                           // Wait for the STATE messages
+        }
+        send_ident_message(); // Throws
         return;
     }
 
@@ -1826,29 +1851,6 @@ void Session::send_message()
 
     if (m_target_download_mark > m_last_download_mark_sent)
         return send_mark_message(); // Throws
-
-    auto is_upload_allowed = [&]() -> bool {
-        if (!m_is_flx_sync_session) {
-            return true;
-        }
-
-        auto migration_store = get_migration_store();
-        if (!migration_store) {
-            return true;
-        }
-
-        auto sentinel_query_version = migration_store->get_sentinel_subscription_set_version();
-        if (!sentinel_query_version) {
-            return true;
-        }
-
-        // Do not allow upload if the last query sent is the sentinel one used by the migration store.
-        return m_last_sent_flx_query_version != *sentinel_query_version;
-    };
-
-    if (!is_upload_allowed()) {
-        return;
-    }
 
     auto check_pending_flx_version = [&]() -> bool {
         if (!m_is_flx_sync_session) {
@@ -1899,9 +1901,6 @@ void Session::send_bind_message()
     std::string empty_access_token;
     if (m_is_flx_sync_session) {
         nlohmann::json bind_json_data;
-        if (auto migrated_partition = get_migration_store()->get_migrated_partition()) {
-            bind_json_data["migratedPartition"] = *migrated_partition;
-        }
         bind_json_data["sessionReason"] = static_cast<uint64_t>(get_session_reason());
         auto schema_version = get_schema_version();
         // Send 0 if schema is not versioned.
@@ -1935,6 +1934,489 @@ void Session::send_bind_message()
     // ready to send the IDENT message if the file identifier pair is already available.
     if (!need_client_file_ident)
         enlist_to_send(); // Throws
+}
+
+
+// Whether to download a state Realm before the IDENT message. Decided once for
+// the session, as soon as the connection allows it.
+namespace {
+
+// The changes that a client has made of its own, uncompressed, if they only
+// add tables and columns, as when an application opens a Realm with its
+// schema. A state Realm can be started from without losing those.
+std::optional<std::vector<_impl::client_reset::RecoveredChange>>
+get_schema_additions(const std::vector<ClientHistory::LocalChange>& local_changes)
+{
+    std::vector<_impl::client_reset::RecoveredChange> changes;
+    for (const ClientHistory::LocalChange& local_change : local_changes) {
+        util::AppendBuffer<char> buffer;
+        ChunkedBinaryInputStream in{local_change.changeset};
+        if (util::compression::decompress_nonportable(in, buffer)) // Throws
+            return std::nullopt;
+        Changeset changeset;
+        util::SimpleInputStream changeset_in{Span<const char>(buffer.data(), buffer.size())};
+        try {
+            parse_changeset(changeset_in, changeset); // Throws
+        }
+        catch (const BadChangesetError&) {
+            return std::nullopt; // Not for this to report
+        }
+        for (const sync::Instruction* instr : changeset) {
+            if (!instr)
+                continue;
+            sync::Instruction::Type type = instr->type();
+            if (type != sync::Instruction::Type::AddTable && type != sync::Instruction::Type::AddColumn)
+                return std::nullopt;
+        }
+        changes.push_back({std::move(buffer), local_change.version});
+    }
+    return changes;
+}
+
+// The schema of the application does not agree with that of the server
+struct SchemaMismatch : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Compare the schema of the application, which is all that the local Realm
+// has (see get_schema_additions()), with that of a state Realm, as the merge of
+// schema changes does (see transform.cpp), and with its messages. Returns the
+// first mismatch, if any.
+std::optional<std::string> find_schema_mismatch(const Group& local, const Group& state)
+{
+    auto collection_name = [](ColKey col) -> std::string_view {
+        if (col.is_list())
+            return "list";
+        if (col.is_set())
+            return "set";
+        if (col.is_dictionary())
+            return "dictionary";
+        return "single value";
+    };
+    for (TableKey key : local.get_table_keys()) {
+        ConstTableRef table = local.get_table(key);
+        StringData table_name = table->get_name();
+        if (!table_name.begins_with("class_"))
+            continue; // Not synchronized
+        ConstTableRef other = state.get_table(table_name);
+        if (!other)
+            continue; // An addition
+        StringData class_name = Group::table_name_to_class_name(table_name);
+        if (table->is_embedded() != other->is_embedded())
+            return util::format("Schema mismatch: '%1' is an embedded table on one side, but not the other.",
+                                class_name);
+        if (table->is_asymmetric() != other->is_asymmetric())
+            return util::format("Schema mismatch: '%1' is asymmetric on one side, but not on the other.", class_name);
+        ColKey pk = table->get_primary_key_column();
+        ColKey other_pk = other->get_primary_key_column();
+        if (bool(pk) != bool(other_pk))
+            return util::format("Schema mismatch: '%1' has a primary key on one side, but not on the other.",
+                                class_name);
+        if (pk) {
+            StringData pk_name = table->get_column_name(pk);
+            StringData other_pk_name = other->get_column_name(other_pk);
+            if (pk_name != other_pk_name)
+                return util::format(
+                    "Schema mismatch: '%1' has primary key '%2' on one side, but primary key '%3' on the other.",
+                    class_name, pk_name, other_pk_name);
+            if (table->get_column_type(pk) != other->get_column_type(other_pk))
+                return util::format("Schema mismatch: '%1' has primary key '%2', which is of type %3 on one side "
+                                    "and type %4 on the other.",
+                                    class_name, pk_name, get_data_type_name(table->get_column_type(pk)),
+                                    get_data_type_name(other->get_column_type(other_pk)));
+            if (pk.is_nullable() != other_pk.is_nullable())
+                return util::format("Schema mismatch: '%1' has primary key '%2', which is nullable on one side, "
+                                    "but not the other.",
+                                    class_name, pk_name);
+        }
+        for (ColKey col : table->get_column_keys()) {
+            if (col == pk)
+                continue;
+            StringData col_name = table->get_column_name(col);
+            ColKey other_col = other->get_column_key(col_name);
+            if (!other_col)
+                continue; // An addition
+            DataType type = table->get_column_type(col);
+            DataType other_type = other->get_column_type(other_col);
+            if (type != other_type)
+                return util::format(
+                    "Schema mismatch: Property '%1' in class '%2' is of type %3 on one side and type %4 on the "
+                    "other.",
+                    col_name, class_name, get_data_type_name(type), get_data_type_name(other_type));
+            if (col.is_nullable() != other_col.is_nullable())
+                return util::format(
+                    "Schema mismatch: Property '%1' in class '%2' is nullable on one side and not on the other.",
+                    col_name, class_name);
+            if (collection_name(col) != collection_name(other_col))
+                return util::format(
+                    "Schema mismatch: Property '%1' in class '%2' is a %3 on one side, and a %4 on the other.",
+                    col_name, class_name, collection_name(col), collection_name(other_col));
+            if (type == type_Link) {
+                StringData target = Group::table_name_to_class_name(table->get_link_target(col)->get_name());
+                StringData other_target =
+                    Group::table_name_to_class_name(other->get_link_target(other_col)->get_name());
+                if (target != other_target)
+                    return util::format("Schema mismatch: Link property '%1' in class '%2' points to class '%3' on "
+                                        "one side and to '%4' on the other.",
+                                        col_name, class_name, target, other_target);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+} // unnamed namespace
+
+
+bool Session::should_bootstrap_from_state_realm()
+{
+    if (m_state_bootstrap_done)
+        return false;
+    if (m_conn.get_negotiated_protocol_version() < get_state_realm_protocol_version())
+        return false; // Not on this connection
+
+    bool wanted = [&] {
+        ClientImpl& client = get_client();
+        if (client.is_dry_run() || client.m_disable_state_realm_bootstrap)
+            return false;
+        if (m_is_flx_sync_session || get_client_reset_config())
+            return false;
+        if (m_progress.download.server_version != 0)
+            return false; // Has synchronized before
+        // Changes to objects would be lost, but the schema can be replayed
+        TransactionRef rt = get_db()->start_read(); // Throws
+        auto history = static_cast<ClientHistory*>(rt->get_history());
+        if (!history)
+            return true;
+        return get_schema_additions(history->get_local_changes(rt->get_version())).has_value(); // Throws
+    }();
+    if (!wanted)
+        end_state_bootstrap();
+    return wanted;
+}
+
+
+void Session::send_state_request_message()
+{
+    REALM_ASSERT_EX(m_state == Active, m_state);
+    REALM_ASSERT(m_bind_message_sent);
+    REALM_ASSERT(!m_ident_message_sent);
+    REALM_ASSERT(have_client_file_ident());
+
+    // Resume an interrupted download
+    SaltedVersion resume_server_version = {0, 0};
+    std::uint_fast64_t resume_block_index = 0;
+    if (m_state_bootstrap) {
+        resume_server_version = m_state_bootstrap->server_version;
+        resume_block_index = m_state_bootstrap->next_block_index;
+    }
+    // A downloaded state Realm is opened as it is, without an upgrade
+    int file_format_version = get_client().m_state_realm_file_format_version;
+    if (file_format_version == 0)
+        file_format_version = Group::get_current_file_format_version();
+
+    logger.debug("Sending: STATE_REQUEST(resume_server_version=%1, resume_server_version_salt=%2, "
+                 "resume_block_index=%3, min_file_format_version=%4, max_file_format_version=%4)",
+                 resume_server_version.version, resume_server_version.salt, resume_block_index,
+                 file_format_version); // Throws
+    ClientProtocol& protocol = m_conn.get_client_protocol();
+    OutputBuffer& out = m_conn.get_output_buffer();
+    protocol.make_state_request_message(out, m_ident, resume_server_version, resume_block_index, file_format_version,
+                                        file_format_version); // Throws
+    m_conn.initiate_write_message(out, this);                 // Throws
+    m_state_request_sent = true;
+}
+
+
+Status Session::receive_state_message(const StateMessage& message)
+{
+    // Ignore the message if the deactivation process has been initiated,
+    // because in that case, the associated Realm and SessionWrapper must
+    // not be accessed any longer.
+    if (m_state != Active)
+        return Status::OK();
+
+    logger.debug("Received: STATE(server_version=%1, server_version_salt=%2, block_index=%3, num_blocks=%4, "
+                 "block_size=%5, realm_size=%6, file_format_version=%7, body_size=%8)",
+                 message.server_version.version, message.server_version.salt, message.block_index, message.num_blocks,
+                 message.block_size, message.realm_size, message.file_format_version,
+                 message.compressed_block.size()); // Throws
+
+    bool legal_at_this_time =
+        (m_state_request_sent && !m_ident_message_sent && !m_error_message_received && !m_unbound_message_received);
+    if (REALM_UNLIKELY(!legal_at_this_time)) {
+        return {ErrorCodes::SyncProtocolInvariantFailed, "Received STATE message when it was not legal"};
+    }
+    if (m_suspended)
+        return Status::OK(); // Sent before the UNBIND, after a failure here
+
+    if (message.server_version.version == 0) {
+        // The server has no state Realm, so start from the beginning
+        logger.debug("No state Realm to start from"); // Throws
+        end_state_bootstrap();
+        ensure_enlisted_to_send(); // Throws
+        return Status::OK();
+    }
+
+    if (Status status = receive_state_block(message); !status.is_ok())
+        return status;
+    if (m_suspended)
+        return Status::OK(); // To try again
+
+    if (call_debug_hook(SyncClientHookEvent::StateBlockReceived) == SyncClientHookAction::EarlyReturn)
+        return Status::OK();
+
+    if (m_state_bootstrap->next_block_index < m_state_bootstrap->num_blocks)
+        return Status::OK();
+    try {
+        apply_state_bootstrap(); // Throws
+    }
+    catch (const SchemaMismatch& e) {
+        // Syncing from the start would end the same way, if the history still
+        // goes back that far, so this is it
+        std::string message = util::format("Failed to start from state Realm: %1", e.what());
+        logger.error(message.c_str()); // Throws
+        end_state_bootstrap();
+        SessionErrorInfo error_info{Status{ErrorCodes::BadChangeset, std::move(message)}, IsFatal{true}};
+        error_info.server_requests_action = ProtocolErrorInfo::Action::ApplicationBug;
+        suspend(error_info); // Throws
+        return Status::OK();
+    }
+    catch (const std::exception& e) {
+        retry_state_bootstrap(e); // Throws
+        return Status::OK();
+    }
+    end_state_bootstrap();
+    ensure_enlisted_to_send(); // Throws
+    return Status::OK();
+}
+
+
+Status Session::receive_state_block(const StateMessage& message)
+{
+    auto bad = [](const char* what) {
+        return Status{ErrorCodes::SyncProtocolInvariantFailed, util::format("Bad STATE message: %1", what)};
+    };
+    if (message.num_blocks == 0 || message.block_index >= message.num_blocks)
+        return bad("block index out of range");
+    if (message.block_size == 0 || message.block_size > std::numeric_limits<std::uint32_t>::max())
+        return bad("bad block size");
+    std::uint_fast64_t max_realm_size = message.num_blocks * message.block_size;
+    if (message.realm_size > max_realm_size || message.realm_size <= max_realm_size - message.block_size)
+        return bad("Realm size does not match the number of blocks");
+    if (message.realm_size < 24 + 16)
+        return bad("Realm size too small for a header and a footer");
+
+    StateBootstrap* bootstrap = m_state_bootstrap.get();
+    bool same = (bootstrap && bootstrap->server_version.version == message.server_version.version &&
+                 bootstrap->server_version.salt == message.server_version.salt &&
+                 bootstrap->num_blocks == message.num_blocks && bootstrap->block_size == message.block_size &&
+                 bootstrap->realm_size == message.realm_size &&
+                 bootstrap->file_format_version == message.file_format_version);
+    // The server may also start over with what looks like the same one, when
+    // it cannot resume
+    bool restart = (same && message.block_index == 0 && bootstrap->next_block_index != 0);
+    try {
+        if (!same || restart) {
+            // A new download, which the server must send from the start
+            if (message.block_index != 0)
+                return bad("a new state Realm does not start at block 0");
+            discard_state_bootstrap();
+            auto new_bootstrap = std::make_unique<StateBootstrap>();
+            new_bootstrap->server_version = message.server_version;
+            new_bootstrap->num_blocks = message.num_blocks;
+            new_bootstrap->block_size = message.block_size;
+            new_bootstrap->realm_size = message.realm_size;
+            new_bootstrap->file_format_version = message.file_format_version;
+            new_bootstrap->path = get_state_realm_download_path();
+            DB::delete_files(new_bootstrap->path); // Throws
+            new_bootstrap->encryption_key = get_db()->get_encryption_key();
+            new_bootstrap->file.open(new_bootstrap->path, util::File::access_ReadWrite, util::File::create_Must,
+                                     0); // Throws
+            if (new_bootstrap->encryption_key)
+                new_bootstrap->file.set_encryption_key(new_bootstrap->encryption_key->data());
+            m_state_bootstrap = std::move(new_bootstrap);
+            bootstrap = m_state_bootstrap.get();
+            logger.info("Starting from state Realm at server version %1 (%2 bytes in %3 blocks)",
+                        message.server_version.version, message.realm_size, message.num_blocks); // Throws
+        }
+        if (message.block_index != bootstrap->next_block_index)
+            return bad("blocks out of order");
+
+        std::uint_fast64_t offset = message.block_index * message.block_size;
+        std::size_t size = std::size_t(std::min(message.block_size, message.realm_size - offset));
+        bootstrap->buffer.resize(size);                                                                  // Throws
+        std::error_code ec = util::compression::decompress(message.compressed_block, bootstrap->buffer); // Throws
+        if (ec)
+            return bad("block does not decompress");
+
+        write_state_block(*bootstrap, offset); // Throws
+        ++bootstrap->next_block_index;
+    }
+    catch (const std::exception& e) {
+        retry_state_bootstrap(e); // Throws
+        return Status::OK();
+    }
+    on_state_download_progress(std::min(bootstrap->next_block_index * bootstrap->block_size, bootstrap->realm_size),
+                               bootstrap->realm_size); // Throws
+    return Status::OK();
+}
+
+
+// Write the block in the buffer to the file. In an encrypted Realm file, which
+// must be a whole number of pages, the streaming footer (the last 16 bytes) is
+// put at the end of a page, as Group::write() does, after zeros (see
+// SlabAlloc::StreamingFooter). It may span blocks.
+void Session::write_state_block(StateBootstrap& bootstrap, std::uint_fast64_t offset)
+{
+    const char* data = bootstrap.buffer.data();
+    std::uint_fast64_t end = offset + bootstrap.buffer.size();
+    std::uint_fast64_t footer_offset = end, padding = 0;
+    if (bootstrap.encryption_key) {
+        constexpr std::uint_fast64_t footer_size = 16;
+        REALM_ASSERT(bootstrap.realm_size >= footer_size);
+        footer_offset = bootstrap.realm_size - footer_size;
+        padding = util::round_up_to_page_size(std::size_t(bootstrap.realm_size)) - bootstrap.realm_size;
+    }
+    if (padding == 0 || end <= footer_offset) {
+        bootstrap.file.write(offset, data, std::size_t(end - offset)); // Throws
+        return;
+    }
+    if (offset < footer_offset)
+        bootstrap.file.write(offset, data, std::size_t(footer_offset - offset)); // Throws
+    if (offset <= footer_offset) {
+        std::vector<char> zeros(std::size_t(padding), 0);                // Throws
+        bootstrap.file.write(footer_offset, zeros.data(), zeros.size()); // Throws
+    }
+    std::uint_fast64_t begin = std::max(offset, footer_offset);
+    bootstrap.file.write(begin + padding, data + (begin - offset), std::size_t(end - begin)); // Throws
+}
+
+
+// Replace the contents of the local Realm, which is still empty but for its
+// schema, by those of the downloaded state Realm, and set the progress to its
+// server version, all in one write transaction.
+void Session::apply_state_bootstrap()
+{
+    StateBootstrap& bootstrap = *m_state_bootstrap;
+    bootstrap.file.sync(); // Throws
+    bootstrap.file.close();
+
+    DBOptions options;
+    if (bootstrap.encryption_key)
+        options.encryption_key = bootstrap.encryption_key->data();
+    DBRef state_db = DB::create(bootstrap.path, options); // Throws
+    auto close_state_db = util::make_scope_exit([&]() noexcept {
+        state_db->close();
+    });
+    TransactionRef rt = state_db->start_read(); // Throws
+
+    DBRef db = get_db();
+    TransactionRef wt = db->start_write(); // Throws
+    ClientHistory& history = get_history();
+    history.ensure_updated(wt->get_version()); // Throws
+
+    // The application may have written to the Realm while it downloaded
+    std::optional<std::vector<_impl::client_reset::RecoveredChange>> schema_additions;
+    {
+        version_type current_version;
+        SaltedFileIdent client_file_ident;
+        SyncProgress progress;
+        history.get_status(current_version, client_file_ident, progress); // Throws
+        if (progress.download.server_version == 0)
+            schema_additions = get_schema_additions(history.get_local_changes(wt->get_version())); // Throws
+        if (!schema_additions) {
+            logger.info("Not starting from state Realm, as the Realm has local changes now"); // Throws
+            return;
+        }
+    }
+
+    // Keep the tables and columns of the application that the state Realm
+    // does not have, and the changesets that added them, to be uploaded. For
+    // what the server has, they change nothing. If the two schemas do not
+    // agree, it fails.
+    if (std::optional<std::string> mismatch = find_schema_mismatch(*wt, *rt)) // Throws
+        throw SchemaMismatch(*mismatch);
+    try {
+        _impl::client_reset::transfer_group(*rt, *wt, logger, true); // Throws
+    }
+    catch (const sync::ClientResetFailed& e) {
+        // Of the schema, which find_schema_mismatch() should have caught
+        throw SchemaMismatch(e.what());
+    }
+    history.set_history_adjustments(logger, wt->get_version(), m_client_file_ident, bootstrap.server_version,
+                                    *schema_additions);                                             // Throws
+    version_type new_version = wt->commit();                                                        // Throws
+    logger.info("Started from state Realm at server version %1", bootstrap.server_version.version); // Throws
+
+    version_type current_version;
+    SaltedFileIdent client_file_ident;
+    SyncProgress progress;
+    history.get_status(current_version, client_file_ident, progress); // Throws
+    REALM_ASSERT(progress.download.server_version == bootstrap.server_version.version);
+    on_changesets_integrated(new_version, progress); // Throws
+    call_debug_hook(SyncClientHookEvent::StateRealmApplied);
+}
+
+
+// Done with bootstrapping from a state Realm, whether it was used or not.
+void Session::end_state_bootstrap() noexcept
+{
+    m_state_bootstrap_done = true;
+    if (m_state_bootstrap) {
+        discard_state_bootstrap();
+        return;
+    }
+    // One that a process left, which ended during the download
+    try {
+        remove_state_realm_files(get_state_realm_download_path()); // Throws
+    }
+    catch (...) {
+    }
+}
+
+
+// After a failure on this side, such as a full disk, drop what has been
+// downloaded, and try again, after a while, as the session is resumed.
+// Syncing from the start instead would fail if the history no longer goes
+// back that far.
+void Session::retry_state_bootstrap(const std::exception& e)
+{
+    Status status = exception_to_status();
+    std::string message = util::format("Failed to start from state Realm: %1", e.what());
+    logger.error(message.c_str()); // Throws
+    discard_state_bootstrap();
+    SessionErrorInfo error_info{Status{status.code(), std::move(message)}, IsFatal{false}};
+    error_info.server_requests_action = ProtocolErrorInfo::Action::Transient;
+    suspend(error_info); // Throws
+}
+
+
+void Session::discard_state_bootstrap() noexcept
+{
+    if (!m_state_bootstrap)
+        return;
+    on_state_download_progress(0, 0);
+    std::string path = std::move(m_state_bootstrap->path);
+    m_state_bootstrap.reset();
+    remove_state_realm_files(path);
+}
+
+
+std::string Session::get_state_realm_download_path() const
+{
+    return get_realm_path() + ".state"; // Throws
+}
+
+
+void Session::remove_state_realm_files(const std::string& path) noexcept
+{
+    try {
+        DB::delete_files(path); // Throws
+    }
+    catch (const std::exception& e) {
+        logger.error("Failed to remove downloaded state Realm '%1': %2", path, e.what());
+    }
 }
 
 
@@ -2281,11 +2763,6 @@ bool Session::client_reset_if_needed()
     // Checks if there is a pending client reset
     handle_pending_client_reset_acknowledgement();
 
-    // If a migration or rollback is in progress, mark it complete when client reset is completed.
-    if (auto migration_store = get_migration_store()) {
-        migration_store->complete_migration_or_rollback();
-    }
-
     return true;
 }
 
@@ -2320,8 +2797,7 @@ Status Session::receive_ident_message(SaltedFileIdent client_file_ident)
         return Status::OK();       // Success
     }
 
-    get_history().set_client_file_ident(client_file_ident,
-                                        m_fix_up_object_ids); // Throws
+    get_history().set_client_file_ident(client_file_ident); // Throws
     m_progress.download.last_integrated_client_version = 0;
     m_progress.upload.client_version = 0;
 
@@ -2572,6 +3048,24 @@ Status Session::receive_error_message(const ProtocolErrorInfo& info)
         }
         // Keep the session active to upload any unsynced changes.
         return Status::OK();
+    }
+
+    // The server may have integrated changes that it never acknowledged, and
+    // the fresh copy of a client reset will then have them already. Record
+    // how far the server got, so that the reset does not recover them again.
+    if (protocol_error == ProtocolError::client_file_expired && info.last_integrated_client_version &&
+        m_state == Active && !get_client().is_dry_run()) {
+        version_type client_version = *info.last_integrated_client_version;
+        try {
+            if (get_history().advance_upload_progress(client_version)) { // Throws
+                logger.info("The server has integrated the local changes up to client version %1", client_version);
+            }
+        }
+        catch (const std::exception& e) {
+            logger.error("Failed to record that the server has integrated the local changes up to client "
+                         "version %1: %2",
+                         client_version, e.what());
+        }
     }
 
     m_error_message_received = true;

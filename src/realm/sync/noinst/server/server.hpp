@@ -53,6 +53,9 @@ private:
 class Server {
 public:
     using SessionBootstrapCallback = void(std::string_view virt_path, file_ident_type client_file_ident);
+    using StateRealmCallback = void(std::string_view virt_path, version_type server_version);
+    using StateBlockCallback = void(std::string_view virt_path, const std::string& state_realm_path,
+                                    std::uint_fast64_t block_index);
 
     // FIXME: The default values for `http_request_timeout`,
     // `http_response_timeout`, `connection_reaper_timeout`, and
@@ -106,7 +109,34 @@ public:
         /// authorization_header_name sets the name of the HTTP header used to
         /// receive the Realm access token. The value of the HTTP header is
         /// "Bearer <token>"
+        ///
+        /// The client may alternatively pass the token as the `baas_at` query
+        /// parameter of the WebSocket upgrade request (this is what
+        /// sync::Client does). If both are present, the header is used.
         std::string authorization_header_name = "Authorization";
+
+        /// Access tokens are verified against the public key passed to the
+        /// Server constructor when a client opens a sync connection. A
+        /// connection whose token is missing, malformed, wrongly signed, or
+        /// expired is rejected with HTTP 401. A verified token then governs
+        /// what the connection's sessions may do: BIND needs download
+        /// permission for the requested path, a non-empty UPLOAD needs upload
+        /// permission, and declaring a session as a subserver needs admin
+        /// rights. The connection is closed when its token expires.
+        ///
+        /// If no public key is given, every sync connection is rejected,
+        /// unless `allow_unauthenticated` is true.
+        ///
+        /// Setting `allow_unauthenticated` to true turns off access token
+        /// verification and all permission checks: any client that can reach
+        /// the server can read and write every Realm in it. Only use it for
+        /// tests or on a fully trusted network.
+        bool allow_unauthenticated = false;
+
+        /// If true, access tokens that never expire (no `expires`/`exp`
+        /// field, or a null value) are rejected. Recommended for servers
+        /// reachable from untrusted networks.
+        bool require_token_expiry = false;
 
         /// The listening socket accepts TLS/SSL connections if `ssl` is
         /// true, and non-secure tcp connections otherwise.
@@ -166,6 +196,70 @@ public:
         /// message(s) used for client bootstrapping.
         bool enable_download_bootstrap_cache = false;
 
+        /// History trimming. If `history_ttl` is nonzero, the server removes
+        /// the history entries that no client needs any longer. A client that
+        /// is behind, and has not been seen for longer than `history_ttl`,
+        /// stops holding the history back: its client file entry is expired,
+        /// and it can only continue by a client reset. A client is seen while
+        /// it is connected, once it has identified itself (not while it only
+        /// downloads a state Realm). One that was seen recently, but is behind,
+        /// postpones the trimming until it catches up. One that is not behind
+        /// is not expired, however long ago it was seen, until the history
+        /// moves on past it.
+        ///
+        /// Each file is considered for trimming at most once per
+        /// `history_trim_interval`, plus a random delay of up to half that
+        /// interval, along with the integration of changes, or else by a
+        /// timer, which also records in the file when the clients were last
+        /// seen. A restart of the server forgets the accesses since then. The
+        /// timer runs at least a second apart. Clients of a file that an older
+        /// version of the server wrote, which did not record when they were
+        /// seen, count as seen at the first trim.
+        ///
+        /// The history is never trimmed beyond the newest state Realm (see
+        /// `state_realm_interval`), so that a new client can always start
+        /// from one. Without state Realms, as when
+        /// `encryption_key` is set, it is not trimmed at all.
+        ///
+        /// When it expires a client, the server tells it, at its next
+        /// connection, how far it got in integrating the client's changes, so
+        /// that a client reset does not recover them a second time.
+        std::chrono::seconds history_ttl{0};
+        std::chrono::seconds history_trim_interval{3600};
+
+        /// State Realms. The server keeps, next to each Realm file, a copy of
+        /// its state at a recent server version, without the history, from
+        /// which a client with an empty Realm can start (see
+        /// _impl::StateRealmFile). It makes a new one once the Realm has moved
+        /// on, but no sooner than `state_realm_interval` after the previous
+        /// one, nor sooner than 20 times the time it took to make it, so that
+        /// making state Realms takes no more than a small part of the time. It
+        /// keeps the newest one, and the one before it, and also any that is
+        /// being downloaded, until the download is done. Only the newest one is
+        /// offered. One that cannot be read is made again.
+        ///
+        /// State Realms are not encrypted, so the server makes none when
+        /// `encryption_key` is set.
+        std::chrono::milliseconds state_realm_interval = std::chrono::seconds(10);
+
+        /// The size of the blocks that state Realms are sent in, before
+        /// compression. Zero means the default. For testing.
+        std::size_t state_realm_block_size = 0;
+
+        /// Called by the network event loop thread when a Realm has a new
+        /// state Realm, made by the server, or left by an earlier run of it.
+        /// For testing.
+        std::function<StateRealmCallback> state_realm_callback;
+
+        /// Called by the network event loop thread before it reads a block of
+        /// a state Realm to send it. For testing.
+        std::function<StateBlockCallback> state_block_callback;
+
+        /// An optional custom clock for the "last seen" timestamps of clients
+        /// and for history trimming. If no clock is specified, the server will
+        /// use the system clock.
+        Clock* history_clock = nullptr;
+
         /// The accumulated size of changesets that are included in download
         /// messages. The size of the changesets is calculated before log
         /// compaction (if enabled). A larger value leads to more efficient
@@ -191,7 +285,9 @@ public:
         /// sure to research the subject before you enable this option.
         bool tcp_no_delay = false;
 
-        /// An optional 64 byte key to encrypt all files with.
+        /// An optional 64 byte key to encrypt all Realm files with. State
+        /// Realms cannot be encrypted, so with a key, the server makes none
+        /// (see `state_realm_interval`).
         std::optional<std::array<char, 64>> encryption_key;
 
         /// Sets a limit on the allowed accumulated size in bytes of buffered

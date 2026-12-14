@@ -69,7 +69,7 @@ TEST_IF(Sync_HistoryMigration, REALM_MAX_BPNODE_SIZE == 1000)
     // `resources/history_migration/`. See the `produce_new_files` above for an
     // easy way to generate new files.
     std::vector<int> client_schema_versions = {11, 12};
-    std::vector<int> server_schema_versions = {20};
+    std::vector<int> server_schema_versions = {21};
 
     // Before bootstrapping, there can be no client or server files. After
     // bootstrapping, there must be at least one client, and one server file.

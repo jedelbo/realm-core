@@ -63,9 +63,6 @@ void ChangesetEncoder::append_value(const Instruction::Payload& payload)
     const auto& data = payload.data;
 
     switch (payload.type) {
-        case Type::GlobalKey: {
-            return append_value(data.key);
-        }
         case Type::Int: {
             return append_value(data.integer);
         }
@@ -148,10 +145,6 @@ void ChangesetEncoder::append_value(const Instruction::PrimaryKey& pk)
             // StringBufferRange, but here it denotes to an InternString.
             append_value(Type::String);
             append_value(str);
-        },
-        [&](GlobalKey key) {
-            append_value(Type::GlobalKey);
-            append_value(key);
         },
         [&](ObjectId id) {
             append_value(Type::ObjectId);
@@ -361,12 +354,6 @@ void ChangesetEncoder::append_value(InternString str)
 {
     REALM_ASSERT(str != InternString::npos);
     append_value(str.value);
-}
-
-void ChangesetEncoder::append_value(GlobalKey oid)
-{
-    append_value(oid.hi());
-    append_value(oid.lo());
 }
 
 void ChangesetEncoder::append_value(Timestamp timestamp)

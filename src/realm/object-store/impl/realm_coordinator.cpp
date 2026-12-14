@@ -22,7 +22,6 @@
 #include <realm/object-store/impl/external_commit_helper.hpp>
 #include <realm/object-store/impl/transact_log_handler.hpp>
 #include <realm/object-store/impl/weak_realm_notifier.hpp>
-#include <realm/object-store/audit.hpp>
 #include <realm/object-store/binding_context.hpp>
 #include <realm/object-store/object_schema.hpp>
 #include <realm/object-store/object_store.hpp>
@@ -128,14 +127,11 @@ void RealmCoordinator::set_config(const Realm::Config& config)
 
 #if REALM_ENABLE_SYNC
     if (config.sync_config) {
-        if (config.sync_config->flx_sync_requested && !config.sync_config->partition_value.empty()) {
-            throw InvalidArgument(ErrorCodes::IllegalCombination,
-                                  "Cannot specify a partition value when flexible sync is enabled");
-        }
         if (!config.sync_config->user) {
             throw InvalidArgument(ErrorCodes::IllegalCombination,
                                   "A user must be provided to open a synchronized Realm.");
         }
+        SyncConfig::validate_partition(config.sync_config->partition);
     }
 #endif
 
@@ -191,10 +187,10 @@ void RealmCoordinator::set_config(const Realm::Config& config)
                     ErrorCodes::MismatchedConfig,
                     util::format("Realm at path '%1' already opened with different sync user.", config.path));
             }
-            if (m_config.sync_config->partition_value != config.sync_config->partition_value) {
+            if (m_config.sync_config->partition != config.sync_config->partition) {
                 throw LogicError(
                     ErrorCodes::MismatchedConfig,
-                    util::format("Realm at path '%1' already opened with different partition value.", config.path));
+                    util::format("Realm at path '%1' already opened with a different partition.", config.path));
             }
             if (m_config.sync_config->flx_sync_requested != config.sync_config->flx_sync_requested) {
                 throw LogicError(ErrorCodes::MismatchedConfig,
@@ -349,16 +345,6 @@ void RealmCoordinator::do_get_realm(RealmConfig&& config, std::shared_ptr<Realm>
 #ifdef REALM_ENABLE_SYNC
     if (m_sync_session && m_sync_session->user()->is_logged_in())
         m_sync_session->revive_if_needed();
-
-    if (realm->config().audit_config) {
-        if (m_audit_context)
-            m_audit_context->update_metadata(realm->config().audit_config->metadata);
-        else
-            m_audit_context = make_audit_context(m_db, realm->config());
-    }
-#else
-    if (realm->config().audit_config)
-        REALM_TERMINATE("Cannot use Audit interface if Realm Core is built without Sync");
 #endif
 
     // Cached frozen Realms need to initialize their schema before releasing

@@ -34,7 +34,35 @@ using sync::SaltedFileIdent;
 using sync::timestamp_type;
 using sync::UploadCursor;
 using sync::version_type;
-using ClientType = _impl::ServerHistory::ClientType;
+
+// The client types of the `client_files` table in the server-side history
+// schema versions 6 through 10, which are the ones this tool can read. The
+// server no longer stores client types.
+enum class ClientType {
+    // clang-format off
+    upstream  = 0, // Reachable via upstream server
+    self      = 6, // The file itself
+    indirect  = 1, // Client of subserver
+    legacy    = 5, // Precise type is unknown
+    regular   = 2, // Direct regular client
+    subserver = 4, // Direct subserver
+    // clang-format on
+};
+
+constexpr bool is_direct_client(ClientType client_type) noexcept
+{
+    switch (client_type) {
+        case ClientType::legacy:
+        case ClientType::regular:
+        case ClientType::subserver:
+            return true;
+        case ClientType::upstream:
+        case ClientType::indirect:
+        case ClientType::self:
+            break;
+    }
+    return false;
+}
 
 // FIXME: Ideas for additional forms of filtering:
 // - Filter to class (only changesets that refer to an object of this class or
@@ -450,8 +478,7 @@ private:
 
     bool modify_class(Instruction::Type instruction_type) const noexcept
     {
-        GlobalKey object_id;
-        return modify_object(instruction_type, object_id);
+        return modify_object(instruction_type, mpark::monostate{});
     }
 
     bool modify_object(Instruction::Type instruction_type, sync::instr::PrimaryKey object_id,
@@ -1434,7 +1461,7 @@ public:
             << ")\n"
                "Last seen timestamp: "
             << last_seen_timestamp; // Throws
-        if (_impl::ServerHistory::is_direct_client(client_type)) {
+        if (is_direct_client(client_type)) {
             out << " ";
             bool is_expired = (last_seen_timestamp == 0);
             if (is_expired) {
@@ -1741,7 +1768,7 @@ void inspect_client_files(ClientFilesCursor& cursor, std::ostream& out,
         std::time_t last_seen_timestamp = cursor.get_last_seen_timestamp(); // Throws
         bool is_unexpired = (last_seen_timestamp > 0);
         ClientType client_type = cursor.get_client_type(); // Throws
-        if (_impl::ServerHistory::is_direct_client(client_type)) {
+        if (is_direct_client(client_type)) {
             if (is_unexpired) {
                 if (!unexpired_client_files)
                     continue;
@@ -1800,7 +1827,7 @@ int main(int argc, char* argv[])
     util::Optional<file_ident_type> reciprocal;
     util::Optional<file_ident_type> origin_file;
     std::string class_name;
-    GlobalKey object_id;
+    sync::instr::PrimaryKey object_id;
     std::string property;
     std::unique_ptr<Expr> expression;
     file_ident_type client_file = 0;
@@ -1921,9 +1948,9 @@ int main(int argc, char* argv[])
                 }
             }
             else if (std::strcmp(arg, "-O") == 0 || std::strcmp(arg, "--object") == 0) {
-                GlobalKey value;
+                int64_t value;
                 if (get_parsed_value(value)) {
-                    object_id = std::move(value);
+                    object_id = value;
                     continue;
                 }
             }
@@ -2111,13 +2138,10 @@ int main(int argc, char* argv[])
                 "                       on instruction conditions.\n"
                 "  -C, --class <name>   The class name that applies when specifying various\n"
                 "                       instruction conditions, such as `--modifies-object`.\n"
-                "  -O, --object <object ident>\n"
-                "                       The object identifier that applies when specifying\n"
-                "                       various instruction conditions, such as\n"
-                "                       `--modifies-object`. An object identifier is a pair of\n"
-                "                       integers in hexadecimal form separated by a hyphen (`-`)\n"
-                "                       and enclosed in curly braces. It could be `{5-17A}`, for\n"
-                "                       example.\n"
+                "  -O, --object <integer primary key>\n"
+                "                       The integer primary key of the object that applies when\n"
+                "                       specifying various instruction conditions, such as\n"
+                "                       `--modifies-object`.\n"
                 "  -P, --property <name>  The property name that applies when specifying various\n"
                 "                       instruction conditions, such as `--modifies-property`.\n"
                 "  -m, --modifies-object  Only include history entries that contain an\n"

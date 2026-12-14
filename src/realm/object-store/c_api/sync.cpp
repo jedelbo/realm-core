@@ -94,10 +94,6 @@ static_assert(realm_sync_error_action_e(ProtocolErrorInfo::Action::ClientReset) 
               RLM_SYNC_ERROR_ACTION_CLIENT_RESET);
 static_assert(realm_sync_error_action_e(ProtocolErrorInfo::Action::ClientResetNoRecovery) ==
               RLM_SYNC_ERROR_ACTION_CLIENT_RESET_NO_RECOVERY);
-static_assert(realm_sync_error_action_e(ProtocolErrorInfo::Action::MigrateToFLX) ==
-              RLM_SYNC_ERROR_ACTION_MIGRATE_TO_FLX);
-static_assert(realm_sync_error_action_e(ProtocolErrorInfo::Action::RevertToPBS) ==
-              RLM_SYNC_ERROR_ACTION_REVERT_TO_PBS);
 
 static_assert(realm_flx_sync_subscription_set_state_e(SubscriptionSet::State::Pending) ==
               RLM_SYNC_SUBSCRIPTION_PENDING);
@@ -231,9 +227,14 @@ RLM_API void realm_config_set_sync_config(realm_config_t* config, realm_sync_con
     config->sync_config = std::make_shared<SyncConfig>(*sync_config);
 }
 
-RLM_API realm_sync_config_t* realm_sync_config_new(const realm_user_t* user, const char* partition_value) noexcept
+RLM_API realm_sync_config_t* realm_sync_config_new(const realm_user_t* user) noexcept
 {
-    return new realm_sync_config_t(*user, partition_value);
+    return new realm_sync_config_t(*user);
+}
+
+RLM_API void realm_sync_config_set_partition(realm_sync_config_t* config, const char* partition) noexcept
+{
+    config->partition = partition;
 }
 
 RLM_API realm_sync_config_t* realm_flx_sync_config_new(const realm_user_t* user) noexcept
@@ -739,9 +740,10 @@ RLM_API realm_user_t* realm_sync_session_get_user(const realm_sync_session_t* se
     return new realm_user_t((*session)->user());
 }
 
-RLM_API const char* realm_sync_session_get_partition_value(const realm_sync_session_t* session) noexcept
+RLM_API char* realm_sync_session_get_partition(const realm_sync_session_t* session) noexcept
 {
-    return (*session)->config().partition_value.c_str();
+    // config() returns a copy, so the string must be copied out of it
+    return duplicate_string((*session)->config().partition);
 }
 
 RLM_API const char* realm_sync_session_get_file_path(const realm_sync_session_t* session) noexcept

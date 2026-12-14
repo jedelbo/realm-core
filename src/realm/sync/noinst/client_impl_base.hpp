@@ -9,11 +9,11 @@
 #include <realm/sync/network/default_socket.hpp>
 #include <realm/sync/network/network_ssl.hpp>
 #include <realm/sync/noinst/client_history_impl.hpp>
-#include <realm/sync/noinst/migration_store.hpp>
 #include <realm/sync/noinst/protocol_codec.hpp>
 #include <realm/sync/protocol.hpp>
 #include <realm/sync/subscriptions.hpp>
 #include <realm/sync/trigger.hpp>
+#include <realm/util/file.hpp>
 #include <realm/util/buffer_stream.hpp>
 #include <realm/util/checked_mutex.hpp>
 #include <realm/util/logger.hpp>
@@ -259,9 +259,10 @@ private:
     const milliseconds_type m_fast_reconnect_limit;
     const ResumptionDelayInfo m_reconnect_backoff_info;
     const bool m_disable_upload_activation_delay;
+    const bool m_disable_state_realm_bootstrap;
+    const int m_state_realm_file_format_version;
     const bool m_dry_run; // For testing purposes only
     const bool m_enable_default_port_hack;
-    const bool m_fix_up_object_ids;
     const std::function<RoundtripTimeHandler> m_roundtrip_time_handler;
     const std::string m_user_agent_string;
     std::shared_ptr<SyncSocketProvider> m_socket_provider;
@@ -405,6 +406,7 @@ public:
     using ProxyConfig = SyncConfig::ProxyConfig;
     using ReconnectInfo = ClientImpl::ReconnectInfo;
     using DownloadMessage = ClientProtocol::DownloadMessage;
+    using StateMessage = ClientProtocol::StateMessage;
 
     ForwardingLogger logger;
 
@@ -568,6 +570,7 @@ private:
                                      session_ident_type);
     void receive_ident_message(session_ident_type, SaltedFileIdent);
     void receive_download_message(session_ident_type, const DownloadMessage& message);
+    void receive_state_message(session_ident_type, const StateMessage& message);
 
     void receive_mark_message(session_ident_type, request_ident_type);
     void receive_unbound_message(session_ident_type);
@@ -717,6 +720,7 @@ class ClientImpl::Session {
 public:
     using ReceivedChangesets = ClientProtocol::ReceivedChangesets;
     using DownloadMessage = ClientProtocol::DownloadMessage;
+    using StateMessage = ClientProtocol::StateMessage;
 
     ForwardingLogger logger;
 
@@ -780,9 +784,6 @@ public:
 
     /// \brief Gets the subscription store associated with this Session.
     SubscriptionStore* get_flx_subscription_store();
-
-    /// \brief Gets the migration store associated with this Session.
-    MigrationStore* get_migration_store();
 
     /// If this session is currently suspended, resume it immediately.
     ///
@@ -966,8 +967,6 @@ private:
 
     bool m_is_flx_sync_session = false;
 
-    bool m_fix_up_object_ids = false;
-
     // These are reset when the session is activated, and again whenever the
     // connection is lost or the rebinding process is initiated.
     bool m_enlisted_to_send;
@@ -1062,6 +1061,45 @@ private:
 
     SessionWrapper& m_wrapper;
 
+    // Bootstrapping from a state Realm: a session for a Realm that has never
+    // synchronized, and has no local changes, sends a STATE_REQUEST message
+    // before the IDENT message, and starts from the state Realm that it gets
+    // in STATE messages, if the server has one (see
+    // should_bootstrap_from_state_realm()). The download is kept across
+    // reconnects, so that it can resume.
+    struct StateBootstrap {
+        SaltedVersion server_version;
+        std::uint_fast64_t num_blocks = 0;
+        std::uint_fast64_t block_size = 0;
+        std::uint_fast64_t realm_size = 0;
+        int file_format_version = 0;
+        std::uint_fast64_t next_block_index = 0;
+
+        // The Realm file of the state Realm, as it is being downloaded,
+        // encrypted like the local Realm
+        std::string path;
+        util::File file;
+        std::optional<std::array<char, 64>> encryption_key;
+
+        std::vector<char> buffer;
+    };
+    std::unique_ptr<StateBootstrap> m_state_bootstrap;
+    bool m_state_request_sent = false; // Reset with the protocol state
+    bool m_state_bootstrap_done = false;
+
+    bool should_bootstrap_from_state_realm();
+    Status receive_state_block(const StateMessage& message);
+    void write_state_block(StateBootstrap&, std::uint_fast64_t offset);
+    void apply_state_bootstrap();
+    // No bootstrap from now on
+    void end_state_bootstrap() noexcept;
+    // Drop a partly downloaded state Realm
+    void discard_state_bootstrap() noexcept;
+    // Where the state Realm is downloaded to, next to the Realm
+    std::string get_state_realm_download_path() const;
+    void remove_state_realm_files(const std::string& path) noexcept;
+    void retry_state_bootstrap(const std::exception&);
+
     request_ident_type m_last_pending_test_command_ident = 0;
     std::list<PendingTestCommand> m_pending_test_commands;
 
@@ -1095,6 +1133,7 @@ private:
     void send_message();
     void message_sent();
     void send_bind_message();
+    void send_state_request_message();
     void send_ident_message();
     void send_upload_message();
     void send_mark_message();
@@ -1105,6 +1144,7 @@ private:
     void send_test_command_message();
     Status receive_ident_message(SaltedFileIdent);
     Status receive_download_message(const DownloadMessage& message);
+    Status receive_state_message(const StateMessage& message);
     Status receive_mark_message(request_ident_type);
     Status receive_unbound_message();
     Status receive_error_message(const ProtocolErrorInfo& info);
@@ -1125,6 +1165,9 @@ private:
 
     void init_progress_handler();
     void enable_progress_notifications();
+    // Progress of the download of a state Realm, in bytes of the Realm file;
+    // zero downloadable when it is over.
+    void on_state_download_progress(std::uint_fast64_t downloaded, std::uint_fast64_t downloadable);
 
     friend class Connection;
 };
@@ -1336,8 +1379,9 @@ inline void ClientImpl::Session::request_download_completion_notification()
     ++m_target_download_mark;
 
     // Since the deactivation process has not been initiated, the UNBIND message
-    // cannot have been sent unless an ERROR message was received.
-    REALM_ASSERT(m_error_message_received || !m_unbind_message_sent);
+    // cannot have been sent unless an ERROR message was received, or the
+    // session was suspended because of an error on this side.
+    REALM_ASSERT(m_suspended || m_error_message_received || !m_unbind_message_sent);
     if (m_ident_message_sent && !m_error_message_received)
         ensure_enlisted_to_send(); // Throws
 }
@@ -1353,7 +1397,6 @@ inline ClientImpl::Session::Session(SessionWrapper& wrapper, Connection& conn, s
     , m_ident{ident}
     , m_try_again_delay_info(conn.get_client().m_reconnect_backoff_info, conn.get_client().get_random())
     , m_is_flx_sync_session(conn.is_flx_sync_connection())
-    , m_fix_up_object_ids(get_client().m_fix_up_object_ids)
     , m_wrapper{wrapper}
 {
     if (get_client().m_disable_upload_activation_delay)
@@ -1490,6 +1533,7 @@ inline void ClientImpl::Session::reset_protocol_state() noexcept
     m_bind_message_sent = false;
     m_error_to_send = false;
     m_ident_message_sent = false;
+    m_state_request_sent = false;
     m_unbind_message_sent = false;
     m_unbind_message_send_complete = false;
     m_error_message_received = false;
