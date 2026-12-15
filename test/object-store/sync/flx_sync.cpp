@@ -27,7 +27,8 @@
 //
 // The server does not filter by the queries yet, so these tests check only
 // that the objects that the queries select are there. See also
-// test/test_sync_flx.cpp.
+// test/test_sync_flx.cpp, and test/test_sync_flx_query.cpp for what queries
+// the server accepts.
 
 using namespace realm;
 using namespace std::chrono_literals;
@@ -41,6 +42,10 @@ Schema make_schema()
          {{"_id", PropertyType::Int, Property::IsPrimary{true}},
           {"name", PropertyType::String},
           {"scores", PropertyType::Array | PropertyType::Int}}},
+        {"Dog",
+         {{"_id", PropertyType::Int, Property::IsPrimary{true}},
+          {"age", PropertyType::Int},
+          {"owner", PropertyType::Object | PropertyType::Nullable, "Person"}}},
     };
 }
 
@@ -81,6 +86,18 @@ sync::SubscriptionSet subscribe(Realm& realm, int min_id)
     auto subs = realm.get_latest_subscription_set().make_mutable_copy();
     subs.clear();
     subs.insert_or_assign(table->where().greater_equal(table->get_primary_key_column(), min_id));
+    return subs.commit();
+}
+
+// Replaces the subscriptions of the Realm with one for the objects of the
+// class that match the query
+sync::SubscriptionSet subscribe(Realm& realm, StringData class_name, const std::string& query)
+{
+    realm.refresh();
+    TableRef table = ObjectStore::table_for_object_type(realm.read_group(), class_name);
+    auto subs = realm.get_latest_subscription_set().make_mutable_copy();
+    subs.clear();
+    subs.insert_or_assign(table->query(query));
     return subs.commit();
 }
 
@@ -207,4 +224,66 @@ TEST_CASE("flx: a session resumes with its active subscription set", "[sync][flx
     session->resume();
     CHECK(wait_until_complete(subs_2) == sync::SubscriptionSet::State::Complete);
     CHECK(has_people(*realm, 1, 60));
+}
+
+
+TEST_CASE("flx: the server refuses queries that do not depend on the object alone", "[sync][flx]") {
+    TestSyncManager tsm;
+
+    SyncTestFile writer_config(tsm, make_schema());
+    auto writer = Realm::get_shared_realm(writer_config);
+    add_person_0(*writer);
+    add_people(*writer, 1, 10);
+    REQUIRE_FALSE(wait_for_upload(*writer));
+
+    SyncTestFile config(tsm.fake_user("flx"), make_schema(), SyncConfig::FLXSyncEnabled{});
+    auto realm = Realm::get_shared_realm(config);
+    auto subs_1 = subscribe(*realm, 5);
+    CHECK(wait_until_complete(subs_1) == sync::SubscriptionSet::State::Complete);
+
+    // Through a link to another object
+    auto subs_2 = subscribe(*realm, "Dog", "owner.name == 'x'");
+    auto result = subs_2.get_state_change_notification(sync::SubscriptionSet::State::Complete).get_no_throw();
+    REQUIRE_FALSE(result.is_ok());
+    CHECK(result.get_status().code() == ErrorCodes::SubscriptionFailed);
+    CHECK_THAT(result.get_status().reason(),
+               Catch::Matchers::ContainsSubstring("'owner' is a link to an object that is not embedded"));
+    subs_2 = realm->get_latest_subscription_set();
+    CHECK(subs_2.state() == sync::SubscriptionSet::State::Error);
+    CHECK_THAT(std::string(subs_2.error_str()), Catch::Matchers::ContainsSubstring("Query of class 'Dog' refused"));
+    CHECK(realm->get_active_subscription_set().version() == subs_1.version());
+
+    // The session goes on, and the next subscription set is bootstrapped
+    auto subs_3 = subscribe(*realm, 2);
+    CHECK(wait_until_complete(subs_3) == sync::SubscriptionSet::State::Complete);
+    CHECK(realm->get_active_subscription_set().version() == subs_3.version());
+    CHECK(has_people(*realm, 2, 10));
+}
+
+
+TEST_CASE("flx: a subscription to a class that the client has just created", "[sync][flx]") {
+    TestSyncManager tsm;
+
+    // The server-side Realm has only Person, and the client brings Cat. The
+    // server compiles the queries for Cat once it has integrated the
+    // client's changeset that creates the class.
+    SyncTestFile writer_config(tsm, make_schema());
+    auto writer = Realm::get_shared_realm(writer_config);
+    add_person_0(*writer);
+    REQUIRE_FALSE(wait_for_upload(*writer));
+
+    Schema schema = make_schema();
+    std::vector<ObjectSchema> object_schemas(schema.begin(), schema.end());
+    object_schemas.push_back(
+        {"Cat", {{"_id", PropertyType::Int, Property::IsPrimary{true}}, {"lives", PropertyType::Int}}});
+    SyncTestFile config(tsm.fake_user("flx"), Schema{object_schemas}, SyncConfig::FLXSyncEnabled{});
+    auto realm = Realm::get_shared_realm(config);
+    auto subs = subscribe(*realm, "Cat", "lives > 3");
+    CHECK(wait_until_complete(subs) == sync::SubscriptionSet::State::Complete);
+    CHECK(realm->get_active_subscription_set().version() == subs.version());
+
+    realm->begin_transaction();
+    ObjectStore::table_for_object_type(realm->read_group(), "Cat")->create_object_with_primary_key(1).set("lives", 9);
+    realm->commit_transaction();
+    REQUIRE_FALSE(wait_for_upload(*realm));
 }

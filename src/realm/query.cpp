@@ -190,6 +190,14 @@ void Query::set_table(TableRef tr)
     }
 }
 
+void Query::rebind(TableRef table)
+{
+    REALM_ASSERT(!m_view);
+    REALM_ASSERT(table);
+    set_table(table);
+    init();
+}
+
 
 void Query::add_expression_node(std::unique_ptr<Expression> expression)
 {

@@ -5795,4 +5795,39 @@ TEST(Query_NestedLinkCount)
     CHECK_EQUAL(q.count(), 3);
 }
 
+// A query that has used a search index must not go on using it once the
+// index is removed
+TEST(Query_ReusedAfterSearchIndexRemoved)
+{
+    Group g;
+    TableRef table = g.add_table("table");
+    ColKey col_str = table->add_column(type_String, "str", true);
+    ColKey col_int = table->add_column(type_Int, "int", true);
+    ColKey col_oid = table->add_column(type_ObjectId, "oid", true);
+    ObjectId oid = ObjectId::gen();
+    for (int i = 0; i < 100; ++i) {
+        Obj obj = table->create_object();
+        obj.set(col_str, i % 3 == 0 ? "a" : "b");
+        obj.set(col_int, i % 4);
+        obj.set(col_oid, i % 5 == 0 ? oid : ObjectId::gen());
+    }
+    for (ColKey col : {col_str, col_int, col_oid})
+        table->add_search_index(col);
+
+    Query q_str = table->where().equal(col_str, "a");
+    Query q_int = table->where().equal(col_int, 1);
+    Query q_oid = table->where().equal(col_oid, oid);
+    CHECK_EQUAL(q_str.count(), 34);
+    CHECK_EQUAL(q_int.count(), 25);
+    CHECK_EQUAL(q_oid.count(), 20);
+
+    for (ColKey col : {col_str, col_int, col_oid})
+        table->remove_search_index(col);
+    // Changed after the index is gone
+    table->create_object().set(col_str, "a").set(col_int, 1).set(col_oid, oid);
+    CHECK_EQUAL(q_str.count(), 35);
+    CHECK_EQUAL(q_int.count(), 26);
+    CHECK_EQUAL(q_oid.count(), 21);
+}
+
 #endif // TEST_QUERY

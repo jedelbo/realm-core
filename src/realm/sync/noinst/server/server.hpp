@@ -54,6 +54,7 @@ class Server {
 public:
     using SessionBootstrapCallback = void(std::string_view virt_path, file_ident_type client_file_ident);
     using StateRealmCallback = void(std::string_view virt_path, version_type server_version);
+    using IntegrationCallback = void(std::string_view virt_path);
     using StateBlockCallback = void(std::string_view virt_path, const std::string& state_realm_path,
                                     std::uint_fast64_t block_index);
 
@@ -254,6 +255,11 @@ public:
         /// Called by the network event loop thread before it reads a block of
         /// a state Realm to send it. For testing.
         std::function<StateBlockCallback> state_block_callback;
+
+        /// Called by the worker thread before it integrates changesets that
+        /// clients have uploaded. For testing: it may hold back integration
+        /// by blocking.
+        std::function<IntegrationCallback> integration_callback;
 
         /// An optional custom clock for the "last seen" timestamps of clients
         /// and for history trimming. If no clock is specified, the server will

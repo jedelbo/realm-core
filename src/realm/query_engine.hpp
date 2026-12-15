@@ -594,6 +594,10 @@ public:
             m_index_evaluator->init(index, BaseType::m_value);
             IntegerNodeBase<LeafType>::m_dT = 0;
         }
+        else {
+            // The query may be reused at a version where the index is gone
+            m_index_evaluator.reset();
+        }
     }
 
     bool do_consume_condition(ParentNode& node) override
@@ -1314,6 +1318,10 @@ public:
             SearchIndex* index = BaseType::m_table->get_search_index(BaseType::m_condition_column_key);
             m_index_evaluator->init(index, m_optional_value);
             this->m_dT = 0;
+        }
+        else {
+            // The query may be reused at a version where the index is gone
+            m_index_evaluator.reset();
         }
     }
 

@@ -14,6 +14,7 @@
 #include <realm/sync/noinst/client_history_impl.hpp>
 #include <realm/sync/noinst/protocol_codec.hpp>
 #include <realm/sync/noinst/server/access_control.hpp>
+#include <realm/sync/noinst/server/flx_query.hpp>
 #include <realm/sync/noinst/server/server_dir.hpp>
 #include <realm/util/ascii_case.hpp>
 #include <realm/sync/noinst/server/server_file_access_cache.hpp>
@@ -109,24 +110,6 @@ enum class SchedStatus { done = 0, pending, in_progress };
 constexpr std::string_view get_old_pbs_websocket_protocol_prefix() noexcept
 {
     return "com.mongodb.realm-sync/";
-}
-
-// Checks that `body` is the JSON of a subscription set as a flexible sync
-// client sends it, in an IDENT or QUERY message: an object that maps each
-// class name to the queries for that class, in a single string. Returns an
-// explanation if it is not.
-std::optional<std::string> check_query_body(std::string_view body)
-{
-    auto json = nlohmann::json::parse(body, nullptr, false); // Throws
-    if (json.is_discarded())
-        return "The queries are not valid JSON";
-    if (!json.is_object())
-        return "The queries are not a JSON object";
-    for (const auto& [class_name, query] : json.items()) {
-        if (!query.is_string())
-            return util::format("The query for class '%1' is not a string", class_name); // Throws
-    }
-    return std::nullopt;
 }
 
 // Finds the server path in the JSON object that a flexible sync client sends
@@ -669,6 +652,12 @@ public:
 
     DownloadCache& get_download_cache() noexcept;
 
+    // The subscription set of flexible sync clients with the specified
+    // queries (see FlxQuerySet), compiled in the newest version of the file.
+    // Sessions with the same queries share it. Throws FlxQueryError if the
+    // queries are refused.
+    std::shared_ptr<_impl::FlxQuerySet> get_flx_query_set(const std::string& body);
+
     // The newest state Realm of this file, or null if there is none (yet).
     // Hold on to it while it is in use, as it is removed once the server no
     // longer keeps it, and nobody else holds on to it.
@@ -855,6 +844,9 @@ private:
     std::vector<std::int_fast64_t> m_deleting_connections;
 
     DownloadCache m_download_cache;
+
+    // See get_flx_query_set(). By the queries.
+    std::map<std::string, std::weak_ptr<_impl::FlxQuerySet>, std::less<>> m_flx_query_sets;
 
     // The last time each client was seen by this server since the accesses
     // were last passed to the worker thread to be recorded in the history (see
@@ -2894,13 +2886,15 @@ public:
                 error = ProtocolError::bad_query;
                 return false;
             }
-            if (auto problem = check_query_body(query_body)) {              // Throws
-                logger.error("Bad queries in IDENT message: %1", *problem); // Throws
+            try {
+                m_query_set = m_server_file->get_flx_query_set(std::string(query_body)); // Throws
+            }
+            catch (const _impl::FlxQueryError& e) {
+                logger.error("Bad queries in IDENT message: %1", e.what()); // Throws
                 error = ProtocolError::bad_query;
                 return false;
             }
             m_query_version = query_version;
-            m_query_body = query_body; // Throws
             m_last_query_version_received = query_version;
         }
 
@@ -3316,18 +3310,21 @@ public:
         }
         m_last_query_version_received = query_version;
 
-        // The client can go on with other subscription sets after one is
-        // refused
-        if (auto problem = check_query_body(query_body)) {                          // Throws
-            logger.error("Refusing query version %1: %2", query_version, *problem); // Throws
-            m_query_errors_to_send.push_back({query_version, std::move(*problem)}); // Throws
-        }
-        else {
-            m_pending_queries.push_back({query_version, std::string(query_body)}); // Throws
-        }
+        // The queries are compiled when the changesets that the client
+        // uploaded before them have been integrated, as they may create the
+        // classes that the queries are for (see prepare_pending_queries()).
+        m_pending_queries.push_back(
+            {query_version, std::string(query_body), m_upload_progress.client_version, nullptr}); // Throws
 
         ensure_enlisted_to_send(); // Throws
         return true;
+    }
+
+    // Flexible sync only. True if the next subscription set is waiting for
+    // changesets of the client to be integrated.
+    bool is_awaiting_integration() const noexcept
+    {
+        return !m_pending_queries.empty() && !m_pending_queries.front().query_set;
     }
 
     bool receive_mark_message(request_ident_type request_ident, ProtocolError&)
@@ -3480,18 +3477,22 @@ private:
     bool m_one_download_message_sent = false;
 
     // Flexible sync only. The client's subscription set that the DOWNLOAD
-    // messages are for: its version and its queries (JSON, as in
-    // check_query_body()). From the IDENT message, and then from each QUERY
-    // message when the bootstrap for it has been sent.
+    // messages are for: its version and its compiled queries. From the IDENT
+    // message, and then from each QUERY message when the bootstrap for it has
+    // been sent.
     std::int_fast64_t m_query_version = 0;
-    std::string m_query_body;
+    std::shared_ptr<_impl::FlxQuerySet> m_query_set;
 
     // Flexible sync only. Subscription sets of QUERY messages whose
     // bootstraps have not been sent, oldest first. The first one's bootstrap
-    // is the next DOWNLOAD messages.
+    // is the next DOWNLOAD messages, once it has been compiled, which waits
+    // until the server has integrated the changesets that the client had
+    // uploaded when it sent the QUERY message (`upload_client_version`).
     struct PendingQuery {
         std::int_fast64_t version;
         std::string body;
+        version_type upload_client_version;
+        std::shared_ptr<_impl::FlxQuerySet> query_set;
     };
     std::deque<PendingQuery> m_pending_queries;
 
@@ -3513,6 +3514,44 @@ private:
         out.imbue(std::locale::classic());
         out << "Session[" << session_ident << "]: "; // Throws
         return out.str();                            // Throws
+    }
+
+    // Flexible sync only. Compiles the subscription sets of QUERY messages
+    // whose turn it is, as far as the changesets that the client uploaded
+    // before them have been integrated. Those that are refused are dropped,
+    // and a QUERY_ERROR message is to be sent for each. Returns false if
+    // there are QUERY_ERROR messages to send first, in which case the session
+    // has been enlisted to send.
+    bool prepare_pending_queries()
+    {
+        std::optional<version_type> integrated_client_version;
+        while (is_awaiting_integration()) {
+            PendingQuery& query = m_pending_queries.front();
+            if (!integrated_client_version) {
+                integrated_client_version =
+                    m_server_file->access().history.get_last_integrated_client_version(m_client_file_ident); // Throws
+            }
+            if (*integrated_client_version < query.upload_client_version) {
+                logger.debug("Query version %1 waits for the integration of client version %2 (now %3)",
+                             query.version, query.upload_client_version, *integrated_client_version); // Throws
+                break;
+            }
+            try {
+                query.query_set = m_server_file->get_flx_query_set(query.body); // Throws
+            }
+            catch (const _impl::FlxQueryError& e) {
+                // The client can go on with other subscription sets after one
+                // is refused
+                logger.error("Refusing query version %1: %2", query.version, e.what()); // Throws
+                m_query_errors_to_send.push_back({query.version, e.what()});            // Throws
+                m_pending_queries.pop_front();
+            }
+        }
+        if (!m_query_errors_to_send.empty()) {
+            enlist_to_send();
+            return false;
+        }
+        return true;
     }
 
     // Scan the history for changesets to be downloaded.
@@ -3546,7 +3585,9 @@ private:
         // bootstrap for its subscription set, even if there is nothing new
         // to download, and the client must get them before a MARK message.
         bool is_flx = m_connection.is_flx_sync_connection();
-        bool is_bootstrap = (is_flx && !m_pending_queries.empty());
+        if (is_flx && !prepare_pending_queries()) // Throws
+            return;
+        bool is_bootstrap = (is_flx && !m_pending_queries.empty() && m_pending_queries.front().query_set);
         bool have_more_to_scan = (last_server_version.version > m_download_progress.server_version ||
                                   !m_one_download_message_sent || is_bootstrap);
         if (have_more_to_scan) {
@@ -3705,14 +3746,16 @@ private:
                 PendingQuery& query = m_pending_queries.front();
                 logger.debug("Bootstrap for query version %1 sent", query.version); // Throws
                 m_query_version = query.version;
-                m_query_body = std::move(query.body);
+                m_query_set = std::move(query.query_set);
                 m_pending_queries.pop_front();
             }
 
             enlist_to_send();
         }
-        else if (m_download_completion_request) {
-            // Send a MARK message
+        else if (m_download_completion_request && m_pending_queries.empty()) {
+            // Send a MARK message. In flexible sync, not before the
+            // bootstraps of the subscription sets that the client sent
+            // before it.
             request_ident_type request_ident = m_download_completion_request;
             send_mark_message(request_ident);  // Throws
             m_download_completion_request = 0; // Request handled
@@ -4653,6 +4696,28 @@ void ServerFile::unblock_work()
 }
 
 
+std::shared_ptr<_impl::FlxQuerySet> ServerFile::get_flx_query_set(const std::string& body)
+{
+    auto i = m_flx_query_sets.find(body);
+    if (i != m_flx_query_sets.end()) {
+        if (auto query_set = i->second.lock())
+            return query_set;
+    }
+    TransactionRef rt = access().shared_group->start_read();          // Throws
+    auto query_set = std::make_shared<_impl::FlxQuerySet>(body, *rt); // Throws
+    for (auto j = m_flx_query_sets.begin(); j != m_flx_query_sets.end();) {
+        if (j->second.expired()) {
+            j = m_flx_query_sets.erase(j);
+        }
+        else {
+            ++j;
+        }
+    }
+    m_flx_query_sets[body] = query_set; // Throws
+    return query_set;
+}
+
+
 void ServerFile::resume_download() noexcept
 {
     for (const auto& entry : m_identified_sessions) {
@@ -4716,6 +4781,9 @@ void ServerFile::worker_trim_history()
 bool ServerFile::worker_integrate_changes_from_downstream(WorkerState& state)
 {
     REALM_ASSERT(!m_work.changesets_from_downstream.empty());
+
+    if (const auto& callback = m_server.get_config().integration_callback)
+        callback(get_virt_path()); // Throws
 
     std::unique_ptr<ServerHistory> hist_ptr;
     DBRef sg_ptr;
@@ -4888,6 +4956,15 @@ void ServerFile::finalize_work_stage_2()
     // Resume download to downstream clients
     if (resume_download_and_upload) {
         resume_download();
+    }
+    else if (m_work.produced_new_realm_version) {
+        // Integration of changesets that changed nothing, which a flexible
+        // sync session may be waiting for
+        for (const auto& entry : m_identified_sessions) {
+            Session& sess = *entry.second;
+            if (sess.is_awaiting_integration())
+                sess.ensure_enlisted_to_send();
+        }
     }
 }
 

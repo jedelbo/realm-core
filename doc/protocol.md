@@ -1098,6 +1098,15 @@ names to the queries for that class, in one string:
 
     {"Person": "(age > 20) OR (name == \"Joe\")", "Dog": "(TRUEPREDICATE)"}
 
+Whether an object matches must depend on the object alone, so that the
+server can tell, from the changes to an object, whether it starts or stops
+matching. A query may read the properties of the object and of its embedded
+objects, but not a link to another object (not even to compare it with null,
+or to count the links in a list), nor backlinks. SUBQUERY, SORT, DISTINCT,
+LIMIT, arguments, objects as constants, and queries of embedded or asymmetric
+classes are not supported either. The server refuses a subscription set with
+any of these.
+
 Note: The server does not filter by the queries yet. A flexible sync client
 gets all of the Realm.
 
@@ -1142,7 +1151,10 @@ last one, after which the new subscription set is the active one. A bootstrap
 that has nothing to download is a single DOWNLOAD message without changesets.
 
 The server answers QUERY messages one at a time, in order, and sends no
-[MARK](#mark-1) message while a bootstrap is due.
+[MARK](#mark-1) message while a bootstrap is due. It takes up a subscription
+set once it has integrated the changesets that the client had uploaded when
+it sent the QUERY message, as they may create the classes that the queries
+are for.
 
 If the session ends before the last DOWNLOAD message of a bootstrap, the
 client discards those it got. In the next session, the server sends the

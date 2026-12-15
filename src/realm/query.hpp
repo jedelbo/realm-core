@@ -329,6 +329,13 @@ public:
 
     bool eval_object(const Obj& obj) const;
 
+    // Makes the query evaluate in the specified table, which must be the
+    // table that the query is for, as seen by another transaction, or by the
+    // same one at another version, and prepares it for eval_object(). Unlike
+    // a copy for the transaction, it does not copy the conditions. Only for a
+    // query of a whole table: not one restricted by a view or a collection.
+    void rebind(TableRef table);
+
 private:
     void create();
 

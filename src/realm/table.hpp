@@ -1005,6 +1005,13 @@ public:
         return m_link_cols.back();
     }
 
+    // The link and backlink columns that the chain follows, from the base
+    // table
+    const std::vector<ExtendedColumnKey>& get_link_cols() const noexcept
+    {
+        return m_link_cols;
+    }
+
     LinkChain& link(ColKey link_column)
     {
         add(link_column);

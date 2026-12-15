@@ -1,6 +1,7 @@
 set(SERVER_SOURCES
     access_control.cpp
     access_token.cpp
+    flx_query.cpp
     server.cpp
     server_dir.cpp
     server_file_access_cache.cpp
@@ -13,6 +14,7 @@ set(SERVER_HEADERS
     access_token.hpp
     clock.hpp
     crypto_server.hpp
+    flx_query.hpp
     permissions.hpp
     server.hpp
     server_dir.hpp

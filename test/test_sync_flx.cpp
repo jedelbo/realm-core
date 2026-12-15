@@ -5,7 +5,11 @@
 #include "sync_fixtures.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 #include <realm/db.hpp>
 #include <realm/list.hpp>
@@ -134,4 +138,67 @@ TEST_TYPES(Sync_FLX_BootstrapOfSeveralMessages, std::false_type, std::true_type)
     // Scores would be added again if the part of the bootstrap before the
     // reconnect were integrated too
     CHECK_EQUAL(table->get_object_with_primary_key(0).get_list<Int>("scores").size(), 50);
+}
+
+
+// The server compiles the queries of a QUERY message once it has integrated
+// the changesets that the client uploaded before it, which may create the
+// classes that the queries are for.
+TEST(Sync_FLX_QueryWaitsForIntegration)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db);
+
+    std::mutex mutex;
+    std::condition_variable cond;
+    bool hold = true;
+    bool held = false;
+    ClientServerFixture::Config config;
+    config.server_integration_callback = [&](std::string_view) {
+        std::unique_lock lock{mutex};
+        held = hold;
+        cond.notify_all();
+        cond.wait(lock, [&] {
+            return !hold;
+        });
+    };
+    ClientServerFixture fixture(dir, test_context, std::move(config));
+    fixture.start();
+
+    auto store = SubscriptionStore::create(db);
+    Session session = fixture.make_flx_session(db, store);
+    session.wait_for_download_complete_or_client_stopped();
+
+    // A class that only the client has
+    {
+        WriteTransaction wt{db};
+        TableRef table = wt.get_group().add_table_with_primary_key("class_Cat", type_Int, "_id");
+        table->add_column(type_Int, "lives");
+        session.nonsync_transact_notify(wt.commit());
+    }
+    SubscriptionSet subs = [&] {
+        auto rt = db->start_read();
+        auto mutable_subs = store->get_latest().make_mutable_copy();
+        TableRef table = rt->get_table("class_Cat");
+        mutable_subs.insert_or_assign(table->where().greater(table->get_column_key("lives"), 3));
+        return mutable_subs.commit();
+    }();
+    {
+        std::unique_lock lock{mutex};
+        cond.wait(lock, [&] {
+            return held;
+        });
+    }
+    // The QUERY message has had time to arrive, and the server holds it
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    subs.refresh();
+    CHECK_EQUAL(subs.state(), SubscriptionSet::State::Pending);
+
+    {
+        std::lock_guard lock{mutex};
+        hold = false;
+    }
+    cond.notify_all();
+    CHECK(subs.get_state_change_notification(SubscriptionSet::State::Complete).get() ==
+          SubscriptionSet::State::Complete);
 }

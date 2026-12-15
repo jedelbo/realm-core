@@ -286,6 +286,10 @@ void StringNodeEqualBase::init(bool will_query_ranges)
         m_index_evaluator = std::make_optional(IndexEvaluator{});
         _search_index_init();
     }
+    else {
+        // The query may be reused at a version where the index is gone
+        m_index_evaluator.reset();
+    }
 }
 
 size_t StringNodeEqualBase::find_first_local(size_t start, size_t end)

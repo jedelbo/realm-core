@@ -509,6 +509,8 @@ public:
 
         std::function<Server::SessionBootstrapCallback> server_session_bootstrap_callback;
 
+        std::function<Server::IntegrationCallback> server_integration_callback;
+
         std::shared_ptr<BindingCallbackThreadObserver> socket_provider_observer;
     };
 
@@ -586,6 +588,7 @@ public:
             config_2.max_protocol_version = config.server_max_protocol_version;
             config_2.disable_download_for = std::move(config.server_disable_download_for);
             config_2.session_bootstrap_callback = std::move(config.server_session_bootstrap_callback);
+            config_2.integration_callback = config.server_integration_callback;
             m_servers[i] = std::make_unique<Server>(std::move(dir), std::move(public_key), std::move(config_2));
             m_servers[i]->start(listen_address, listen_port);
             m_server_ports[i] = m_servers[i]->listen_endpoint().port();

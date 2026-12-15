@@ -193,6 +193,13 @@ public:
         m_target_table = table_name.substr(1, table_name.size() - 2);
     }
 
+    // True for an object given by class and primary key, as in
+    // obj("Person", 5)
+    bool has_target_table() const noexcept
+    {
+        return bool(m_target_table);
+    }
+
     std::unique_ptr<ConstantMixedList> copy_list_of_args(std::vector<Mixed>&);
     std::unique_ptr<Subexpr> visit(ParserDriver*, DataType) override;
     Mixed get_value();
@@ -377,6 +384,12 @@ private:
 class AggrNode : public ValueNode {
 public:
     enum Type { MAX, MIN, SUM, AVG };
+
+    // The list that is aggregated over
+    PropertyNode* get_property() const noexcept
+    {
+        return property;
+    }
 
 protected:
     PropertyNode* property;
