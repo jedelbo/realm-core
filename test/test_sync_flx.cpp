@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -75,15 +76,47 @@ SubscriptionSet subscribe_to_all(DBRef db, SubscriptionStore& store)
     return subs.commit();
 }
 
+// The type of the primary keys of the classes of the tests of filtered
+// downloads
+struct KeyType {
+    DataType type = type_Int;
+    bool nullable = false;
+};
+
+// Calls `func` with the primary key that `i` stands for. Null if nullable and
+// `i` is zero.
+template <class F>
+decltype(auto) with_key(KeyType key_type, int i, F&& func)
+{
+    if (key_type.nullable && i == 0)
+        return func(Mixed());
+    if (key_type.type == type_String) {
+        std::string key = "k" + std::to_string(i);
+        return func(Mixed(StringData(key)));
+    }
+    if (key_type.type == type_ObjectId) {
+        char hex[25];
+        std::snprintf(hex, sizeof hex, "%024x", i);
+        return func(Mixed(ObjectId(hex)));
+    }
+    if (key_type.type == type_UUID) {
+        char str[37];
+        std::snprintf(str, sizeof str, "00000000-0000-0000-0000-%012x", i);
+        return func(Mixed(UUID(StringData(str))));
+    }
+    REALM_ASSERT(key_type.type == type_Int);
+    return func(Mixed(int64_t(i)));
+}
+
 // The schema of the tests of filtered downloads
-void add_filter_schema(DBRef db, Session& session)
+void add_filter_schema(DBRef db, Session& session, KeyType key_type)
 {
     WriteTransaction wt{db};
     Group& group = wt.get_group();
     TableRef address = group.add_table("class_Address", Table::Type::Embedded);
     address->add_column(type_String, "street", true);
     address->add_column(type_String, "city", true);
-    TableRef person = group.add_table_with_primary_key("class_Person", type_Int, "_id");
+    TableRef person = group.add_table_with_primary_key("class_Person", key_type.type, "_id", key_type.nullable);
     person->add_column(type_String, "name", true);
     person->add_column(type_Int, "age", true);
     person->add_column_list(type_Int, "scores");
@@ -96,16 +129,28 @@ void add_filter_schema(DBRef db, Session& session)
     person->add_column(*person, "owner");
     person->add_column_list(*person, "friends");
     person->add_column_set(*person, "fans");
-    TableRef dog = group.add_table_with_primary_key("class_Dog", type_Int, "_id");
+    TableRef dog = group.add_table_with_primary_key("class_Dog", key_type.type, "_id", key_type.nullable);
     dog->add_column(type_Int, "age");
     session.nonsync_transact_notify(wt.commit());
 }
 
-// Random changes to people and dogs, in the schema of add_filter_schema()
+// A column for people, and cats, in the transaction where the mutator changes
+// objects too
+void change_filter_schema(Transaction& tr, KeyType key_type)
+{
+    tr.get_table("class_Person")->add_column(type_String, "nick", true);
+    TableRef cat = tr.add_table_with_primary_key("class_Cat", key_type.type, "_id", key_type.nullable);
+    cat->add_column(type_Int, "lives");
+}
+
+// Random changes to people and dogs, in the schema of add_filter_schema(),
+// and to the nicknames of people and to cats, once change_filter_schema() has
+// added them
 class FilterMutator {
 public:
-    explicit FilterMutator(unsigned seed)
+    FilterMutator(unsigned seed, KeyType key_type)
         : m_random{seed}
+        , m_key_type{key_type}
     {
     }
 
@@ -113,20 +158,23 @@ public:
     {
         TableRef person = tr.get_table("class_Person");
         TableRef dog = tr.get_table("class_Dog");
+        TableRef cat = tr.get_table("class_Cat");
+        ColKey nick = person->get_column_key("nick");
         for (int i = 0; i < num_changes; ++i) {
             if (person->size() < 10 || pick(12) == 0) {
                 // The primary key of an erased person may come back
-                int64_t pk = pick(40);
-                if (!person->find_primary_key(pk)) {
-                    Obj obj = person->create_object_with_primary_key(pk);
-                    obj.set_any("age", Mixed(int64_t(pick(60))));
-                    obj.set_any("name", Mixed(name()));
-                    obj.get_list<Int>("scores").add(int64_t(pick(100)));
-                }
+                with_key(m_key_type, pick(40), [&](Mixed pk) {
+                    if (!person->find_primary_key(pk)) {
+                        Obj obj = person->create_object_with_primary_key(pk);
+                        obj.set_any("age", Mixed(int64_t(pick(60))));
+                        obj.set_any("name", Mixed(name()));
+                        obj.get_list<Int>("scores").add(int64_t(pick(100)));
+                    }
+                });
                 continue;
             }
             Obj obj = random_object(*person);
-            switch (pick(18)) {
+            switch (pick(20)) {
                 case 0:
                     if (person->size() > 15)
                         obj.remove();
@@ -233,12 +281,33 @@ public:
                 }
                 case 14:
                     if (dog->size() < 5 || pick(2) == 0) {
-                        bool did_create;
-                        dog->create_object_with_primary_key(int64_t(pick(20)), &did_create)
-                            .set("age", int64_t(pick(15)));
+                        with_key(m_key_type, pick(20), [&](Mixed pk) {
+                            bool did_create;
+                            dog->create_object_with_primary_key(pk, &did_create).set("age", int64_t(pick(15)));
+                        });
                     }
                     else {
                         random_object(*dog).set("age", int64_t(pick(15)));
+                    }
+                    break;
+                case 15:
+                    if (nick)
+                        obj.set_any(nick, pick(4) == 0 ? Mixed() : Mixed(nickname()));
+                    break;
+                case 16:
+                    if (!cat)
+                        break;
+                    if (cat->size() < 5 || pick(2) == 0) {
+                        with_key(m_key_type, pick(15), [&](Mixed pk) {
+                            bool did_create;
+                            cat->create_object_with_primary_key(pk, &did_create).set("lives", int64_t(pick(10)));
+                        });
+                    }
+                    else if (pick(4) == 0) {
+                        random_object(*cat).remove();
+                    }
+                    else {
+                        random_object(*cat).set("lives", int64_t(pick(10)));
                     }
                     break;
                 default:
@@ -251,6 +320,7 @@ public:
 
 private:
     std::mt19937 m_random;
+    KeyType m_key_type;
 
     int pick(int n)
     {
@@ -260,6 +330,11 @@ private:
     std::string name()
     {
         return "p" + std::to_string(pick(15));
+    }
+
+    std::string nickname()
+    {
+        return "n" + std::to_string(pick(3));
     }
 
     Mixed city()
@@ -500,17 +575,22 @@ private:
     }
 };
 
-// The objects that match the query, by primary key
-std::map<int64_t, std::string> matching_objects(DBRef db, const char* class_name, const char* query)
+// The objects that match the query, by primary key. None if there is no such
+// class.
+std::map<std::string, std::string> matching_objects(DBRef db, const char* class_name, const char* query)
 {
     ReadTransaction rt{db};
     ConstTableRef table = rt.get_table(class_name);
-    std::map<int64_t, std::string> objects;
+    std::map<std::string, std::string> objects;
+    if (!table)
+        return objects;
     ObjectPrinter printer;
     TableView view = table->query(query).find_all();
     for (size_t i = 0; i < view.size(); ++i) {
         Obj obj = view.get_object(i);
-        objects.emplace(obj.get_primary_key().get_int(), printer.print(obj));
+        std::ostringstream pk;
+        pk << obj.get_primary_key();
+        objects.emplace(pk.str(), printer.print(obj));
     }
     return objects;
 }
@@ -731,19 +811,20 @@ TEST(Sync_FLX_ObjectWritesRefused)
 }
 
 
-// The client gets the objects that match its queries, and nothing else. A
-// partition-based client changes people and dogs at random, so that they
-// start and stop matching, are erased and come back, and link to people that
-// do not match. After each round, the objects of the flexible sync client must
-// be those of the server that match its queries, property by property. The
-// subscriptions change between phases, so that objects that did not change
-// start or stop matching, as do whole classes. With a small download size,
-// downloads take several DOWNLOAD messages, and some are interrupted.
-TEST_TYPES(Sync_FLX_DownloadFilter, std::false_type, std::true_type)
-{
-    constexpr bool small_downloads = TEST_TYPE::value;
-    // The queries of each phase, of people and of dogs. Empty for none.
-    const std::pair<const char*, const char*> phases[] = {
+extern unsigned int unit_test_random_seed;
+
+namespace {
+
+// The queries of the flexible sync clients of a phase of a filter test, by
+// class. Empty for none.
+struct FilterPhase {
+    const char* person_query;
+    const char* dog_query;
+    const char* cat_query = "";
+};
+
+struct FilterTestOptions {
+    std::vector<FilterPhase> phases = {
         {"age > 30 OR address.city == 'Oslo'", ""},
         {"age < 20", "age > 5"},
         {"age < 20", ""},
@@ -751,128 +832,311 @@ TEST_TYPES(Sync_FLX_DownloadFilter, std::false_type, std::true_type)
         {"", "age < 10"},
         {"name BEGINSWITH 'p1' AND scores.@count > 1", ""},
     };
+    // In an order chosen by the seed, so that the bootstraps go from one set
+    // of queries to others
+    bool shuffle_phases = true;
+    // Small, so that downloads take several DOWNLOAD messages, and some are
+    // interrupted. Zero for the default.
+    std::size_t max_download_size = 0;
+    KeyType key_type;
+    // A flexible sync client starts at the beginning of `first_phase`, and
+    // has the queries of the phase `phase_offset` later, so that clients
+    // have different queries. Clients with the same offset have the same
+    // queries.
+    struct Client {
+        int first_phase = 0;
+        int phase_offset = 0;
+    };
+    std::vector<Client> clients = {{}};
+    // Phase and round in which change_filter_schema() adds a column for
+    // people, and cats, if it does. Only later phases can have queries that
+    // use them.
+    std::optional<std::pair<int, int>> schema_change;
+    // Added to the seed of the test run, which UNITTEST_RANDOM_SEED sets
+    unsigned seed_offset = 0;
+};
+
+// The flexible sync clients get the objects that match their queries, and
+// nothing else. A partition-based client changes people and dogs at random,
+// so that they start and stop matching, are erased and come back, and link to
+// people that do not match. After each round, the objects of each flexible
+// sync client must be those of the server that match its queries, property by
+// property. The subscriptions change between phases, so that objects that did
+// not change start or stop matching, as do whole classes.
+void test_download_filter(test_util::unit_test::TestContext& test_context, const FilterTestOptions& options)
+{
+    const unsigned seed = unit_test_random_seed + options.seed_offset;
+    test_context.logger->info("Seed %1 (UNITTEST_RANDOM_SEED=%2)", seed, unit_test_random_seed);
+    const bool small_downloads = (options.max_download_size != 0);
+    std::vector<FilterPhase> phases = options.phases;
+    if (options.shuffle_phases)
+        std::shuffle(phases.begin(), phases.end(), std::mt19937{seed + 1});
+    const int num_phases = int(phases.size());
 
     TEST_DIR(dir);
     TEST_CLIENT_DB(db_1);
-    TEST_CLIENT_DB(db_2);
     ClientServerFixture::Config config;
     if (small_downloads)
-        config.max_download_size = 512;
+        config.max_download_size = options.max_download_size;
     ClientServerFixture fixture(dir, test_context, std::move(config));
     fixture.start();
 
     Session session_1 = fixture.make_bound_session(db_1, "/test");
-    add_filter_schema(db_1, session_1);
+    add_filter_schema(db_1, session_1, options.key_type);
     session_1.wait_for_upload_complete_or_client_stopped();
 
-    // Batches, of which those of the bootstraps of the subscription sets
-    // are some. With small downloads, the connection is lost now and then in
-    // the middle of one, so that the client discards what it got, and the
-    // server starts the download again.
-    auto batches = std::make_shared<std::atomic<int>>(0);
-    auto more_to_come = std::make_shared<std::atomic<int>>(0);
-    auto reconnects = std::make_shared<std::atomic<int>>(0);
-    Session::Config session_config;
-    session_config.on_sync_client_event_hook = [=](const SyncClientHookData& data) {
-        if (data.event != SyncClientHookEvent::BootstrapMessageProcessed)
-            return SyncClientHookAction::NoAction;
-        if (data.batch_state == DownloadBatchState::LastInBatch) {
-            ++*batches;
-            return SyncClientHookAction::NoAction;
-        }
-        int n = ++*more_to_come;
-        if (n == 1 || n == 3 || n == 7) {
-            ++*reconnects;
-            return SyncClientHookAction::TriggerReconnect;
-        }
-        return SyncClientHookAction::NoAction;
-    };
     // An error, such as an instruction for an object that the client does
     // not have, stops the client, so that the test does not wait for ever
     auto client_error = std::make_shared<std::atomic<bool>>(false);
-    session_config.connection_state_change_listener = [&, client_error](ConnectionState,
-                                                                        std::optional<SessionErrorInfo> error) {
-        if (!error || error->status == ErrorCodes::ConnectionClosed)
-            return;
-        test_context.logger->error("Client error: %1", error->status); // Throws
-        *client_error = true;
-        fixture.get_client().shutdown();
-    };
-    auto store = SubscriptionStore::create(db_2);
-    Session session_2 = fixture.make_flx_session(db_2, store, "/test", std::move(session_config));
-    session_2.wait_for_download_complete_or_client_stopped();
 
-    auto check_class = [&](const char* class_name, const char* query, int phase, int round) {
-        std::map<int64_t, std::string> expected;
+    struct FlxClient {
+        int first_phase;
+        int phase_offset;
+        std::unique_ptr<DBTestPathGuard> path;
+        DBRef db;
+        std::shared_ptr<SubscriptionStore> store;
+        std::optional<Session> session;
+        // Batches, of which those of the bootstraps of the subscription sets
+        // are some. With small downloads, the connection is lost now and then
+        // in the middle of one, so that the client discards what it got, and
+        // the server starts the download again.
+        std::shared_ptr<std::atomic<int>> batches = std::make_shared<std::atomic<int>>(0);
+        std::shared_ptr<std::atomic<int>> more_to_come = std::make_shared<std::atomic<int>>(0);
+        std::shared_ptr<std::atomic<int>> reconnects = std::make_shared<std::atomic<int>>(0);
+        int num_subscription_sets = 0;
+
+        const FilterPhase& queries(const std::vector<FilterPhase>& phases, int phase) const
+        {
+            return phases[(phase + phase_offset) % phases.size()];
+        }
+    };
+    std::vector<FlxClient> clients;
+    for (std::size_t k = 0; k < options.clients.size(); ++k) {
+        FlxClient client;
+        client.first_phase = options.clients[k].first_phase;
+        client.phase_offset = options.clients[k].phase_offset;
+        client.path = std::make_unique<DBTestPathGuard>(
+            test_util::get_test_path(test_context.get_test_name(), ".flx_" + std::to_string(k) + ".realm"));
+        clients.push_back(std::move(client));
+    }
+
+    auto start_client = [&](FlxClient& client) {
+        client.db = DB::create(make_client_replication(), *client.path);
+        client.store = SubscriptionStore::create(client.db);
+        Session::Config session_config;
+        session_config.on_sync_client_event_hook = [batches = client.batches, more_to_come = client.more_to_come,
+                                                    reconnects = client.reconnects](const SyncClientHookData& data) {
+            if (data.event != SyncClientHookEvent::BootstrapMessageProcessed)
+                return SyncClientHookAction::NoAction;
+            if (data.batch_state == DownloadBatchState::LastInBatch) {
+                ++*batches;
+                return SyncClientHookAction::NoAction;
+            }
+            int n = ++*more_to_come;
+            if (n == 1 || n == 3 || n == 7) {
+                ++*reconnects;
+                return SyncClientHookAction::TriggerReconnect;
+            }
+            return SyncClientHookAction::NoAction;
+        };
+        session_config.connection_state_change_listener = [&, client_error](ConnectionState,
+                                                                            std::optional<SessionErrorInfo> error) {
+            if (!error || error->status == ErrorCodes::ConnectionClosed)
+                return;
+            test_context.logger->error("Client error: %1", error->status); // Throws
+            *client_error = true;
+            fixture.get_client().shutdown();
+        };
+        client.session.emplace(fixture.make_flx_session(client.db, client.store, "/test", std::move(session_config)));
+        client.session->wait_for_download_complete_or_client_stopped();
+    };
+
+    auto subscribe = [&](FlxClient& client, const FilterPhase& queries) {
+        auto rt = client.db->start_read();
+        auto subs = client.store->get_latest().make_mutable_copy();
+        subs.clear();
+        if (*queries.person_query)
+            subs.insert_or_assign(rt->get_table("class_Person")->query(queries.person_query));
+        if (*queries.dog_query)
+            subs.insert_or_assign(rt->get_table("class_Dog")->query(queries.dog_query));
+        if (*queries.cat_query)
+            subs.insert_or_assign(rt->get_table("class_Cat")->query(queries.cat_query));
+        ++client.num_subscription_sets;
+        return subs.commit();
+    };
+
+    auto check_class = [&](FlxClient& client, std::size_t k, const char* class_name, const char* query, int phase,
+                           int round) {
+        std::map<std::string, std::string> expected;
         if (*query)
             expected = matching_objects(db_1, class_name, query);
-        std::map<int64_t, std::string> actual = matching_objects(db_2, class_name, "TRUEPREDICATE");
-        CHECK_EQUAL(actual.size(), expected.size());
+        std::map<std::string, std::string> actual = matching_objects(client.db, class_name, "TRUEPREDICATE");
+        auto where = [&] {
+            return util::format("Seed %1, phase %2, round %3, client %4: %5", seed, phase, round, k, class_name);
+        };
+        if (!CHECK_EQUAL(actual.size(), expected.size()))
+            test_context.logger->error("%1: %2 objects, not %3", where(), actual.size(), expected.size());
         for (auto& [pk, state] : expected) {
             auto i = actual.find(pk);
             if (!CHECK(i != actual.end())) {
-                test_context.logger->error("Phase %1, round %2: %3 %4 is missing", phase, round, class_name, pk);
+                test_context.logger->error("%1 %2 is missing", where(), pk);
                 continue;
             }
             if (!CHECK_EQUAL(i->second, state))
-                test_context.logger->error("Phase %1, round %2: %3 %4 differs", phase, round, class_name, pk);
+                test_context.logger->error("%1 %2 differs", where(), pk);
         }
         for (auto& [pk, state] : actual) {
             if (!CHECK(expected.count(pk) > 0))
-                test_context.logger->error("Phase %1, round %2: %3 %4 should not be there", phase, round, class_name,
-                                           pk);
+                test_context.logger->error("%1 %2 should not be there", where(), pk);
         }
         return expected.size();
     };
 
-    FilterMutator mutator{4711};
-    int num_phases = int(std::size(phases));
+    FilterMutator mutator{seed, options.key_type};
     std::size_t num_matching = 0;
     for (int phase = 0; phase < num_phases; ++phase) {
-        auto [person_query, dog_query] = phases[phase];
-        {
-            auto rt = db_2->start_read();
-            auto subs = store->get_latest().make_mutable_copy();
-            subs.clear();
-            if (*person_query)
-                subs.insert_or_assign(rt->get_table("class_Person")->query(person_query));
-            if (*dog_query)
-                subs.insert_or_assign(rt->get_table("class_Dog")->query(dog_query));
-            auto committed = subs.commit();
-            while (!client_error->load() && committed.state() != SubscriptionSet::State::Complete &&
-                   committed.state() != SubscriptionSet::State::Error) {
+        std::vector<std::pair<FlxClient*, SubscriptionSet>> committed;
+        for (FlxClient& client : clients) {
+            if (phase < client.first_phase)
+                continue;
+            if (phase == client.first_phase)
+                start_client(client);
+            committed.emplace_back(&client, subscribe(client, client.queries(phases, phase)));
+        }
+        for (auto& [client, subs] : committed) {
+            while (!client_error->load() && subs.state() != SubscriptionSet::State::Complete &&
+                   subs.state() != SubscriptionSet::State::Error) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                committed.refresh();
+                subs.refresh();
             }
             if (!CHECK_NOT(client_error->load()))
                 return;
-            CHECK_EQUAL(committed.state(), SubscriptionSet::State::Complete);
+            CHECK_EQUAL(subs.state(), SubscriptionSet::State::Complete);
         }
         for (int round = 0; round < 6; ++round) {
-            // First what the bootstrap brought
+            // First what the bootstrap brought. The last round has a download
+            // that takes several DOWNLOAD messages, if they are small.
             if (round > 0) {
                 for (int i = 0; i < 5; ++i) {
                     WriteTransaction wt{db_1};
-                    mutator.mutate(wt, 6);
+                    if (i == 0 && options.schema_change == std::make_pair(phase, round))
+                        change_filter_schema(wt, options.key_type);
+                    mutator.mutate(wt, round == 5 ? 30 : 6);
                     session_1.nonsync_transact_notify(wt.commit());
                 }
                 session_1.wait_for_upload_complete_or_client_stopped();
-                session_2.wait_for_download_complete_or_client_stopped();
+            }
+            for (std::size_t k = 0; k < clients.size(); ++k) {
+                FlxClient& client = clients[k];
+                if (phase < client.first_phase)
+                    continue;
+                client.session->wait_for_download_complete_or_client_stopped();
                 if (!CHECK_NOT(client_error->load()))
                     return;
+                const FilterPhase& queries = client.queries(phases, phase);
+                num_matching += check_class(client, k, "class_Person", queries.person_query, phase, round);
+                num_matching += check_class(client, k, "class_Dog", queries.dog_query, phase, round);
+                num_matching += check_class(client, k, "class_Cat", queries.cat_query, phase, round);
             }
-            num_matching += check_class("class_Person", person_query, phase, round);
-            num_matching += check_class("class_Dog", dog_query, phase, round);
         }
     }
     CHECK_GREATER(num_matching, 100);
+
+    int batches = 0, num_subscription_sets = 0, reconnects = 0;
+    for (FlxClient& client : clients) {
+        batches += client.batches->load();
+        num_subscription_sets += client.num_subscription_sets;
+        reconnects += client.reconnects->load();
+        // Each bootstrap is a batch
+        CHECK_GREATER_EQUAL(client.batches->load(), client.num_subscription_sets);
+    }
     if (small_downloads) {
-        CHECK_GREATER(batches->load(), num_phases);
+        CHECK_GREATER(batches, num_subscription_sets);
         // How many depends on how changes come together in downloads
-        CHECK_GREATER(reconnects->load(), 0);
+        CHECK_GREATER(reconnects, 0);
     }
     else {
-        CHECK_EQUAL(batches->load(), num_phases);
-        CHECK_EQUAL(reconnects->load(), 0);
+        CHECK_EQUAL(batches, num_subscription_sets);
+        CHECK_EQUAL(reconnects, 0);
     }
+}
+
+FilterTestOptions small_downloads(FilterTestOptions options)
+{
+    options.max_download_size = 512;
+    return options;
+}
+
+} // unnamed namespace
+
+
+TEST_TYPES(Sync_FLX_DownloadFilter, std::false_type, std::true_type)
+{
+    FilterTestOptions options;
+    if (TEST_TYPE::value)
+        options = small_downloads(options);
+    test_download_filter(test_context, options);
+}
+
+
+// The filter finds objects by primary key, of each type, and null
+#define KEY_TYPE(tag, key_type_, nullable_, seed_offset_)                                                            \
+    struct tag {                                                                                                     \
+        static void set(FilterTestOptions& options)                                                                  \
+        {                                                                                                            \
+            options.key_type = {key_type_, nullable_};                                                               \
+            options.seed_offset = seed_offset_;                                                                      \
+        }                                                                                                            \
+    }
+namespace {
+KEY_TYPE(StringKey, type_String, false, 1);
+KEY_TYPE(ObjectIdKey, type_ObjectId, false, 2);
+KEY_TYPE(UUIDKey, type_UUID, false, 3);
+KEY_TYPE(NullableIntKey, type_Int, true, 4);
+KEY_TYPE(NullableStringKey, type_String, true, 5);
+KEY_TYPE(NullableObjectIdKey, type_ObjectId, true, 6);
+} // unnamed namespace
+#undef KEY_TYPE
+
+TEST_TYPES(Sync_FLX_DownloadFilter_KeyTypes, StringKey, ObjectIdKey, UUIDKey, NullableIntKey, NullableStringKey,
+           NullableObjectIdKey)
+{
+    FilterTestOptions options = small_downloads({});
+    TEST_TYPE::set(options);
+    test_download_filter(test_context, options);
+}
+
+
+// Clients with the same queries, which share what the server compiles of
+// them, clients with other queries, and a client that starts late, with a
+// bootstrap of a long history
+TEST_TYPES(Sync_FLX_DownloadFilter_SeveralClients, std::false_type, std::true_type)
+{
+    FilterTestOptions options;
+    if (TEST_TYPE::value)
+        options = small_downloads(options);
+    options.clients = {{0, 0}, {0, 0}, {0, 2}, {3, 1}};
+    test_download_filter(test_context, options);
+}
+
+
+// The writer adds a column for people and a class while the clients download,
+// in a transaction that changes objects too. Then the clients subscribe to
+// queries that use them, one of them from the start.
+TEST_TYPES(Sync_FLX_DownloadFilter_SchemaChanges, std::false_type, std::true_type)
+{
+    FilterTestOptions options;
+    if (TEST_TYPE::value)
+        options = small_downloads(options);
+    options.phases = {
+        {"age > 30", "age > 5"},
+        {"age < 20", ""},
+        {"nick == 'n1' OR age < 10", "", "lives > 3"},
+        {"TRUEPREDICATE", "", "TRUEPREDICATE"},
+        {"nick != 'n1'", "age < 10", "lives < 5"},
+    };
+    options.shuffle_phases = false;
+    options.schema_change = std::make_pair(1, 3);
+    options.clients = {{0, 0}, {3, 0}};
+    test_download_filter(test_context, options);
 }
