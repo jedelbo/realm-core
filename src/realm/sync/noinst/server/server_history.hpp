@@ -388,6 +388,21 @@ public:
                              std::uint_fast64_t& cumulative_byte_size_total,
                              std::size_t accum_byte_size_soft_limit = 0x20000) const;
 
+    /// Like the other overload, but reads the history in the specified read
+    /// transaction, which must be one that start_download_transaction()
+    /// started. A flexible sync download uses it, as it filters the changesets
+    /// by the state that the same transaction sees.
+    bool fetch_download_info(Transaction&, file_ident_type client_file_ident, DownloadCursor& download_progress,
+                             version_type end_version, UploadCursor& upload_progress, HistoryEntryHandler&,
+                             std::uint_fast64_t& cumulative_byte_size_current,
+                             std::uint_fast64_t& cumulative_byte_size_total,
+                             std::size_t accum_byte_size_soft_limit) const;
+
+    /// Starts a read transaction for fetch_download_info(), and sets
+    /// \a server_version to the server version that it sees. That may be later
+    /// than the one that the server has made known to clients.
+    TransactionRef start_download_transaction(SaltedVersion& server_version) const;
+
     /// Remove the history entries that no client file needs any longer, up to
     /// \a max_base_version (or the current server version, if that is lower),
     /// expiring the client files that hold the history back, but have not been

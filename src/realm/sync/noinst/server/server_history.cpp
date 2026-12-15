@@ -585,13 +585,38 @@ bool ServerHistory::fetch_download_info(file_ident_type client_file_ident, Downl
                                         std::uint_fast64_t& cumulative_byte_size_total,
                                         std::size_t accum_byte_size_soft_limit) const
 {
+    TransactionRef tr = m_db->start_read(); // Throws
+    return fetch_download_info(*tr, client_file_ident, download_progress, end_version, upload_progress, handler,
+                               cumulative_byte_size_current, cumulative_byte_size_total,
+                               accum_byte_size_soft_limit); // Throws
+}
+
+
+TransactionRef ServerHistory::start_download_transaction(SaltedVersion& server_version) const
+{
+    TransactionRef tr = m_db->start_read(); // Throws
+    const_cast<ServerHistory*>(this)->set_group(tr.get());
+    ensure_updated(tr->get_version()); // Throws
+    server_version = get_salted_server_version();
+    return tr;
+}
+
+
+bool ServerHistory::fetch_download_info(Transaction& tr, file_ident_type client_file_ident,
+                                        DownloadCursor& download_progress, version_type end_version,
+                                        UploadCursor& upload_progress, HistoryEntryHandler& handler,
+                                        std::uint_fast64_t& cumulative_byte_size_current,
+                                        std::uint_fast64_t& cumulative_byte_size_total,
+                                        std::size_t accum_byte_size_soft_limit) const
+{
     REALM_ASSERT(client_file_ident > g_root_node_file_ident);
     REALM_ASSERT(download_progress.server_version <= end_version);
 
-    TransactionRef tr = m_db->start_read(); // Throws
-    version_type realm_version = tr->get_version();
-    const_cast<ServerHistory*>(this)->set_group(tr.get());
+    // The accessors may have been updated for another transaction since
+    version_type realm_version = tr.get_version();
+    const_cast<ServerHistory*>(this)->set_group(&tr);
     ensure_updated(realm_version); // Throws
+    REALM_ASSERT(end_version <= get_server_version());
 
     std::size_t client_file_index = std::size_t(client_file_ident);
     REALM_ASSERT_RELEASE(client_file_index < m_num_client_files);

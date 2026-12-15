@@ -5,6 +5,8 @@
 #include <realm/object_id.hpp>
 #include <realm/string_data.hpp>
 #include <realm/sync/changeset.hpp>
+#include <realm/sync/changeset_encoder.hpp>
+#include <realm/sync/changeset_parser.hpp>
 #include <realm/sync/trigger.hpp>
 #include <realm/sync/impl/clamped_hex_dump.hpp>
 #include <realm/sync/impl/clock.hpp>
@@ -14,6 +16,7 @@
 #include <realm/sync/noinst/client_history_impl.hpp>
 #include <realm/sync/noinst/protocol_codec.hpp>
 #include <realm/sync/noinst/server/access_control.hpp>
+#include <realm/sync/noinst/server/flx_download.hpp>
 #include <realm/sync/noinst/server/flx_query.hpp>
 #include <realm/sync/noinst/server/server_dir.hpp>
 #include <realm/util/ascii_case.hpp>
@@ -2491,6 +2494,135 @@ private:
 };
 
 
+// The file identifier of the server itself, which the changesets that the
+// server makes carry as their origin, as in the server history
+constexpr file_ident_type g_server_file_ident = 1;
+
+
+// Flexible sync only. A changeset of a download, parsed, with what goes in its
+// header in the DOWNLOAD message.
+struct FlxChangeset {
+    version_type server_version;
+    HistoryEntry entry; // Without the changeset
+    std::size_t original_size;
+    sync::Changeset changeset;
+
+    FlxChangeset(version_type server_version, const HistoryEntry& history_entry, std::size_t original_size)
+        : server_version{server_version}
+        , entry{history_entry}
+        , original_size{original_size}
+    {
+        ChunkedBinaryInputStream stream{history_entry.changeset};
+        sync::parse_changeset(stream, changeset); // Throws
+        entry.changeset = {};
+    }
+};
+
+
+// Flexible sync only. The first pass over the changesets of a download, which
+// tells the filter which objects they touch. It keeps the changesets of the
+// first DOWNLOAD message, those that the second pass would fetch first, so
+// that a download of a single message needs one pass.
+class FlxScanHandler : public ServerHistory::HistoryEntryHandler {
+public:
+    std::vector<FlxChangeset> first_changesets;
+    std::size_t num_changesets = 0;
+    std::uint_fast64_t accum_size = 0;
+
+    FlxScanHandler(_impl::FlxDownloadFilter& filter, std::size_t max_download_size) noexcept
+        : m_filter{filter}
+        , m_max_download_size{max_download_size}
+    {
+    }
+
+    void handle(version_type server_version, const HistoryEntry& entry, std::size_t original_size) override
+    {
+        FlxChangeset changeset{server_version, entry, original_size}; // Throws
+        m_filter.scan(changeset.changeset);                           // Throws
+        ++num_changesets;
+        accum_size += entry.changeset.size();
+        // As fetch_download_info() goes on until the soft limit is exceeded
+        if (m_first_size <= m_max_download_size) {
+            first_changesets.push_back(std::move(changeset)); // Throws
+            m_first_size += entry.changeset.size();
+        }
+    }
+
+private:
+    _impl::FlxDownloadFilter& m_filter;
+    const std::size_t m_max_download_size;
+    std::size_t m_first_size = 0;
+};
+
+
+// Flexible sync only. Puts a changeset into a DOWNLOAD message, without the
+// instructions that do not go to the client, or not at all if none are left.
+class FlxDownloadWriter {
+public:
+    std::size_t num_changesets = 0;
+    std::size_t accum_original_size = 0;
+    std::size_t accum_filtered_size = 0;
+
+    FlxDownloadWriter(const _impl::FlxDownloadFilter& filter, ServerProtocol& protocol, OutputBuffer& buffer,
+                      util::Logger& logger) noexcept
+        : m_filter{filter}
+        , m_protocol{protocol}
+        , m_buffer{buffer}
+        , m_logger{logger}
+    {
+    }
+
+    void write(FlxChangeset& changeset)
+    {
+        accum_original_size += changeset.original_size;
+        if (!m_filter.filter(changeset.changeset)) // Throws
+            return;
+        sync::ChangesetEncoder::Buffer encoded;
+        sync::encode_changeset(changeset.changeset, encoded); // Throws
+        write(changeset.server_version, changeset.entry, BinaryData{encoded.data(), encoded.size()},
+              changeset.original_size); // Throws
+    }
+
+    // A changeset that the server made, such as the state of objects
+    void write(version_type server_version, const HistoryEntry& header, BinaryData changeset,
+               std::size_t original_size)
+    {
+        HistoryEntry entry = header;
+        entry.changeset = changeset;
+        version_type client_version = entry.remote_version;
+        ServerProtocol::ChangesetInfo info{server_version, client_version, entry, original_size};
+        m_protocol.insert_single_changeset_download_message(m_buffer, info, m_logger); // Throws
+        ++num_changesets;
+        accum_filtered_size += changeset.size();
+    }
+
+private:
+    const _impl::FlxDownloadFilter& m_filter;
+    ServerProtocol& m_protocol;
+    OutputBuffer& m_buffer;
+    util::Logger& m_logger;
+};
+
+
+// Flexible sync only. The second pass over the changesets of a download.
+class FlxFilterHandler : public ServerHistory::HistoryEntryHandler {
+public:
+    explicit FlxFilterHandler(FlxDownloadWriter& writer) noexcept
+        : m_writer{writer}
+    {
+    }
+
+    void handle(version_type server_version, const HistoryEntry& entry, std::size_t original_size) override
+    {
+        FlxChangeset changeset{server_version, entry, original_size}; // Throws
+        m_writer.write(changeset);                                    // Throws
+    }
+
+private:
+    FlxDownloadWriter& m_writer;
+};
+
+
 // ============================ Session ============================
 
 //                        Need cli-   Send     IDENT     UNBIND              ERROR
@@ -3508,6 +3640,7 @@ private:
     };
     std::deque<QueryError> m_query_errors_to_send;
 
+
     static std::string make_logger_prefix(session_ident_type session_ident)
     {
         std::ostringstream out;
@@ -3581,15 +3714,13 @@ private:
         if (REALM_UNLIKELY(m_disable_download))
             return;
 
-        // In flexible sync, the DOWNLOAD messages after a QUERY message are a
-        // bootstrap for its subscription set, even if there is nothing new
-        // to download, and the client must get them before a MARK message.
-        bool is_flx = m_connection.is_flx_sync_connection();
-        if (is_flx && !prepare_pending_queries()) // Throws
+        if (m_connection.is_flx_sync_connection()) {
+            continue_flx_download(last_server_version); // Throws
             return;
-        bool is_bootstrap = (is_flx && !m_pending_queries.empty() && m_pending_queries.front().query_set);
-        bool have_more_to_scan = (last_server_version.version > m_download_progress.server_version ||
-                                  !m_one_download_message_sent || is_bootstrap);
+        }
+
+        bool have_more_to_scan =
+            (last_server_version.version > m_download_progress.server_version || !m_one_download_message_sent);
         if (have_more_to_scan) {
             m_server_file->register_client_access(m_client_file_ident);     // Throws
             const ServerHistory& history = m_server_file->access().history; // Throws
@@ -3609,9 +3740,8 @@ private:
             std::size_t accum_original_size;
             std::size_t accum_compacted_size;
             ServerProtocol& protocol = get_server_protocol();
-            bool enable_cache =
-                (config.enable_download_bootstrap_cache && !is_flx && m_download_progress.server_version == 0 &&
-                 m_upload_progress.client_version == 0 && m_upload_threshold.client_version == 0);
+            bool enable_cache = (config.enable_download_bootstrap_cache && m_download_progress.server_version == 0 &&
+                                 m_upload_progress.client_version == 0 && m_upload_threshold.client_version == 0);
             DownloadCache& cache = m_server_file->get_download_cache();
             bool fetch_from_cache = (enable_cache && cache.body && end_version == cache.end_version);
             if (fetch_from_cache) {
@@ -3707,27 +3837,7 @@ private:
                 }
             }
 
-            // In flexible sync, the DOWNLOAD messages of a bootstrap are for
-            // the new query version, and the client integrates them all at
-            // once, when it gets the last one, which is the one that reaches
-            // the end of the history.
             std::optional<ServerProtocol::FlxDownloadFields> flx;
-            if (is_flx) {
-                flx.emplace();
-                if (is_bootstrap) {
-                    flx->query_version = m_pending_queries.front().version;
-                    bool is_last = (download_progress.server_version == end_version);
-                    flx->batch_state = is_last ? DownloadBatchState::LastInBatch : DownloadBatchState::MoreToCome;
-                }
-                else {
-                    flx->query_version = m_query_version;
-                    flx->batch_state = DownloadBatchState::SteadyState;
-                }
-                flx->progress_estimate = 1;
-                if (downloadable_bytes > 0 && cumulative_byte_size_total > 0)
-                    flx->progress_estimate = double(cumulative_byte_size_current) / cumulative_byte_size_total;
-            }
-
             OutputBuffer& out = m_connection.get_output_buffer();
             protocol.make_download_message(
                 m_connection.get_client_protocol_version(), out, m_session_ident, download_progress.server_version,
@@ -3742,25 +3852,338 @@ private:
             send_download_message();
             m_one_download_message_sent = true;
 
-            if (flx && flx->batch_state == DownloadBatchState::LastInBatch) {
-                PendingQuery& query = m_pending_queries.front();
-                logger.debug("Bootstrap for query version %1 sent", query.version); // Throws
-                m_query_version = query.version;
-                m_query_set = std::move(query.query_set);
-                m_pending_queries.pop_front();
-            }
-
             enlist_to_send();
         }
-        else if (m_download_completion_request && m_pending_queries.empty()) {
-            // Send a MARK message. In flexible sync, not before the
-            // bootstraps of the subscription sets that the client sent
-            // before it.
+        else if (m_download_completion_request) {
+            // Send a MARK message
             request_ident_type request_ident = m_download_completion_request;
             send_mark_message(request_ident);  // Throws
             m_download_completion_request = 0; // Request handled
             enlist_to_send();
         }
+    }
+
+    // Flexible sync only. A download that is being sent (see
+    // continue_flx_download()).
+    struct FlxDownload {
+        // Kept until the last DOWNLOAD message has been made
+        TransactionRef transaction;
+        // The server version that the transaction sees
+        version_type end_version;
+        std::shared_ptr<_impl::FlxQuerySet> old_set, new_set;
+        // If the download is a bootstrap
+        std::optional<std::int_fast64_t> bootstrap_query_version;
+        std::optional<_impl::FlxDownloadFilter> filter;
+
+        // The changesets of the first DOWNLOAD message, from the first pass,
+        // and how far they take the client
+        std::vector<FlxChangeset> first_changesets;
+        DownloadCursor first_progress;
+
+        // How far the history has been sent
+        DownloadCursor progress;
+        bool history_sent = false;
+        bool objects_written = false;
+        std::size_t num_messages_sent = 0;
+
+        UploadCursor upload_progress = {0, 0};
+        std::uint_fast64_t cumulative_byte_size_current = 0;
+        std::uint_fast64_t cumulative_byte_size_total = 0;
+        // For the progress estimate: the size of the changesets of the
+        // download, and of those sent
+        std::uint_fast64_t history_size = 0;
+        std::uint_fast64_t history_sent_size = 0;
+    };
+    std::unique_ptr<FlxDownload> m_flx_download;
+
+    // Flexible sync only. The part of continue_history_scan() that sends
+    // DOWNLOAD messages, filtered by the queries of the client (see
+    // FlxDownloadFilter).
+    //
+    // A download takes the client from its download progress to the server
+    // version that a read transaction sees, and from its old queries to its
+    // new ones, which are the same except in the bootstrap of a new
+    // subscription set. The DOWNLOAD messages after a QUERY message are such a
+    // bootstrap, even if there is nothing new to download, and the client must
+    // get them before a MARK message.
+    //
+    // A download that needs more than one DOWNLOAD message is sent as a batch:
+    // the client stores the messages, and integrates them all at once when it
+    // gets the last one. That is needed because the state of the objects that
+    // the filter cannot forward instructions for is that of the end of the
+    // download, which comes last. All the messages of a download are made in
+    // the same read transaction, which is kept until the last one is sent. If
+    // the session ends before that, the client discards the messages it got,
+    // and starts the download again in the next session.
+    //
+    // This function may lead to the destruction of the session object
+    // (suicide).
+    void continue_flx_download(SaltedVersion last_server_version)
+    {
+        if (!m_flx_download) {
+            if (!prepare_pending_queries()) // Throws
+                return;
+            bool is_bootstrap = (!m_pending_queries.empty() && m_pending_queries.front().query_set);
+            bool have_more_to_scan = (last_server_version.version > m_download_progress.server_version ||
+                                      !m_one_download_message_sent || is_bootstrap);
+            if (!have_more_to_scan) {
+                // Send a MARK message, but not before the bootstraps of the
+                // subscription sets that the client sent before it
+                if (m_download_completion_request && m_pending_queries.empty()) {
+                    request_ident_type request_ident = m_download_completion_request;
+                    send_mark_message(request_ident);  // Throws
+                    m_download_completion_request = 0; // Request handled
+                    enlist_to_send();
+                }
+                return;
+            }
+            if (!start_flx_download(last_server_version, is_bootstrap)) // Throws
+                return; // Waiting, or the session may have been destroyed
+        }
+        send_flx_download_message(last_server_version); // Throws
+    }
+
+    // Starts a download, and makes the first pass over its changesets. Returns
+    // false if it cannot start yet, or if an error occurred, in which case the
+    // session may have been destroyed.
+    bool start_flx_download(SaltedVersion last_server_version, bool is_bootstrap)
+    {
+        const ServerHistory& history = m_server_file->access().history; // Throws
+        SaltedVersion server_version;
+        TransactionRef tr = history.start_download_transaction(server_version); // Throws
+        if (server_version.version != last_server_version.version) {
+            // The worker thread has produced a server version that the server
+            // file has not yet made known to the sessions. It soon does, and
+            // then resumes them.
+            REALM_ASSERT(server_version.version > last_server_version.version);
+            logger.debug("Download waits for server version %1 to be made known (now %2)", server_version.version,
+                         last_server_version.version); // Throws
+            return false;
+        }
+
+        auto download = std::make_unique<FlxDownload>(); // Throws
+        download->transaction = std::move(tr);
+        download->end_version = server_version.version;
+        download->old_set = m_query_set;
+        if (is_bootstrap) {
+            PendingQuery& query = m_pending_queries.front();
+            download->new_set = query.query_set;
+            download->bootstrap_query_version = query.version;
+        }
+        else {
+            download->new_set = m_query_set;
+        }
+        if (!bind_flx_query_sets(*download)) // Throws
+            return false;
+        download->filter.emplace(*download->transaction, download->old_set.get(), *download->new_set); // Throws
+
+        const Server::Config& config = m_connection.get_server().get_config();
+        FlxScanHandler handler{*download->filter, config.max_download_size};
+        DownloadCursor end_progress = m_download_progress;
+        std::size_t no_limit = std::numeric_limits<std::size_t>::max();
+        if (!fetch_flx_download_info(*download, end_progress, handler, no_limit)) // Throws
+            return false;
+        download->filter->decide(); // Throws
+        REALM_ASSERT(end_progress.server_version == download->end_version);
+
+        download->first_changesets = std::move(handler.first_changesets);
+        if (download->first_changesets.size() == handler.num_changesets) {
+            download->first_progress = end_progress;
+        }
+        else {
+            const FlxChangeset& last = download->first_changesets.back();
+            download->first_progress = {last.server_version, last.entry.remote_version};
+        }
+        download->history_size = handler.accum_size;
+        m_server_file->register_client_access(m_client_file_ident); // Throws
+        logger.debug("Download to server version %1%2: %3 changesets (%4 bytes), %5 objects to write or erase",
+                     download->end_version,
+                     (is_bootstrap ? util::format(" for query version %1", *download->bootstrap_query_version)
+                                   : std::string()),
+                     handler.num_changesets, handler.accum_size,
+                     download->filter->num_objects_to_write()); // Throws
+        m_flx_download = std::move(download);
+        return true;
+    }
+
+    // Binds the query sets of the download to its transaction, which is done
+    // before each DOWNLOAD message, as the sets are shared with other
+    // sessions. Returns false if one is refused, in which case the session
+    // may have been destroyed.
+    bool bind_flx_query_sets(FlxDownload& download)
+    {
+        try {
+            download.new_set->bind(*download.transaction); // Throws
+        }
+        catch (const _impl::FlxQueryError& e) {
+            if (download.bootstrap_query_version) {
+                std::int_fast64_t version = *download.bootstrap_query_version;
+                logger.error("Refusing query version %1: %2", version, e.what()); // Throws
+                m_query_errors_to_send.push_back({version, e.what()});            // Throws
+                m_pending_queries.pop_front();
+                m_flx_download.reset();
+                enlist_to_send();
+                return false;
+            }
+            logger.error("Queries of query version %1 refused: %2", m_query_version, e.what()); // Throws
+            m_connection.protocol_error(ProtocolError::bad_query, this);                        // Throws
+            return false;
+        }
+        if (download.old_set != download.new_set) {
+            try {
+                download.old_set->bind(*download.transaction); // Throws
+            }
+            catch (const _impl::FlxQueryError& e) {
+                logger.error("Queries of query version %1 refused: %2", m_query_version, e.what()); // Throws
+                m_connection.protocol_error(ProtocolError::bad_query, this);                        // Throws
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Returns false if the client file has expired, in which case the
+    // session may have been destroyed.
+    bool fetch_flx_download_info(FlxDownload& download, DownloadCursor& progress,
+                                 ServerHistory::HistoryEntryHandler& handler, std::size_t max_download_size)
+    {
+        const ServerHistory& history = m_server_file->access().history; // Throws
+        bool not_expired = history.fetch_download_info(
+            *download.transaction, m_client_file_ident, progress, download.end_version, download.upload_progress,
+            handler, download.cumulative_byte_size_current, download.cumulative_byte_size_total,
+            max_download_size); // Throws
+        if (REALM_UNLIKELY(!not_expired)) {
+            logger.debug("History scanning failed: Client file entry "
+                         "expired during session"); // Throws
+            m_connection.protocol_error(ProtocolError::client_file_expired, this,
+                                        ProtocolErrorInfo::Action::ClientReset); // Throws
+            // Session object may have been destroyed at this point (suicide).
+            return false;
+        }
+        REALM_ASSERT(download.upload_progress.client_version >= progress.last_integrated_client_version);
+        return true;
+    }
+
+    // Sends the next DOWNLOAD message of the download: the changesets of the
+    // history, filtered, and then the state of the objects to write.
+    void send_flx_download_message(SaltedVersion last_server_version)
+    {
+        FlxDownload& download = *m_flx_download;
+        if (!bind_flx_query_sets(download)) // Throws
+            return;
+        ServerImpl& server = m_connection.get_server();
+        const Server::Config& config = server.get_config();
+        std::size_t max_download_size = config.max_download_size;
+        ServerProtocol& protocol = get_server_protocol();
+        OutputBuffer& body = server.get_misc_buffers().download_message;
+        body.reset();
+        FlxDownloadWriter writer{*download.filter, protocol, body, logger};
+
+        if (!download.history_sent) {
+            if (download.num_messages_sent == 0) {
+                for (FlxChangeset& changeset : download.first_changesets)
+                    writer.write(changeset); // Throws
+                download.first_changesets.clear();
+                download.progress = download.first_progress;
+            }
+            else {
+                FlxFilterHandler handler{writer};
+                if (!fetch_flx_download_info(download, download.progress, handler, max_download_size)) // Throws
+                    return;
+            }
+            download.history_sent_size += writer.accum_original_size;
+            download.history_sent = (download.progress.server_version == download.end_version);
+        }
+        if (download.history_sent && body.size() < max_download_size) {
+            // The state of the objects is that of the end of the download, as
+            // a changeset of the server, after all the others
+            sync::ChangesetEncoder encoder;
+            download.objects_written =
+                download.filter->write_objects(encoder, max_download_size - body.size()); // Throws
+            const sync::ChangesetEncoder::Buffer& buffer = encoder.buffer();
+            if (buffer.size() > 0) {
+                HistoryEntry header;
+                header.origin_timestamp = sync::generate_changeset_timestamp();
+                header.origin_file_ident = g_server_file_ident;
+                header.remote_version = download.progress.last_integrated_client_version;
+                writer.write(download.end_version, header, BinaryData{buffer.data(), buffer.size()},
+                             buffer.size()); // Throws
+            }
+        }
+        bool is_last = (download.history_sent && download.objects_written);
+
+        ServerProtocol::FlxDownloadFields flx;
+        if (download.bootstrap_query_version) {
+            flx.query_version = *download.bootstrap_query_version;
+            flx.batch_state = (is_last ? DownloadBatchState::LastInBatch : DownloadBatchState::MoreToCome);
+        }
+        else {
+            flx.query_version = m_query_version;
+            if (!is_last) {
+                flx.batch_state = DownloadBatchState::MoreToCome;
+            }
+            else if (download.num_messages_sent > 0) {
+                flx.batch_state = DownloadBatchState::LastInBatch;
+            }
+            else {
+                flx.batch_state = DownloadBatchState::SteadyState;
+            }
+        }
+        // Half for the history, and half for the objects
+        double history_part = 1;
+        if (download.history_size > 0)
+            history_part = double(download.history_sent_size) / double(download.history_size);
+        double objects_part = 1;
+        if (std::size_t n = download.filter->num_objects_to_write())
+            objects_part = double(download.filter->num_objects_written()) / double(n);
+        flx.progress_estimate = (is_last ? 1 : std::min(0.5 * history_part + 0.5 * objects_part, 1.0));
+
+        std::size_t uncompressed_body_size = body.size();
+        const char* body_data = body.data();
+        std::size_t compressed_body_size = 0;
+        bool body_is_compressed = false;
+        std::size_t max_uncompressed = 1024;
+        if (uncompressed_body_size > max_uncompressed) {
+            compression::CompressMemoryArena& arena = server.get_compress_memory_arena();
+            std::vector<char>& buffer = server.get_misc_buffers().compress;
+            compression::allocate_and_compress(arena, {body_data, uncompressed_body_size}, buffer); // Throws
+            if (buffer.size() < uncompressed_body_size) {
+                body_data = buffer.data();
+                compressed_body_size = buffer.size();
+                body_is_compressed = true;
+            }
+        }
+
+        const DownloadCursor& progress = download.progress;
+        const UploadCursor& upload_progress = download.upload_progress;
+        std::uint_fast64_t downloadable_bytes = 0; // Not used in flexible sync
+        OutputBuffer& out = m_connection.get_output_buffer();
+        protocol.make_download_message(
+            m_connection.get_client_protocol_version(), out, m_session_ident, progress.server_version,
+            progress.last_integrated_client_version, last_server_version.version, last_server_version.salt,
+            upload_progress.client_version, upload_progress.last_integrated_server_version, downloadable_bytes, flx,
+            writer.num_changesets, body_data, uncompressed_body_size, compressed_body_size, body_is_compressed,
+            logger); // Throws
+        m_download_progress = progress;
+        logger.debug("Setting of m_download_progress.server_version = %1",
+                     m_download_progress.server_version); // Throws
+        send_download_message();
+        m_one_download_message_sent = true;
+        ++download.num_messages_sent;
+
+        if (is_last) {
+            if (download.bootstrap_query_version) {
+                PendingQuery& query = m_pending_queries.front();
+                REALM_ASSERT(query.version == *download.bootstrap_query_version);
+                logger.debug("Bootstrap for query version %1 sent", query.version); // Throws
+                m_query_version = query.version;
+                m_query_set = std::move(query.query_set);
+                m_pending_queries.pop_front();
+            }
+            m_flx_download.reset();
+        }
+
+        enlist_to_send();
     }
 
     // Choose what to send in response to the STATE_REQUEST message, if it can

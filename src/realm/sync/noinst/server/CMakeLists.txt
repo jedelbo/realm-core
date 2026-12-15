@@ -1,6 +1,7 @@
 set(SERVER_SOURCES
     access_control.cpp
     access_token.cpp
+    flx_download.cpp
     flx_query.cpp
     server.cpp
     server_dir.cpp
@@ -14,6 +15,7 @@ set(SERVER_HEADERS
     access_token.hpp
     clock.hpp
     crypto_server.hpp
+    flx_download.hpp
     flx_query.hpp
     permissions.hpp
     server.hpp

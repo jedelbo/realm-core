@@ -45,7 +45,8 @@ public:
 //  - objects as constants (`O12`, `L1:12`, `obj("Person", 5)`), as an object
 //    key of the client means nothing on the server, and that of the server
 //    changes as objects come and go;
-//  - queries of embedded and asymmetric classes.
+//  - queries of embedded and asymmetric classes, and of classes without a
+//    primary key.
 //
 // A Mixed property that holds a link is the exception that is not refused:
 // it becomes null when the object that it links to is erased.
@@ -59,6 +60,8 @@ class FlxQuerySet {
 public:
     struct ClassQuery {
         std::string class_name;
+        // As the client sent it
+        std::string query_string;
         TableKey table;
         // The columns of the table that the query reads, sorted: the first
         // column of every path in it. An embedded object, or a collection,

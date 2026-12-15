@@ -1104,11 +1104,39 @@ matching. A query may read the properties of the object and of its embedded
 objects, but not a link to another object (not even to compare it with null,
 or to count the links in a list), nor backlinks. SUBQUERY, SORT, DISTINCT,
 LIMIT, arguments, objects as constants, and queries of embedded or asymmetric
-classes are not supported either. The server refuses a subscription set with
-any of these.
+classes, or of classes without a primary key, are not supported either. The
+server refuses a subscription set with any of these.
 
-Note: The server does not filter by the queries yet. A flexible sync client
-gets all of the Realm.
+The server filters the downloads by the queries. It keeps nothing about the
+objects that a client has: the client has the objects that match its active
+subscription set, as they were at its download progress, and the server can
+tell which they are. For each object that the changesets of a download touch,
+the server does one of these:
+
+ - It forwards the object's instructions, if the client has the object, and
+   is to keep it.
+ - It drops them, if the client neither has the object, nor is to have it.
+ - It sends the object's state at the end of the download: a CreateObject
+   instruction followed by one for each property, with each list, set and
+   dictionary cleared and filled. That replaces what the client has. The
+   server does this when the client is to have the object, but it cannot
+   tell whether the client has it, as it was created, erased, or changed in
+   a property that the query reads.
+ - It sends an EraseObject instruction, if the client is not to have the
+   object, but may have it.
+
+Schema instructions are always forwarded. The states and EraseObject
+instructions come last in the download, in a changeset of the server (origin
+file identifier 1) at the server version where the download ends. When the
+subscription set changes, its bootstrap also sends the state of the objects
+that start matching, and erases those that stop matching. A link to an object
+that the client does not have points to a tombstone on the client.
+
+The queries choose what a client gets. They do not limit what it may get:
+anyone who may access a Realm may subscribe to all of it.
+
+Note: The server does not yet take the changes of a flexible sync client
+itself into account when it filters, so the client should only read.
 
 The messages differ from those of partition-based sync as follows.
 
@@ -1133,9 +1161,15 @@ DOWNLOAD: `<downloadable bytes>` is replaced by three parameters:
              <is body compressed>  ...
 
 `<query version>` is that of the subscription set that the message is for.
-`<progress estimate>` is how much of the download is done, from 0 to 1. Unless
-a bootstrap is in progress (see QUERY), `<batch state>` is 2 (steady state),
-and `<query version>` is that of the active subscription set.
+`<progress estimate>` is how much of the download is done, from 0 to 1.
+
+A download that fits in one DOWNLOAD message has `<batch state>` 2 (steady
+state), and `<query version>` is that of the active subscription set. One that
+does not is sent as a batch, as a bootstrap is (see QUERY), for the active
+subscription set: each DOWNLOAD message has `<batch state>` 0 (more to come),
+but the last, which has 1 (last in batch). The client integrates the batch
+when it gets the last one, as the state of objects comes last. The server
+makes all the messages of a download from the same snapshot of the Realm.
 
 ### QUERY
 
@@ -1156,9 +1190,10 @@ set once it has integrated the changesets that the client had uploaded when
 it sent the QUERY message, as they may create the classes that the queries
 are for.
 
-If the session ends before the last DOWNLOAD message of a bootstrap, the
-client discards those it got. In the next session, the server sends the
-bootstrap again, from the download progress in the IDENT message.
+If the session ends before the last DOWNLOAD message of a bootstrap, or of
+another batch, the client discards those it got. In the next session, the
+server sends the download again, from the download progress in the IDENT
+message.
 
 ### QUERY_ERROR
 

@@ -7,6 +7,7 @@
 ### Fixed
 * <How do the end-user experience this issue? what was the impact?> ([#????](https://github.com/realm/realm-core/issues/????), since v?.?.?)
 * Fix compilation with Xcode 27 ([PR #8096](https://github.com/realm/realm-core/pull/8096))
+* Creating or erasing an object after one whose Mixed property held a list or a dictionary, in the same cluster, or adding objects until the cluster was split, could crash with an assertion, or without assertions write past the end of an array. (since v14.0.0)
 * A query for equality on a string, integer or fixed-size column (such as ObjectId or UUID) that had been run while the column had a search index went on using the index after it was removed, if the query was run again, so it missed objects added or changed after the removal.
 * A WebSocket handshake HTTP message using chunked transfer encoding could write past the end of an 8 KiB read buffer, because the chunk size sent by the peer was not checked. Chunk sizes are now validated and the total chunked body is limited to 128 KiB. This affected sync clients receiving a handshake response from a malicious server (or a man in the middle on an unencrypted connection), and the test sync server. (since v13.26.0)
 
@@ -19,6 +20,8 @@
 -----------
 
 ### Internals
+* The sync server supports flexible sync clients (`com.mongodb.realm-query-sync`). It filters their downloads by the queries of their subscriptions without keeping anything about each client: it forwards the instructions of the objects that the client has and is to keep, and sends the whole state of the objects that may have started matching, or an EraseObject for those that may have stopped, last in the download. A subscription set is bootstrapped from the history, plus the objects that start or stop matching. A download that does not fit in one DOWNLOAD message is sent as a batch, from one snapshot. The server refuses queries that do not depend on the object alone (links to other objects, backlinks, SUBQUERY), SORT, DISTINCT and LIMIT, and classes that are embedded, asymmetric, or have no primary key. See doc/protocol.md. Flexible sync clients should only read for now.
+* `Obj::get_unfiltered_link()` is public.
 * The test sync server (`sync::Server`) verifies access tokens again. The token is checked during the WebSocket handshake (`baas_at` query parameter or `Authorization: Bearer` header), and per-path download/upload permissions are enforced on BIND and UPLOAD. Connections are closed when their token expires. Without a public key the server now rejects all connections unless `Server::Config::allow_unauthenticated` is set. New option `Server::Config::require_token_expiry`.
 * Fixed a crash in the sync server when a client sent an access token with an empty signature (`base64_decode()` asserted on empty input).
 * The sync server no longer writes access tokens to its log.

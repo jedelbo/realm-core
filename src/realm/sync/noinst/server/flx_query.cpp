@@ -164,6 +164,9 @@ FlxQuerySet::ClassQuery compile(Transaction& tr, std::string_view class_name, co
         throw FlxQueryError("the class is embedded");
     if (table->is_asymmetric())
         throw FlxQueryError("the class is asymmetric");
+    // A download identifies objects by primary key
+    if (!table->get_primary_key_column())
+        throw FlxQueryError("the class has no primary key");
 
     NoArguments args;
     KeyPathMapping mapping;
@@ -174,7 +177,7 @@ FlxQuerySet::ClassQuery compile(Transaction& tr, std::string_view class_name, co
     driver.result->canonicalize();
     Query query = driver.result->visit(&driver);
 
-    FlxQuerySet::ClassQuery result{std::string(class_name), table->get_key(), {}, std::move(query)};
+    FlxQuerySet::ClassQuery result{std::string(class_name), query_string, table->get_key(), {}, std::move(query)};
     Checker(driver, result.columns).check(driver.result);
     std::sort(result.columns.begin(), result.columns.end());
     result.columns.erase(std::unique(result.columns.begin(), result.columns.end()), result.columns.end());

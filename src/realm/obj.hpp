@@ -130,6 +130,9 @@ public:
         return get<U>(get_column_key(col_name));
     }
     bool is_unresolved(ColKey col_key) const;
+    // The link, also if it is to an object that has been erased, which get()
+    // gives as null (see is_unresolved())
+    ObjKey get_unfiltered_link(ColKey col_key) const;
 
     size_t get_link_count(ColKey col_key) const;
     TableRef get_target_table(ColKey col_key) const;
@@ -358,7 +361,6 @@ private:
     std::vector<ObjKey> get_all_backlinks(ColKey backlink_col) const;
     // Return number of backlinks from a specific backlink column
     size_t get_backlink_cnt(ColKey backlink_col) const;
-    ObjKey get_unfiltered_link(ColKey col_key) const;
     Mixed get_unfiltered_mixed(ColKey::Idx col_ndx) const;
 
     template <class Val>
