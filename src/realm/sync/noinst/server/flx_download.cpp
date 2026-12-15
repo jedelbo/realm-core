@@ -605,3 +605,21 @@ bool FlxDownloadFilter::write_objects(sync::ChangesetEncoder& encoder, std::size
     }
     return true;
 }
+
+
+std::optional<std::string> _impl::find_object_change(const sync::Changeset& changeset)
+{
+    for (const sync::Instruction* instr : changeset) {
+        if (!instr)
+            continue;
+        std::optional<std::string> class_name;
+        instr->visit([&](const auto& i) {
+            using T = std::decay_t<decltype(i)>;
+            if constexpr (std::is_base_of_v<sync::Instruction::ObjectInstruction, T>)
+                class_name = std::string{changeset.get_string(i.table)}; // Throws
+        });
+        if (class_name)
+            return class_name;
+    }
+    return std::nullopt;
+}

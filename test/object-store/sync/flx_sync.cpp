@@ -19,16 +19,17 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
+#include <optional>
 
 // Flexible sync sessions against the sync server: the protocol, and the
 // subscription sets going from Pending to Complete. A flexible sync Realm
 // syncs with the same server-side Realm as a partition-based Realm of the
 // same partition, so a partition-based Realm writes the data here.
 //
-// The server does not filter by the queries yet, so these tests check only
-// that the objects that the queries select are there. See also
-// test/test_sync_flx.cpp, and test/test_sync_flx_query.cpp for what queries
-// the server accepts.
+// These tests check that the objects that the queries select are there. See
+// test/test_sync_flx.cpp for the tests that the client gets nothing else, and
+// test/test_sync_flx_query.cpp for what queries the server accepts.
 
 using namespace realm;
 using namespace std::chrono_literals;
@@ -281,9 +282,88 @@ TEST_CASE("flx: a subscription to a class that the client has just created", "[s
     auto subs = subscribe(*realm, "Cat", "lives > 3");
     CHECK(wait_until_complete(subs) == sync::SubscriptionSet::State::Complete);
     CHECK(realm->get_active_subscription_set().version() == subs.version());
+}
+
+
+// The server refuses the changes of a flexible sync client to objects, and
+// does not let it recover them. The client resets, unless the application
+// handles the error, and the reset discards the changes.
+TEST_CASE("flx: the server refuses changes to objects", "[sync][flx][client reset]") {
+    TestSyncManager tsm;
+    SyncTestFile writer_config(tsm, make_schema());
+    auto writer = Realm::get_shared_realm(writer_config);
+    add_person_0(*writer);
+    add_people(*writer, 1, 10);
+    REQUIRE_FALSE(wait_for_upload(*writer));
+
+    auto mode = GENERATE(ClientResyncMode::Manual, ClientResyncMode::DiscardLocal, ClientResyncMode::RecoverOrDiscard,
+                         ClientResyncMode::Recover);
+    struct State {
+        std::mutex mutex;
+        std::optional<SyncError> error;
+        bool did_reset = false;
+    };
+    auto state = std::make_shared<State>();
+    SyncTestFile config(tsm.fake_user("flx"), make_schema(), SyncConfig::FLXSyncEnabled{});
+    config.sync_config->client_resync_mode = mode;
+    config.sync_config->error_handler = [state](std::shared_ptr<SyncSession>, SyncError error) {
+        std::lock_guard lock{state->mutex};
+        state->error = std::move(error);
+    };
+    config.sync_config->notify_after_client_reset = [state](SharedRealm, ThreadSafeReference, bool) {
+        std::lock_guard lock{state->mutex};
+        state->did_reset = true;
+    };
+    auto realm = Realm::get_shared_realm(config);
+    auto subs = subscribe(*realm, 5);
+    REQUIRE(wait_until_complete(subs) == sync::SubscriptionSet::State::Complete);
+    REQUIRE(has_people(*realm, 5, 10));
 
     realm->begin_transaction();
-    ObjectStore::table_for_object_type(realm->read_group(), "Cat")->create_object_with_primary_key(1).set("lives", 9);
+    people(*realm)->create_object_with_primary_key(100);
+    people(*realm)->get_object_with_primary_key(5).set("name", "changed");
     realm->commit_transaction();
-    REQUIRE_FALSE(wait_for_upload(*realm));
+
+    bool manual = (mode == ClientResyncMode::Manual);
+    bool fails = (manual || mode == ClientResyncMode::Recover);
+    timed_wait_for(
+        [&] {
+            std::lock_guard lock{state->mutex};
+            return fails ? state->error.has_value() : state->did_reset;
+        },
+        30s);
+    {
+        std::lock_guard lock{state->mutex};
+        if (fails) {
+            REQUIRE(state->error);
+            CHECK(state->error->status ==
+                  (manual ? ErrorCodes::SyncWriteNotAllowed : ErrorCodes::AutoClientResetFailed));
+            CHECK(state->error->status.reason().find("class 'Person'") != std::string::npos);
+            if (manual)
+                CHECK(state->error->server_requests_action == sync::ProtocolErrorInfo::Action::ClientResetNoRecovery);
+        }
+        else {
+            REQUIRE(state->did_reset);
+            CHECK_FALSE(state->error);
+        }
+    }
+
+    // The server has none of the changes
+    REQUIRE_FALSE(wait_for_download(*writer));
+    writer->refresh();
+    CHECK_FALSE(people(*writer)->find_primary_key(100));
+    CHECK(people(*writer)->get_object_with_primary_key(5).get<String>("name") != "changed");
+    if (fails)
+        return;
+
+    // The client has the server's objects again, and goes on downloading
+    realm->refresh();
+    CHECK_FALSE(people(*realm)->find_primary_key(100));
+    CHECK(people(*realm)->get_object_with_primary_key(5).get<String>("name") != "changed");
+    CHECK(realm->get_active_subscription_set().version() == subs.version());
+    CHECK(realm->get_active_subscription_set().state() == sync::SubscriptionSet::State::Complete);
+    add_people(*writer, 10, 11);
+    REQUIRE_FALSE(wait_for_upload(*writer));
+    REQUIRE_FALSE(wait_for_download(*realm));
+    CHECK(has_people(*realm, 5, 11));
 }

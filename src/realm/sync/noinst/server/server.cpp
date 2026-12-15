@@ -30,6 +30,7 @@
 #include <realm/util/circular_buffer.hpp>
 #include <realm/util/compression.hpp>
 #include <realm/util/file.hpp>
+#include <realm/util/input_stream.hpp>
 #include <realm/util/json_parser.hpp>
 #include <realm/util/memory_stream.hpp>
 #include <realm/util/optional.hpp>
@@ -56,6 +57,7 @@
 #include <locale>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <sstream>
 #include <stdexcept>
@@ -3149,7 +3151,7 @@ public:
 
     bool receive_upload_message(version_type progress_client_version, version_type progress_server_version,
                                 version_type locked_server_version, const UploadChangesets& upload_changesets,
-                                ProtocolError& error)
+                                ProtocolError& error, ProtocolErrorInfo::Action& action)
     {
         // Protocol state must be WaitForUnbind
         REALM_ASSERT(!m_send_ident_message);
@@ -3375,6 +3377,39 @@ public:
             }
         }
 
+        // A flexible sync client may change the schema, but not objects. The
+        // client cannot recover the changes that the server refuses, so it
+        // must discard them.
+        if (m_connection.is_flx_sync_connection()) {
+            for (std::size_t i = num_previously_integrated_changesets; i < upload_changesets.size(); ++i) {
+                const UploadChangeset& uc = upload_changesets[i];
+                std::optional<std::string> class_name;
+                try {
+                    sync::Changeset changeset;
+                    util::SimpleInputStream stream{{uc.changeset.data(), uc.changeset.size()}};
+                    sync::parse_changeset(stream, changeset);          // Throws
+                    class_name = _impl::find_object_change(changeset); // Throws
+                }
+                catch (const sync::BadChangesetError& e) {
+                    logger.error("Bad changeset of client version %1 in UPLOAD message: %2",
+                                 uc.upload_cursor.client_version, e.what()); // Throws
+                    error = ProtocolError::bad_changeset;
+                    return false;
+                }
+                if (class_name) {
+                    m_error_message = util::format("Flexible sync is download-only on this server, and the client "
+                                                   "changed objects of class '%1' (UPLOAD)",
+                                                   *class_name); // Throws
+                    logger.error("Refused the changeset of client version %1, which changes objects of class "
+                                 "'%2': flexible sync is download-only",
+                                 uc.upload_cursor.client_version, *class_name); // Throws
+                    error = ProtocolError::write_not_allowed;
+                    action = ProtocolErrorInfo::Action::ClientResetNoRecovery;
+                    return false;
+                }
+            }
+        }
+
         // FIXME: Part of a very poor man's substitute for a proper backpressure
         // scheme.
         if (REALM_UNLIKELY(!m_server_file->can_add_changesets_from_downstream())) {
@@ -3543,6 +3578,8 @@ private:
     ProtocolError m_error_code = {};
     // What the client is asked to do about `m_error_code`.
     ProtocolErrorInfo::Action m_error_action = ProtocolErrorInfo::Action::NoAction;
+    // Says more than the standard message of `m_error_code`, if not empty
+    std::string m_error_message;
     // Sent with `client_file_expired`, so that a client reset recovers only
     // the changes that the server has not integrated.
     std::optional<version_type> m_error_last_integrated_client_version;
@@ -4424,6 +4461,10 @@ private:
         ProtocolError error_code = m_error_code;
         const char* message = get_protocol_error_message(int(error_code));
         std::size_t message_size = std::strlen(message);
+        if (!m_error_message.empty()) {
+            message = m_error_message.c_str();
+            message_size = m_error_message.size();
+        }
         ProtocolErrorInfo::Action action = m_error_action;
         // A transient error is one that the client recovers from by trying
         // again
@@ -6227,10 +6268,11 @@ void SyncConnection::receive_upload_message(session_ident_type session_ident, ve
     }
 
     ProtocolError error = {};
+    ProtocolErrorInfo::Action action = ProtocolErrorInfo::Action::NoAction;
     bool success = sess.receive_upload_message(progress_client_version, progress_server_version,
-                                               locked_server_version, upload_changesets, error); // Throws
-    if (REALM_UNLIKELY(!success))                                                                // Throws
-        protocol_error(error, &sess);                                                            // Throws
+                                               locked_server_version, upload_changesets, error, action); // Throws
+    if (REALM_UNLIKELY(!success))
+        protocol_error(error, &sess, action); // Throws
 }
 
 

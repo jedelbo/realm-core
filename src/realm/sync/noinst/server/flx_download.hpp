@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <variant>
@@ -137,6 +138,13 @@ private:
     const Class* find_class(const sync::Changeset&, sync::InternString table) const;
     static PrimaryKey get_primary_key(const sync::Changeset&, const sync::instr::PrimaryKey&);
 };
+
+// The name of a class whose objects the changeset changes, if there is one.
+// Flexible sync clients only download, and may upload changes to the schema
+// alone: their own changes to objects could leave them with objects that do
+// not match their queries, or without objects that do, as the download filter
+// does not take them into account.
+std::optional<std::string> find_object_change(const sync::Changeset&);
 
 } // namespace _impl
 } // namespace realm

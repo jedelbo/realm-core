@@ -1135,9 +1135,6 @@ that the client does not have points to a tombstone on the client.
 The queries choose what a client gets. They do not limit what it may get:
 anyone who may access a Realm may subscribe to all of it.
 
-Note: The server does not yet take the changes of a flexible sync client
-itself into account when it filters, so the client should only read.
-
 The messages differ from those of partition-based sync as follows.
 
 BIND: `<server path>` is a JSON object, of at most 4096 bytes, in which the
@@ -1153,6 +1150,15 @@ that its Realm reflects:
     body  =  <query body>
 
 STATE_REQUEST: Not allowed. A state Realm has all of the server-side Realm.
+
+UPLOAD: A flexible sync client only downloads. Its changesets may change the
+schema (AddTable, EraseTable, AddColumn and EraseColumn), but nothing else:
+the filter does not take the client's own changes into account, so they could
+leave it with objects that do not match its queries, or without objects that
+do. The server refuses a changeset with other instructions, and nothing of it
+reaches the server-side Realm. The [ERROR](#error) message has error code 230
+(write not allowed), and asks for a client reset in which the client
+discards its changes (the action `ClientResetNoRecovery`).
 
 DOWNLOAD: `<downloadable bytes>` is replaced by three parameters:
 

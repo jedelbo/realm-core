@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -651,6 +652,82 @@ TEST(Sync_FLX_QueryWaitsForIntegration)
     cond.notify_all();
     CHECK(subs.get_state_change_notification(SubscriptionSet::State::Complete).get() ==
           SubscriptionSet::State::Complete);
+}
+
+
+// A flexible sync client may change the schema, but the server refuses its
+// changes to objects, and the client has to reset. The server has none of
+// the changes of the refused changeset.
+TEST(Sync_FLX_ObjectWritesRefused)
+{
+    TEST_DIR(dir);
+    TEST_CLIENT_DB(db_1);
+    TEST_CLIENT_DB(db_2);
+    ClientServerFixture fixture(dir, test_context);
+    fixture.start();
+
+    Session session_1 = fixture.make_bound_session(db_1, "/test");
+    add_person_0(db_1, session_1);
+    session_1.wait_for_upload_complete_or_client_stopped();
+
+    std::mutex mutex;
+    std::condition_variable cond;
+    std::optional<SessionErrorInfo> session_error;
+    Session::Config session_config;
+    session_config.connection_state_change_listener = [&](ConnectionState, std::optional<SessionErrorInfo> error) {
+        if (!error || error->status == ErrorCodes::ConnectionClosed)
+            return;
+        std::lock_guard lock{mutex};
+        session_error = std::move(error);
+        cond.notify_all();
+    };
+    auto store = SubscriptionStore::create(db_2);
+    Session session_2 = fixture.make_flx_session(db_2, store, "/test", std::move(session_config));
+    session_2.wait_for_download_complete_or_client_stopped();
+    auto subs = subscribe_to_all(db_2, *store);
+    CHECK(subs.get_state_change_notification(SubscriptionSet::State::Complete).get() ==
+          SubscriptionSet::State::Complete);
+
+    // A new class is a change to the schema alone
+    {
+        WriteTransaction wt{db_2};
+        TableRef table = wt.get_group().add_table_with_primary_key("class_Cat", type_Int, "_id");
+        table->add_column(type_Int, "lives");
+        session_2.nonsync_transact_notify(wt.commit());
+    }
+    session_2.wait_for_upload_complete_or_client_stopped();
+    session_1.wait_for_download_complete_or_client_stopped();
+    {
+        ReadTransaction rt{db_1};
+        CHECK(rt.get_table("class_Cat"));
+    }
+
+    // A new column and an object, in one changeset
+    {
+        WriteTransaction wt{db_2};
+        TableRef table = wt.get_table("class_Person");
+        table->add_column(type_Int, "age");
+        table->create_object_with_primary_key(1);
+        session_2.nonsync_transact_notify(wt.commit());
+    }
+    {
+        std::unique_lock lock{mutex};
+        bool refused = cond.wait_for(lock, std::chrono::seconds(30), [&] {
+            return session_error.has_value();
+        });
+        if (!CHECK(refused))
+            return;
+    }
+    CHECK_EQUAL(session_error->status, ErrorCodes::SyncWriteNotAllowed);
+    CHECK(session_error->server_requests_action == ProtocolErrorInfo::Action::ClientResetNoRecovery);
+    CHECK(session_error->status.reason().find("class 'Person'") != std::string::npos);
+
+    session_1.wait_for_download_complete_or_client_stopped();
+    ReadTransaction rt{db_1};
+    ConstTableRef table = rt.get_table("class_Person");
+    CHECK_EQUAL(table->size(), 1);
+    CHECK_NOT(table->find_primary_key(1));
+    CHECK_NOT(table->get_column_key("age"));
 }
 
 
