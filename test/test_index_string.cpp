@@ -1945,6 +1945,178 @@ TEST(Unicode_Casemap)
     }
 }
 
+namespace {
+
+std::string fold_to_string(StringData s)
+{
+    std::string out(s.size(), '\0');
+    fold_case(s, out.data());
+    return out;
+}
+
+std::string encode_utf8(uint32_t cp)
+{
+    std::string s;
+    if (cp < 0x80) {
+        s += char(cp);
+    }
+    else if (cp < 0x800) {
+        s += char(0xC0 | (cp >> 6));
+        s += char(0x80 | (cp & 0x3F));
+    }
+    else if (cp < 0x10000) {
+        s += char(0xE0 | (cp >> 12));
+        s += char(0x80 | ((cp >> 6) & 0x3F));
+        s += char(0x80 | (cp & 0x3F));
+    }
+    else {
+        s += char(0xF0 | (cp >> 18));
+        s += char(0x80 | ((cp >> 12) & 0x3F));
+        s += char(0x80 | ((cp >> 6) & 0x3F));
+        s += char(0x80 | (cp & 0x3F));
+    }
+    return s;
+}
+
+int sign(int v)
+{
+    return (v > 0) - (v < 0);
+}
+
+} // namespace
+
+TEST(Unicode_FoldCase_Basic)
+{
+    CHECK_EQUAL(fold_to_string("Hello WORLD @[`{ X"), "hello world @[`{ x");
+    CHECK_EQUAL(fold_to_string("±ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßÿ÷"), "±àáâãäåæçèéêëìíîïðñòóôõö×øùúûüýþßÿ÷");
+    CHECK_EQUAL(fold_to_string("RØDGRØD MED FLØDE"), "rødgrød med fløde");
+
+    // Outside ASCII and Latin-1 nothing is folded, on any platform
+    std::string untouched = "ΣΑΣ Дом ĀĂŸ 🏠🦄";
+    CHECK_EQUAL(fold_to_string(untouched), untouched);
+}
+
+TEST(Unicode_FoldCase_MatchesCaseMap)
+{
+    // fold_case must agree with case_map(lower) wherever case_map succeeds.
+    // On Windows case_map still maps all of Unicode, so only compare the
+    // Latin-1 range there.
+#ifdef _WIN32
+    constexpr uint32_t last = 0xFF;
+#else
+    constexpr uint32_t last = 0x10FFFF;
+#endif
+    for (uint32_t cp = 0; cp <= last; ++cp) {
+        if (cp >= 0xD800 && cp <= 0xDFFF)
+            continue; // surrogates are not valid in UTF-8
+        std::string s = encode_utf8(cp);
+        auto expected = case_map(s, false);
+        if (!CHECK(expected))
+            continue;
+        if (fold_to_string(s) != *expected) {
+            CHECK_EQUAL(fold_to_string(s), *expected);
+            std::cerr << "code point: " << std::hex << cp << std::dec << std::endl;
+            break;
+        }
+    }
+}
+
+TEST(Unicode_FoldCase_InvalidUtf8)
+{
+    // Never fails, preserves length, and only folds a 0x80..0x9E byte after 0xC3
+    CHECK_EQUAL(fold_to_string("\xC3"), "\xC3");
+    CHECK_EQUAL(fold_to_string("\xC3\xC3\x85"), "\xC3\xC3\xA5");
+    CHECK_EQUAL(fold_to_string("\x80\x85\x9E"), "\x80\x85\x9E");
+    CHECK_EQUAL(fold_to_string("\xC2\x80"), "\xC2\x80");
+    CHECK_EQUAL(fold_to_string("\xC3\x97"), "\xC3\x97");
+    CHECK_EQUAL(fold_to_string("\xC3\x9F"), "\xC3\x9F");
+    CHECK_EQUAL(fold_to_string(StringData("A\0B", 3)), std::string("a\0b", 3));
+}
+
+TEST(Unicode_FoldCase_Null)
+{
+    FoldedString null_str{StringData()};
+    CHECK(null_str.get().is_null());
+    FoldedString empty_str{StringData("", 0)};
+    CHECK_NOT(empty_str.get().is_null());
+    CHECK_EQUAL(empty_str.get().size(), 0);
+
+    CHECK_EQUAL(compare_folded(StringData(), StringData()), 0);
+    CHECK_LESS(compare_folded(StringData(), StringData("", 0)), 0);
+    CHECK_GREATER(compare_folded(StringData("", 0), StringData()), 0);
+    CHECK(equal_folded(StringData(), StringData()));
+    CHECK_NOT(equal_folded(StringData(), StringData("", 0)));
+}
+
+TEST(Unicode_FoldedString_Storage)
+{
+    FoldedString f;
+    CHECK(f.get().is_null());
+
+    std::string short_str = "ÆBLE";
+    f.assign(short_str);
+    CHECK_EQUAL(f.get(), "æble");
+
+    std::string long_str(FoldedString::inline_capacity * 3, 'Q');
+    long_str += "Ø";
+    f.assign(long_str);
+    CHECK_EQUAL(f.get(), std::string(FoldedString::inline_capacity * 3, 'q') + "ø");
+
+    // Shrinking and growing again within the heap capacity
+    f.assign(std::string(FoldedString::inline_capacity + 1, 'Z'));
+    CHECK_EQUAL(f.get(), std::string(FoldedString::inline_capacity + 1, 'z'));
+    f.assign(short_str);
+    CHECK_EQUAL(f.get(), "æble");
+}
+
+TEST(Unicode_FoldCase_Properties)
+{
+    // Bytes around every boundary of the folding rule, plus random filler
+    const unsigned char interesting[] = {'@',  'A',  'Z',  '[',  '`',  'a',  'z',  '{',  0x00, 0x7F, 0x80,
+                                         0x96, 0x97, 0x98, 0x9E, 0x9F, 0xA0, 0xBE, 0xC2, 0xC3, 0xC4, 0xFF};
+    std::mt19937 rng(4711);
+    auto random_bytes = [&](size_t len) {
+        std::string s(len, '\0');
+        for (auto& c : s) {
+            if (rng() % 4 == 0)
+                c = char(rng() % 256);
+            else
+                c = char(interesting[rng() % sizeof(interesting)]);
+        }
+        return s;
+    };
+
+    for (int i = 0; i < 20000; ++i) {
+        std::string a = random_bytes(rng() % 12);
+        std::string b = (rng() % 3 == 0) ? a : random_bytes(rng() % 12);
+        if (rng() % 4 == 0 && !b.empty()) {
+            // Same text with case flipped at a random position
+            size_t pos = rng() % b.size();
+            if (b[pos] >= 'a' && b[pos] <= 'z')
+                b[pos] -= 0x20;
+        }
+
+        std::string fa = fold_to_string(a);
+        std::string fb = fold_to_string(b);
+
+        CHECK_EQUAL(fa.size(), a.size());
+        CHECK_EQUAL(fold_to_string(fa), fa); // idempotent
+
+        std::string in_place = a;
+        fold_case(in_place, in_place.data());
+        CHECK_EQUAL(in_place, fa);
+
+        FoldedString folded(a);
+        CHECK_EQUAL(std::string(folded.get()), fa);
+
+        int expected = sign(fa.compare(fb));
+        CHECK_EQUAL(sign(compare_folded(a, b)), expected);
+        CHECK_EQUAL(sign(compare_folded(b, a)), -expected);
+        CHECK_EQUAL(equal_folded(a, b), expected == 0);
+        CHECK_EQUAL(compare_folded(a, fa), 0);
+    }
+}
+
 static std::string random_string(std::string::size_type length)
 {
     static auto& chrs = "0123456789"

@@ -20,6 +20,7 @@
 #define REALM_UNICODE_HPP
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include <realm/string_data.hpp>
@@ -107,6 +108,87 @@ bool contains_ins(StringData haystack, const char* needle_upper, const char* nee
 /// Case insensitive wildcard matching ('?' for single char, '*' for zero or more chars)
 bool string_like_ins(StringData text, StringData pattern) noexcept;
 bool string_like_ins(StringData text, StringData upper, StringData lower) noexcept;
+
+
+// Canonical case folding
+//
+// fold_case() defines what "equal ignoring case" means for Realm on every
+// platform. It lowercases ASCII 'A'..'Z' and the Latin-1 capitals
+// U+00C0..U+00DE except U+00D7 (multiplication sign). Every other byte is
+// copied unchanged.
+//
+// Properties that callers may rely on:
+// - Deterministic and platform independent.
+// - Length preserving: the output has exactly as many bytes as the input, so
+//   byte offsets into the folded string are valid offsets into the source.
+// - Idempotent: fold_case(fold_case(s)) == fold_case(s).
+// - Total: never fails, also not on invalid UTF-8. A byte in 0x80..0x9E
+//   (except 0x97) is folded iff the byte before it is 0xC3, which in valid
+//   UTF-8 is exactly the second byte of U+00C0..U+00DE.
+//
+// Because folding a byte may depend on the byte before it, always fold a
+// whole string and slice the result, never fold a slice in isolation.
+//
+// The folded form is stored in search indexes, which makes this function part
+// of the file format: changing its output requires a file format upgrade that
+// rebuilds the affected indexes.
+
+/// Fold a single byte, given the (unfolded) byte preceding it in the source,
+/// or 0 if \a c is the first byte.
+inline char fold_case(char prev, char c) noexcept
+{
+    auto u = static_cast<unsigned char>(c);
+    if (u >= 'A' && u <= 'Z')
+        return char(u + 0x20);
+    if (static_cast<unsigned char>(prev) == 0xC3 && u >= 0x80 && u <= 0x9E && u != 0x97)
+        return char(u + 0x20);
+    return c;
+}
+
+/// Write the folded form of \a source to \a dest, which must have room for
+/// source.size() bytes. \a dest may be equal to source.data().
+void fold_case(StringData source, char* dest) noexcept;
+
+/// Lexicographic comparison of fold_case(a) and fold_case(b) as unsigned
+/// bytes, a proper prefix ordering first. Does not allocate. A null string
+/// orders before any non-null string, including the empty string.
+int compare_folded(StringData a, StringData b) noexcept;
+
+/// Same as compare_folded(a, b) == 0, but faster when the sizes differ.
+bool equal_folded(StringData a, StringData b) noexcept;
+
+/// Holds the folded form of a string. Strings of up to inline_capacity bytes
+/// do not allocate. Null is preserved: folding a null string gives a null
+/// string, folding an empty string gives an empty, non-null string.
+class FoldedString {
+public:
+    static constexpr size_t inline_capacity = 64;
+
+    FoldedString() noexcept = default;
+    explicit FoldedString(StringData source)
+    {
+        assign(source);
+    }
+    FoldedString(const FoldedString&) = delete;
+    FoldedString& operator=(const FoldedString&) = delete;
+
+    void assign(StringData source);
+
+    StringData get() const noexcept
+    {
+        return m_value;
+    }
+    operator StringData() const noexcept
+    {
+        return m_value;
+    }
+
+private:
+    char m_inline[inline_capacity];
+    std::unique_ptr<char[]> m_heap;
+    size_t m_heap_capacity = 0;
+    StringData m_value;
+};
 
 } // namespace realm
 

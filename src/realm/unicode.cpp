@@ -315,6 +315,74 @@ bool contains_ins(StringData haystack, const char* needle_upper, const char* nee
     return false;
 }
 
+void fold_case(StringData source, char* dest) noexcept
+{
+    // In-place folding (dest == source.data()) is safe: each byte is read
+    // before it is written, and 'prev' holds the unfolded predecessor.
+    const char* src = source.data();
+    size_t sz = source.size();
+    char prev = 0;
+    for (size_t i = 0; i < sz; ++i) {
+        char c = src[i];
+        dest[i] = fold_case(prev, c);
+        prev = c;
+    }
+}
+
+int compare_folded(StringData a, StringData b) noexcept
+{
+    if (a.is_null() || b.is_null())
+        return int(b.is_null()) - int(a.is_null());
+
+    const char* pa = a.data();
+    const char* pb = b.data();
+    size_t n = std::min(a.size(), b.size());
+    char prev_a = 0;
+    char prev_b = 0;
+    for (size_t i = 0; i < n; ++i) {
+        char ca = pa[i];
+        char cb = pb[i];
+        // Fast path: identical raw bytes with identical context fold identically.
+        if (ca != cb || prev_a != prev_b) {
+            auto fa = static_cast<unsigned char>(fold_case(prev_a, ca));
+            auto fb = static_cast<unsigned char>(fold_case(prev_b, cb));
+            if (fa != fb)
+                return fa < fb ? -1 : 1;
+        }
+        prev_a = ca;
+        prev_b = cb;
+    }
+    if (a.size() == b.size())
+        return 0;
+    return a.size() < b.size() ? -1 : 1;
+}
+
+bool equal_folded(StringData a, StringData b) noexcept
+{
+    if (a.size() != b.size() || a.is_null() != b.is_null())
+        return false;
+    return compare_folded(a, b) == 0;
+}
+
+void FoldedString::assign(StringData source)
+{
+    if (source.is_null()) {
+        m_value = StringData();
+        return;
+    }
+    size_t sz = source.size();
+    char* buffer = m_inline;
+    if (sz > inline_capacity) {
+        if (sz > m_heap_capacity) {
+            m_heap = std::make_unique<char[]>(sz);
+            m_heap_capacity = sz;
+        }
+        buffer = m_heap.get();
+    }
+    fold_case(source, buffer);
+    m_value = StringData(buffer, sz);
+}
+
 bool string_like_ins(StringData text, StringData upper, StringData lower) noexcept
 {
     if (text.is_null() || lower.is_null()) {
