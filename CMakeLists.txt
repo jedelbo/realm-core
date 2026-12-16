@@ -280,8 +280,12 @@ find_package(Threads REQUIRED)
 # Threads library is pthread-compatible
 # Check for these explicitly because older versions of musl define only one or the other
 if(CMAKE_USE_PTHREADS_INIT)
+    # glibc declares them only with _GNU_SOURCE, which the compiler defines
+    # for C++, but not for the C of the check
+    set(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
     check_symbol_exists(pthread_getname_np "pthread.h" REALM_HAVE_PTHREAD_GETNAME)
     check_symbol_exists(pthread_setname_np "pthread.h" REALM_HAVE_PTHREAD_SETNAME)
+    unset(CMAKE_REQUIRED_DEFINITIONS)
 endif()
 
 find_package(Backtrace)
