@@ -905,6 +905,9 @@ private:
 
     void run_server(int i)
     {
+        // So that the server's threads can be told apart, as by profilers.
+        // The server names its own threads after this one.
+        util::Thread::set_name(m_num_servers == 1 ? "server" : "server-" + std::to_string(i + 1));
         auto do_run_server = [this, i] {
             auto sim = m_simulated_server_error_rates[i];
             if (sim.first != 0) {
