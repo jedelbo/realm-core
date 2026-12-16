@@ -245,8 +245,7 @@ int64_t IndexArray::index_string(const Mixed& value, InternalFindResult& result_
     typedef StringIndex::key_type key_type;
     size_t stringoffset = 0;
 
-    StringConversionBuffer buffer;
-    StringData index_data = value.get_index_data(buffer);
+    IndexKeyData index_data(value, column);
 
     // Create 4 byte index key
     key_type key = StringIndex::create_key(index_data, stringoffset);
@@ -591,8 +590,7 @@ void IndexArray::index_string_all(const Mixed& value, std::vector<ObjKey>& resul
     bool is_inner_node = m_is_inner_bptree_node;
     size_t stringoffset = 0;
 
-    StringConversionBuffer buffer;
-    StringData index_data = value.get_index_data(buffer);
+    IndexKeyData index_data(value, column);
     // Create 4 byte index key
     key_type key = StringIndex::create_key(index_data, stringoffset);
 
@@ -1234,9 +1232,8 @@ bool StringIndex::leaf_insert(ObjKey obj_key, key_type key, size_t offset, Strin
             }
         }
         else {
-            StringConversionBuffer buffer;
-            auto index_data_2 = v2.get_index_data(buffer);
-            if (index_data == index_data_2 || suboffset > s_max_offset) {
+            IndexKeyData index_data_2(v2, m_target_column);
+            if (index_data == index_data_2.get() || suboffset > s_max_offset) {
                 // These strings have the same prefix up to this point but we
                 // don't want to recurse further, create a list in sorted order.
                 bool row_ndx_first = value < v2;
@@ -1299,28 +1296,24 @@ bool StringIndex::leaf_insert(ObjKey obj_key, key_type key, size_t offset, Strin
             // must respect that we store a common key prefix up to this
             // point and insert into the existing list.
             ObjKey key_of_any_dup = ObjKey(sub.get(0));
-            StringConversionBuffer buffer;
-            StringData index_data_2 = m_target_column.full_word() ? reconstruct_string(offset, key, index_data)
-                                                                  : get(key_of_any_dup).get_index_data(buffer);
+            IndexKeyData dup_data(m_target_column.full_word() ? Mixed() : get(key_of_any_dup), m_target_column);
+            StringData index_data_2 =
+                m_target_column.full_word() ? reconstruct_string(offset, key, index_data) : dup_data.get();
             if (index_data == index_data_2 || suboffset > s_max_offset) {
                 insert_to_existing_list(obj_key, value, sub);
             }
             else {
 #ifdef REALM_DEBUG
-                bool contains_only_duplicates = true;
-                if (!m_target_column.full_word() && sub.size() > 1) {
-                    ObjKey first_key = ObjKey(sub.get(0));
-                    ObjKey last_key = ObjKey(sub.back());
-                    auto first = get(first_key);
-                    auto last = get(last_key);
-                    // Since the list is kept in sorted order, the first and
-                    // last values will be the same only if the whole list is
-                    // storing duplicate values.
-                    if (first != last) {
-                        contains_only_duplicates = false; // LCOV_EXCL_LINE
+                // The list is moved down into a subindex as a whole, which is
+                // only valid if all its entries are stored under the same index
+                // data. They need not be equal values: with case folding the
+                // list may hold e.g. both "Hello" and "hello".
+                if (!m_target_column.full_word()) {
+                    for (auto it = sub.cbegin(); it != sub.cend(); ++it) {
+                        IndexKeyData entry_data(get(ObjKey(*it)), m_target_column);
+                        REALM_ASSERT_DEBUG(entry_data.get() == index_data_2);
                     }
                 }
-                REALM_ASSERT_DEBUG(contains_only_duplicates);
 #endif
                 // The buffer is needed for when this is an integer index.
                 StringIndex subindex(m_target_column, m_array->get_alloc());
@@ -1362,7 +1355,7 @@ void StringIndex::erase(ObjKey key)
         }
     }
     else {
-        erase_string(key, get(key).get_index_data(buffer));
+        erase_string(key, IndexKeyData(get(key), m_target_column));
     }
 }
 
@@ -1790,7 +1783,7 @@ void StringIndex::insert(ObjKey key, const Mixed& value)
         }
     }
     else {
-        insert_with_offset(key, value.get_index_data(buffer), value, offset); // Throws
+        insert_with_offset(key, IndexKeyData(value, m_target_column), value, offset); // Throws
     }
 }
 
@@ -1850,8 +1843,7 @@ void StringIndex::set(ObjKey key, const Mixed& new_value)
             // might find the duplicate if we insert before erasing.
             erase(key); // Throws
 
-            auto index_data = new_value.get_index_data(buffer);
-            insert_with_offset(key, index_data, new_value, 0); // Throws
+            insert_with_offset(key, IndexKeyData(new_value, m_target_column), new_value, 0); // Throws
         }
     }
 }

@@ -1333,6 +1333,19 @@ void Table::migrate_set_orderings()
     }
 }
 
+void Table::rebuild_case_folded_indexes()
+{
+    for (auto col : get_column_keys()) {
+        auto index = get_string_index(col);
+        if (!index || index->is_fulltext_index() || col.is_collection())
+            continue;
+        if (col.get_type() != col_type_String && col.get_type() != col_type_Mixed)
+            continue;
+        index->clear();
+        populate_search_index(col);
+    }
+}
+
 void Table::migrate_col_keys()
 {
     if (m_spec.migrate_column_keys()) {

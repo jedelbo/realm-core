@@ -2117,6 +2117,212 @@ TEST(Unicode_FoldCase_Properties)
     }
 }
 
+namespace {
+
+// Compare every index lookup for each probe against a brute force scan of the column
+void check_case_folded_index(TestContext& test_context, Table& table, ColKey col, const std::vector<Mixed>& probes)
+{
+    auto ndx = table.get_search_index(col);
+    ndx->verify();
+    for (auto& p : probes) {
+        std::vector<ObjKey> exact, ins;
+        for (auto& o : table) {
+            Mixed v = o.get_any(col);
+            if (v == p)
+                exact.push_back(o.get_key());
+            if (p.is_type(type_String) && v.is_type(type_String) && equal_folded(v.get_string(), p.get_string()))
+                ins.push_back(o.get_key());
+        }
+
+        CHECK_EQUAL(ndx->count(p), exact.size());
+        ObjKey first = ndx->find_first(p);
+        if (exact.empty())
+            CHECK_NOT(first);
+        else
+            CHECK_EQUAL(first, exact.front());
+
+        std::vector<ObjKey> found;
+        ndx->find_all(found, p);
+        if (!CHECK(found == exact))
+            std::cerr << "exact lookup failed for: " << p << std::endl;
+
+        if (p.is_type(type_String)) {
+            found.clear();
+            ndx->find_all(found, p, true);
+            if (!CHECK(found == ins))
+                std::cerr << "case insensitive lookup failed for: " << p << std::endl;
+        }
+    }
+}
+
+std::vector<std::string> case_variant_strings()
+{
+    std::string prefix(250, 'a'); // longer than StringIndex::s_max_offset
+    std::string upper_prefix(250, 'A');
+    return {"Hello", "hello", "HELLO", "hELLo", "Hellø", "HELLØ", "hellø",
+            // Æ (C3 86) straddles the boundary between the first and second 4-byte key
+            "abcÆble", "ABCæble", "abcæble", "abcæblE",
+            // Case variants that differ beyond the depth of the tree
+            prefix + "x", upper_prefix + "x", prefix + "X", prefix + "y", upper_prefix + "Y",
+            // Folds to the same as "aBcD" but the bytes are a valid 4 byte key on their own
+            "abcd", "ABCD", "abc", "ABC", "", "X", "x", "other"};
+}
+
+} // namespace
+
+TEST(StringIndex_CaseFolded_Variants)
+{
+    Table table;
+    auto col = table.add_column(type_String, "s", true);
+    table.add_search_index(col);
+
+    auto strings = case_variant_strings();
+    std::vector<Mixed> probes(strings.begin(), strings.end());
+    probes.push_back(Mixed("HeLlO"));     // not stored, but folds equal to stored values
+    probes.push_back(Mixed("not there")); // not stored at all
+
+    std::mt19937 rng(1234);
+    auto random_value = [&]() -> Mixed {
+        if (rng() % 20 == 0)
+            return Mixed();
+        return Mixed(StringData(strings[rng() % strings.size()]));
+    };
+
+    std::vector<ObjKey> keys;
+    for (int i = 0; i < 3000; ++i) {
+        unsigned op = rng() % 10;
+        if (op < 5 || keys.empty()) {
+            keys.push_back(table.create_object().set_any(col, random_value()).get_key());
+        }
+        else if (op < 8) {
+            table.get_object(keys[rng() % keys.size()]).set_any(col, random_value());
+        }
+        else {
+            size_t i_key = rng() % keys.size();
+            table.remove_object(keys[i_key]);
+            keys.erase(keys.begin() + i_key);
+        }
+        if (i % 250 == 0)
+            check_case_folded_index(test_context, table, col, probes);
+    }
+    check_case_folded_index(test_context, table, col, probes);
+
+    while (!keys.empty()) {
+        table.remove_object(keys.back());
+        keys.pop_back();
+        if (keys.size() % 100 == 0)
+            check_case_folded_index(test_context, table, col, probes);
+    }
+    CHECK(table.get_search_index(col)->is_empty());
+}
+
+TEST(StringIndex_CaseFolded_SharedSlot)
+{
+    // With folded keys, "Hello" and "hello" share one slot in the index, which
+    // then holds a list. Without folding each would be a single literal entry.
+    auto check_slot = [&](Table& table, ColKey col, Mixed value, FindRes expected) {
+        InternalFindResult res;
+        FindRes fr = table.get_search_index(col)->find_all_no_copy(value, res);
+        if (!CHECK_EQUAL(fr, expected))
+            std::cerr << "slot lookup failed for: " << value << std::endl;
+        if (fr == FindRes_column)
+            CHECK_EQUAL(res.end_ndx - res.start_ndx, 1);
+    };
+
+    Table table;
+    auto str_col = table.add_column(type_String, "s", true);
+    auto mixed_col = table.add_column(type_Mixed, "m", true);
+    auto list_col = table.add_column_list(type_String, "l");
+    table.add_search_index(str_col);
+    table.add_search_index(mixed_col);
+    table.add_search_index(list_col);
+
+    for (auto s : {"Hello", "hello"}) {
+        auto obj = table.create_object().set(str_col, s).set_any(mixed_col, Mixed(s));
+        obj.get_list<String>(list_col).add(s);
+    }
+    // Integers whose index data differ only in the case of an ASCII letter byte
+    table.create_object().set_any(mixed_col, Mixed(int64_t(0x41)));
+    table.create_object().set_any(mixed_col, Mixed(int64_t(0x61)));
+
+    // Only probe the first entry of a list: a match on the last entry of a
+    // list is reported as FindRes_single by find_all_no_copy().
+    check_slot(table, str_col, "Hello", FindRes_column);
+    check_slot(table, mixed_col, "Hello", FindRes_column);
+    check_slot(table, mixed_col, int64_t(0x41), FindRes_single);
+    check_slot(table, mixed_col, int64_t(0x61), FindRes_single);
+    // Indexes over string collections keep exact keys
+    check_slot(table, list_col, "Hello", FindRes_single);
+    check_slot(table, list_col, "hello", FindRes_single);
+}
+
+TEST(StringIndex_CaseFolded_SplitVariantList)
+{
+    // "Hello" and "hello" form a list under the key "hell". Inserting "Hellx"
+    // pushes that list down into a subindex, although its entries differ in case.
+    Table table;
+    auto col = table.add_column(type_String, "s");
+    table.add_search_index(col);
+    for (auto s : {"Hello", "hello", "Hellx", "HELLO", "hellX", "Hello"})
+        table.create_object().set(col, s);
+    check_case_folded_index(test_context, table, col,
+                            {Mixed("Hello"), Mixed("hello"), Mixed("HELLO"), Mixed("Hellx"), Mixed("HELLX")});
+}
+
+TEST(StringIndex_CaseFolded_Mixed)
+{
+    Table table;
+    auto col = table.add_column(type_Mixed, "m", true);
+    table.add_search_index(col);
+
+    // Index data of this integer is the bytes "ABCDEFGH" (on little-endian), which must not be folded
+    int64_t int_val = 0x4847464544434241;
+    std::string bin_str = "ABCDEFGH";
+    std::vector<Mixed> probes = {Mixed(int_val),
+                                 Mixed("ABCDEFGH"),
+                                 Mixed("abcdefgh"),
+                                 Mixed("AbCdEfGh"),
+                                 Mixed(BinaryData(bin_str.data(), bin_str.size())),
+                                 Mixed(int64_t(0x6867666564636261)), // "abcdefgh" as an integer
+                                 Mixed(true),
+                                 Mixed(int64_t(1))};
+    for (size_t i = 0; i < 3; ++i) {
+        for (auto& p : probes) {
+            if (p != Mixed(int64_t(0x6867666564636261)) && p != Mixed("AbCdEfGh"))
+                table.create_object().set_any(col, p);
+        }
+    }
+    check_case_folded_index(test_context, table, col, probes);
+}
+
+TEST(StringIndex_CaseFolded_PrimaryKey)
+{
+    Group g;
+    auto table = g.add_table_with_primary_key("foo", type_String, "_id");
+    auto pk_col = table->get_primary_key_column();
+    auto col = table->add_column(type_String, "s");
+    table->add_search_index(col);
+
+    ObjKey k1 = table->create_object_with_primary_key("abc").set(col, "abc").get_key();
+    ObjKey k2 = table->create_object_with_primary_key("ABC").set(col, "ABC").get_key();
+    ObjKey k3 = table->create_object_with_primary_key("Abc").set(col, "Abc").get_key();
+    CHECK_EQUAL(table->size(), 3);
+    CHECK_EQUAL(table->find_primary_key("abc"), k1);
+    CHECK_EQUAL(table->find_primary_key("ABC"), k2);
+    CHECK_EQUAL(table->find_primary_key("Abc"), k3);
+    CHECK_NOT(table->find_primary_key("aBC"));
+
+    bool did_create = true;
+    CHECK_EQUAL(table->create_object_with_primary_key("ABC", &did_create).get_key(), k2);
+    CHECK_NOT(did_create);
+
+    // Case variants are not duplicates
+    CHECK_NOT(table->get_search_index(pk_col)->has_duplicate_values());
+    CHECK_NOT(table->get_search_index(col)->has_duplicate_values());
+    table->create_object_with_primary_key("def").set(col, "ABC");
+    CHECK(table->get_search_index(col)->has_duplicate_values());
+}
+
 static std::string random_string(std::string::size_type length)
 {
     static auto& chrs = "0123456789"

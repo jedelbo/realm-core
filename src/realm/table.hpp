@@ -753,6 +753,7 @@ private:
     void migrate_sets_and_dictionaries();
     void migrate_set_orderings();
     void migrate_col_keys();
+    void rebuild_case_folded_indexes();
 
     /// Disable copying assignment.
     ///

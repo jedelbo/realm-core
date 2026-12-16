@@ -325,7 +325,7 @@ int Group::get_target_file_format_version_for_session(int current_file_format_ve
     // individual file format versions.
 
     if (requested_history_type == Replication::hist_None) {
-        if (current_file_format_version == 24) {
+        if (current_file_format_version == 25) {
             // We are able to open these file formats in RO mode
             return current_file_format_version;
         }

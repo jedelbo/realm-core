@@ -67,6 +67,14 @@ public:
     {
         return m_full_word;
     }
+    /// True if string values are stored case folded (see fold_case()) in the
+    /// index. Full-text indexes store tokens that are already normalized by the
+    /// tokenizer, and indexes over string collections rebuild the exact string
+    /// from the index keys, so neither of those is folded.
+    bool case_folded() const
+    {
+        return !m_full_word;
+    }
     Mixed get_value(ObjKey key) const;
     Lst<String> get_list(ObjKey key) const;
     std::vector<ObjKey> get_all_keys() const;

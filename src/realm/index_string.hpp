@@ -27,6 +27,7 @@
 #include <realm/array.hpp>
 #include <realm/column_integer.hpp>
 #include <realm/search_index.hpp>
+#include <realm/unicode.hpp>
 
 /*
 The StringIndex class is used for both type_String and all integral types, such as type_Bool, type_Timestamp and
@@ -117,6 +118,42 @@ constexpr size_t string_conversion_buffer_size = 16;
 using StringConversionBuffer = std::array<char, string_conversion_buffer_size>;
 static_assert(sizeof(UUID::UUIDBytes) <= string_conversion_buffer_size,
               "if you change the size of a UUID then also change the string index buffer space");
+
+/// The bytes a value is stored under in the index. This is
+/// Mixed::get_index_data(), except that strings are case folded when the
+/// column says so (ClusterColumn::case_folded()). Values of other types are
+/// never folded: their index data is raw binary.
+///
+/// Every path that builds index keys for a value (insert, erase, set and all
+/// lookups) must go through this class, so they can never disagree.
+class IndexKeyData {
+public:
+    IndexKeyData(const Mixed& value, const ClusterColumn& column)
+    {
+        StringData data = value.get_index_data(m_buffer);
+        if (column.case_folded() && value.is_type(type_String)) {
+            m_folded.assign(data);
+            data = m_folded.get();
+        }
+        m_data = data;
+    }
+    IndexKeyData(const IndexKeyData&) = delete;
+    IndexKeyData& operator=(const IndexKeyData&) = delete;
+
+    StringData get() const noexcept
+    {
+        return m_data;
+    }
+    operator StringData() const noexcept
+    {
+        return m_data;
+    }
+
+private:
+    StringConversionBuffer m_buffer;
+    FoldedString m_folded;
+    StringData m_data;
+};
 
 
 class StringIndex : public SearchIndex {
