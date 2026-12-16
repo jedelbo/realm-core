@@ -948,6 +948,8 @@ void test_download_filter(test_util::unit_test::TestContext& test_context, const
             fixture.get_client().shutdown();
         };
         client.session.emplace(fixture.make_flx_session(client.db, client.store, "/test", std::move(session_config)));
+        // The zeroth subscription set, which the new client gets a bootstrap of
+        ++client.num_subscription_sets;
         client.session->wait_for_download_complete_or_client_stopped();
     };
 

@@ -3020,8 +3020,9 @@ public:
                 error = ProtocolError::bad_query;
                 return false;
             }
+            std::shared_ptr<_impl::FlxQuerySet> query_set;
             try {
-                m_query_set = m_server_file->get_flx_query_set(std::string(query_body)); // Throws
+                query_set = m_server_file->get_flx_query_set(std::string(query_body)); // Throws
             }
             catch (const _impl::FlxQueryError& e) {
                 logger.error("Bad queries in IDENT message: %1", e.what()); // Throws
@@ -3030,6 +3031,16 @@ public:
             }
             m_query_version = query_version;
             m_last_query_version_received = query_version;
+            if (scan_server_version == 0) {
+                // A client that has downloaded nothing gets a bootstrap of
+                // these queries, from none, so that it completes the
+                // subscription set. That is also the zeroth one, which has no
+                // queries, and completes with the schema.
+                m_pending_queries.push_back({query_version, std::string(query_body), 0, query_set}); // Throws
+            }
+            else {
+                m_query_set = std::move(query_set);
+            }
         }
 
         SaltedFileIdent client_file_ident_2 = {client_file_ident, client_file_ident_salt};
@@ -3648,7 +3659,8 @@ private:
     // Flexible sync only. The client's subscription set that the DOWNLOAD
     // messages are for: its version and its compiled queries. From the IDENT
     // message, and then from each QUERY message when the bootstrap for it has
-    // been sent.
+    // been sent. No queries until the bootstrap of those of the IDENT message
+    // has been sent, if the client has downloaded nothing.
     std::int_fast64_t m_query_version = 0;
     std::shared_ptr<_impl::FlxQuerySet> m_query_set;
 
@@ -4066,7 +4078,7 @@ private:
             m_connection.protocol_error(ProtocolError::bad_query, this);                        // Throws
             return false;
         }
-        if (download.old_set != download.new_set) {
+        if (download.old_set && download.old_set != download.new_set) {
             try {
                 download.old_set->bind(*download.transaction); // Throws
             }

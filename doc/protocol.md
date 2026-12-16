@@ -1149,6 +1149,12 @@ that its Realm reflects:
                       <query version>  <query body size>
     body  =  <query body>
 
+A client that has downloaded nothing (`<scan server version>` 0) has
+completed no subscription set, and sends the zeroth one, which has no
+queries. The server answers with a bootstrap of the subscription set of the
+IDENT message, as for a QUERY message, from no queries, and the client
+completes the subscription set with it.
+
 STATE_REQUEST: Not allowed. A state Realm has all of the server-side Realm.
 
 UPLOAD: A flexible sync client only downloads. Its changesets may change the
