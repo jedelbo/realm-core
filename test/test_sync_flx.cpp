@@ -640,11 +640,17 @@ TEST_TYPES(Sync_FLX_BootstrapOfSeveralMessages, std::false_type, std::true_type)
 
     auto more_to_come = std::make_shared<std::atomic<int>>(0);
     auto last_in_batch = std::make_shared<std::atomic<int>>(0);
+    int64_t query_version = subs.version();
     Session::Config session_config;
     // The reconnect is no error
     session_config.connection_state_change_listener = [](ConnectionState, std::optional<SessionErrorInfo>) {};
+    // Only the messages of the bootstrap for the new subscription set count.
+    // After the reconnect, the server may get the IDENT message, which is for
+    // the old one, and start a download of the history for it, before it gets
+    // the QUERY message. That download is in several messages too, the last
+    // one LastInBatch, and then the bootstrap has nothing left to send.
     session_config.on_sync_client_event_hook = [=](const SyncClientHookData& data) {
-        if (data.event != SyncClientHookEvent::BootstrapMessageProcessed)
+        if (data.event != SyncClientHookEvent::BootstrapMessageProcessed || data.query_version != query_version)
             return SyncClientHookAction::NoAction;
         if (data.batch_state == DownloadBatchState::LastInBatch) {
             ++*last_in_batch;
@@ -660,7 +666,9 @@ TEST_TYPES(Sync_FLX_BootstrapOfSeveralMessages, std::false_type, std::true_type)
     CHECK(subs.get_state_change_notification(SubscriptionSet::State::Complete).get() ==
           SubscriptionSet::State::Complete);
 
-    CHECK_GREATER(more_to_come->load(), reconnect ? 2 : 0);
+    // With a reconnect, the bootstrap is sent again from the start, unless the
+    // history came first as described above
+    CHECK_GREATER_EQUAL(more_to_come->load(), reconnect ? 2 : 1);
     CHECK_EQUAL(last_in_batch->load(), 1);
 
     ReadTransaction rt{db_2};
